@@ -45,6 +45,40 @@ struct Inner {
     cover: FxHashMap<u64, u32>,
 }
 
+/// `VICTORY_VK_WEAK_UNION` (on; `=0` off): [`TextureIndex::full_bits`] also
+/// has the pages that several textures cover whole between them.
+///
+/// **Why.** A weak name (`Engine::name_weak`) leaves out the pages that hold
+/// nothing but texture bytes: the textures have their own images, and a raw
+/// copy of the page in the sparse pool is the same bytes on the card twice.
+/// Only a page inside *one* texture counted as such. A page of small textures
+/// packed side by side, or one where a texture ends and the next begins, was
+/// backed for as long as any root view of unknown extent reached over it,
+/// i.e. always, and with tens of thousands of streamed textures that is a page
+/// or two each. No byte of such a page is anything but a texture's, so
+/// leaving it out is as sound as for one texture: a strong name (a buffer
+/// view of it, a root view that starts in its 4 MiB) still backs it.
+fn union_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        std::env::var("VICTORY_VK_WEAK_UNION").map_or(true, |v| {
+            let v = v.trim();
+            v != "0" && !v.eq_ignore_ascii_case("off")
+        })
+    })
+}
+
+/// Whether `extents` cover all of the 64 KiB page `p` between them.
+fn page_covered(p: u64, extents: &[(TextureId, Range)]) -> bool {
+    let page = Range::new(p * PAGE, PAGE);
+    let parts = || extents.iter().filter_map(|(_, e)| e.intersect(&page));
+    // Most pages at a texture's edge are far from full: no sort for those.
+    if parts().map(|r| r.len()).sum::<u64>() < PAGE {
+        return false;
+    }
+    crate::engine::covered(page, parts().collect())
+}
+
 /// The pages `extent` covers whole, as `[first, end)` page numbers (empty
 /// when it covers none), clipped to [`FULL_PAGES`].
 fn whole_pages(extent: Range) -> (u64, u64) {
@@ -96,7 +130,8 @@ impl Inner {
 pub struct TextureIndex {
     inner: Mutex<Inner>,
     /// One bit per 64 KiB page below 2^37: some watched extent covers all of
-    /// it (`Inner::cover` above 0). Written under `inner`'s lock, read
+    /// it (`Inner::cover` above 0), or several do between them
+    /// ([`union_on`]). Written under `inner`'s lock, read
     /// without it ([`full_bits`](TextureIndex::full_bits)).
     full: Box<[AtomicU64]>,
     /// Wave 28B: one bit per 64 KiB region below 2^37: `Inner::buckets` has
@@ -104,11 +139,18 @@ pub struct TextureIndex {
     /// `inner`'s lock with the bucket, read without it
     /// ([`any_at`](TextureIndex::any_at)).
     any: Box<[AtomicU64]>,
+    /// [`union_on`], read once (tests set it).
+    union: bool,
 }
 
 impl TextureIndex {
     pub fn new() -> TextureIndex {
+        TextureIndex::with_union(union_on())
+    }
+
+    fn with_union(union: bool) -> TextureIndex {
         TextureIndex {
+            union,
             inner: Mutex::new(Inner::default()),
             full: (0..FULL_PAGES / 64).map(|_| AtomicU64::new(0)).collect(),
             any: (0..FULL_PAGES / 64).map(|_| AtomicU64::new(0)).collect(),
@@ -174,31 +216,56 @@ impl TextureIndex {
     }
 
     /// Counts `extent`'s whole pages in or out of `g.cover`, and sets or
-    /// clears their bits in `full` as a count leaves or reaches 0.
+    /// clears the bits in `full` of every page it touches. Call it after the
+    /// buckets were changed ([`page_covered`] reads them).
     fn cover(&self, g: &mut Inner, extent: Range, add: bool) {
         let (first, end) = whole_pages(extent);
         for p in first..end {
-            let bit = 1u64 << (p % 64);
-            let word = &self.full[(p / 64) as usize];
             if add {
                 let n = g.cover.entry(p).or_default();
                 *n += 1;
                 if *n == 1 {
-                    word.fetch_or(bit, Ordering::Release);
+                    self.mark_full(p, true);
                 }
             } else if let Some(n) = g.cover.get_mut(&p) {
                 *n -= 1;
                 if *n == 0 {
                     g.cover.remove(&p);
-                    word.fetch_and(!bit, Ordering::Release);
+                    let full = self.shared(g, p);
+                    self.mark_full(p, full);
                 }
+            }
+        }
+        if !self.union || extent.is_empty() {
+            return;
+        }
+        // The pages it covers in part: its first and its last.
+        let (lo, hi) = (extent.start / PAGE, (extent.end - 1) / PAGE);
+        for p in std::iter::once(lo).chain((hi != lo).then_some(hi)) {
+            if p < FULL_PAGES && !(first..end).contains(&p) && !g.cover.contains_key(&p) {
+                let full = self.shared(g, p);
+                self.mark_full(p, full);
             }
         }
     }
 
+    /// Whether textures cover page `p` whole between them, with the switch on.
+    fn shared(&self, g: &Inner, p: u64) -> bool {
+        self.union && g.buckets.get(&p).is_some_and(|v| page_covered(p, v))
+    }
+
+    fn mark_full(&self, p: u64, set: bool) {
+        let (word, bit) = (&self.full[(p / 64) as usize], 1u64 << (p % 64));
+        if set {
+            word.fetch_or(bit, Ordering::Release);
+        } else {
+            word.fetch_and(!bit, Ordering::Release);
+        }
+    }
+
     /// Pages `first_page..first_page + 64` (64 KiB page numbers, `va >> 16`)
-    /// as bits, bit `k` for page `first_page + k`: set when some watched
-    /// extent covers all of the page. Pages at or past 2^37 read 0. Lock-free.
+    /// as bits, bit `k` for page `first_page + k`: set when watched extents
+    /// cover all of the page (one alone, or together: [`union_on`]). Pages at or past 2^37 read 0. Lock-free.
     pub fn full_bits(&self, first_page: u64) -> u64 {
         let word = |w: u64| {
             self.full
@@ -453,6 +520,84 @@ mod tests {
         x.watch(TextureId(3), Range::new(1 << 37, p(2)));
         assert_eq!(x.full_bits(FULL_PAGES), 0);
         assert_eq!(x.full_bits(FULL_PAGES - 1), 0);
+    }
+
+    /// `VICTORY_VK_WEAK_UNION`: a page packed with small textures counts as
+    /// theirs once no byte of it is anything else, and no longer than that.
+    #[test]
+    fn full_bits_mark_pages_that_textures_share_without_a_gap() {
+        let x = TextureIndex::with_union(true);
+        let (at, q) = (64 * PAGE, PAGE / 4);
+        for i in 0..4 {
+            assert_eq!(x.full_bits(64), 0, "{i} of 4 quarters");
+            x.watch(
+                TextureId(i as u32),
+                Range::new(at + u64::from(i as u32) * q, q),
+            );
+        }
+        assert_eq!(x.full_bits(64), 1);
+        x.forget(TextureId(2));
+        assert_eq!(x.full_bits(64), 0, "a gap: buffer bytes may lie there");
+        // One texture's end and the next one's start.
+        x.watch(TextureId(2), Range::new(at + 2 * q, q + PAGE));
+        assert_eq!(x.full_bits(64), 1);
+        // One over the whole page, and the others under it as it goes.
+        x.watch(TextureId(9), Range::new(at, PAGE));
+        x.forget(TextureId(9));
+        assert_eq!(x.full_bits(64), 1);
+        let off = TextureIndex::with_union(false);
+        off.watch(TextureId(1), Range::new(at, PAGE / 2));
+        off.watch(TextureId(2), Range::new(at + PAGE / 2, PAGE / 2));
+        assert_eq!(off.full_bits(64), 0, "=0: one texture's pages only");
+    }
+
+    /// The bits after any course of watches and forgets are what a look at
+    /// every byte's textures says.
+    #[test]
+    fn full_bits_agree_with_a_walk_of_every_page() {
+        const PAGES: u64 = 24;
+        let mut seed = 0x9e37_79b9_7f4a_7c15u64;
+        let mut rnd = |n: u64| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            (seed >> 11) % n
+        };
+        for union in [true, false] {
+            let x = TextureIndex::with_union(union);
+            let mut live: FxHashMap<u32, Range> = FxHashMap::default();
+            let (mut whole, mut shared) = (0, 0);
+            for step in 0..4000 {
+                let id = rnd(40) as u32;
+                if rnd(3) == 0 {
+                    x.forget(TextureId(id));
+                    live.remove(&id);
+                } else {
+                    // Mostly quarters of a page, so that they meet.
+                    let at = rnd(PAGES * 4 - 12);
+                    let r = Range::new(at * PAGE / 4, (1 + rnd(12)) * PAGE / 4);
+                    x.watch(TextureId(id), r);
+                    live.insert(id, r);
+                }
+                let bits = x.full_bits(0);
+                for p in 0..PAGES {
+                    let page = Range::new(p * PAGE, PAGE);
+                    let one = live
+                        .values()
+                        .any(|r| r.start <= page.start && r.end >= page.end);
+                    let all = (0..4)
+                        .all(|q| live.values().any(|r| r.contains(page.start + q * PAGE / 4)));
+                    whole += u32::from(one);
+                    shared += u32::from(all && !one);
+                    assert_eq!(
+                        bits >> p & 1 != 0,
+                        one || union && all,
+                        "step {step}, page {p}"
+                    );
+                }
+            }
+            assert!(whole > 1000 && shared > 1000, "{whole} {shared}");
+        }
     }
 
     #[test]

@@ -123,6 +123,7 @@ use std::sync::OnceLock;
 use std::sync::atomic::AtomicU64 as StdAtomicU64;
 use std::time::Duration;
 pub use tex_bypass::TexBypassCounters;
+pub(crate) use tex_bypass::covered;
 
 pub use crate::guard::{CopyBackExec, Touch};
 use crate::guard::{GuardOp, GuardTable, Hit, UNIT};

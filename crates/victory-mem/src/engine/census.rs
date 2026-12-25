@@ -157,6 +157,27 @@ mod tests {
         assert_eq!(plan.back, vec![pg(1)]);
     }
 
+    /// `VICTORY_VK_WEAK_UNION`: so it does with a page of small textures,
+    /// while a page with one byte that no texture has is backed.
+    #[test]
+    fn a_weak_name_leaves_out_pages_that_textures_share() {
+        let e = engine();
+        for i in 0..2u32 {
+            e.map(A + u64::from(i) * PAGE, pg(i));
+        }
+        let half = PAGE / 2;
+        e.textures.watch(TextureId(1), Range::new(A, half));
+        e.textures.watch(TextureId(2), Range::new(A + half, half));
+        e.textures.watch(TextureId(3), Range::new(A + PAGE, half));
+        e.textures
+            .watch(TextureId(4), Range::new(A + PAGE + half, half - 1));
+        e.name_weak(&[Range::new(A, 2 * PAGE)]);
+        assert_eq!(e.begin_submission(1, &[]).back, [pg(1)]);
+        // A buffer in it is named strongly.
+        let plan = e.begin_submission(2, &[Range::new(A + half, 16)]);
+        assert_eq!(plan.back, [pg(0)]);
+    }
+
     #[test]
     fn the_census_splits_backed_pages_by_age_and_textures() {
         let e = engine();
