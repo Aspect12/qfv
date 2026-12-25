@@ -107,7 +107,10 @@ fn wanted() -> Option<bool> {
 /// What one reading says, bytes.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Figures {
-    /// Our card memory that is not on the card.
+    /// Our card memory that is not on the card. No shortage by itself: VidMm
+    /// leaves what nothing reads where it is, room or not (the playtest of
+    /// 12-25: ~450 MB for a quarter of an hour, with up to 1 GB of room).
+    /// What does not fit is this less [`Figures::room`].
     pub demoted: u64,
     /// What still fits on the card, for any process.
     pub room: u64,
