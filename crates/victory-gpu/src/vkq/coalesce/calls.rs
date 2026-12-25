@@ -251,6 +251,8 @@ pub(in crate::vkq) fn present(
                 }
             });
             pipe::presented(seq);
+            // `VICTORY_FPS_LIMIT`: the cap holds the title, never the pipe.
+            crate::vklist::flip::pace_after_job();
         }
     }
 }

@@ -315,8 +315,11 @@ fn flip(
                 });
             }
             // `VICTORY_FPS_LIMIT`: hold this thread to the cap (one atomic
-            // load when none is set).
-            pacer::pace();
+            // load when none is set), unless the title's is held instead
+            // (`coalesce::present`).
+            if pacer::in_flip(attach, pacer::on_title()) {
+                pacer::pace();
+            }
             Some(epoch)
         }
         Ok(Presented::Skipped(why)) => {
