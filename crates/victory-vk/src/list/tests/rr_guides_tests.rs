@@ -276,7 +276,7 @@ fn vk_gpu_rr_prep_matches_reference() {
     let specular = image(dev, F::R16G16B16A16_SFLOAT, (W, H), out_usage);
     let normals = image(dev, F::R16G16B16A16_SFLOAT, (W, H), out_usage);
     let hit_out = image(dev, F::R16_SFLOAT, (W, H), out_usage);
-    let bias = image(dev, F::R8_UNORM, (W, H), out_usage);
+    let bias = image(dev, BIAS_FORMAT, (W, H), out_usage);
     let host_buf = |bytes: u64, usage: vk::BufferUsageFlags| {
         dev.buffer(
             bytes,
@@ -351,7 +351,10 @@ fn vk_gpu_rr_prep_matches_reference() {
             (n as u64 * 2).div_ceil(4) * 4,
             vk::BufferUsageFlags::empty(),
         ),
-        host_buf((n as u64).div_ceil(4) * 4, vk::BufferUsageFlags::empty()),
+        host_buf(
+            (n as u64 * 2).div_ceil(4) * 4,
+            vk::BufferUsageFlags::empty(),
+        ),
     ];
     let binds = RrPrepBinds {
         gb: [[gb[0].2, gb[1].2, gb[2].2], [gb[3].2, gb[4].2, gb[5].2]],
@@ -522,7 +525,6 @@ fn vk_gpu_rr_prep_matches_reference() {
         let rgba = |b: &crate::device::Buf, i: usize| -> [f32; 4] {
             std::array::from_fn(|k| half(b, i * 4 + k))
         };
-        let byte = |b: &crate::device::Buf, i: usize| (b.words()[i / 4] >> ((i % 4) * 8)) as u8;
         let (mut checked, mut hits_on) = (0, 0);
         for y in 0..H {
             for x in 0..W {
@@ -533,14 +535,14 @@ fn vk_gpu_rr_prep_matches_reference() {
                     specular: rgba(&outs[1], i),
                     normals: rgba(&outs[2], i),
                     hit: half(&outs[3], i),
-                    bias: f32::from(byte(&outs[4], i)) / 255.0,
+                    bias: half(&outs[4], i),
                 };
                 let ok = (0..4).all(|k| {
                     close(got.albedo[k], want.albedo[k])
                         && close(got.specular[k], want.specular[k])
                         && close(got.normals[k], want.normals[k])
                 }) && close(got.hit, want.hit)
-                    && (got.bias - want.bias).abs() <= 1.0 / 255.0 + 1e-6;
+                    && close(got.bias, want.bias);
                 assert!(
                     ok,
                     "{}: texel ({x}, {y}): got {got:?}, want {want:?}",
@@ -604,7 +606,7 @@ fn vk_gpu_mask_combine_truth_table() {
     let (rw, rh) = (m * m - 3, 1u32);
     let reactive = image(dev, F::R32_SFLOAT, (rw, rh), U::SAMPLED);
     let transp = image(dev, F::R32G32B32A32_SFLOAT, (tw, th), U::SAMPLED);
-    let out = image(dev, F::R8_UNORM, (tw, th), U::STORAGE | U::SAMPLED);
+    let out = image(dev, BIAS_FORMAT, (tw, th), U::STORAGE | U::SAMPLED);
     let buf = |bytes: u64| {
         dev.buffer(
             bytes,
@@ -623,7 +625,7 @@ fn vk_gpu_mask_combine_truth_table() {
         .collect();
     let rb = buf(u64::from(rw) * 4);
     let tb = buf(u64::from(tw) * 16);
-    let ob = buf(u64::from(tw).div_ceil(4) * 4);
+    let ob = buf(u64::from(tw).div_ceil(2) * 4);
     rb.words()[..rw as usize].copy_from_slice(&rv.iter().map(|v| v.to_bits()).collect::<Vec<_>>());
     tb.words()[..tw as usize * 4]
         .copy_from_slice(&tv.iter().flatten().map(|v| v.to_bits()).collect::<Vec<_>>());
@@ -659,9 +661,9 @@ fn vk_gpu_mask_combine_truth_table() {
         for i in 0..tw {
             let rx = i.min(rw - 1);
             let want = reference::mask(rv[rx as usize], tv[i as usize], flags);
-            let got = (ob.words()[(i / 4) as usize] >> ((i % 4) * 8)) as u8;
+            let got = (ob.words()[(i / 2) as usize] >> ((i % 2) * 16)) as u16;
             assert_eq!(
-                f32::from(got) / 255.0,
+                f16_value(got),
                 want,
                 "flags {flags}: r {} t {:?}",
                 rv[rx as usize],
@@ -716,7 +718,7 @@ fn vk_gpu_rr_gbuffer_copy_stamps() {
     let specular = image(dev, F::R16G16B16A16_SFLOAT, (sw, sh), out_usage);
     let normals = image(dev, F::R16G16B16A16_SFLOAT, (sw, sh), out_usage);
     let hit_out = image(dev, F::R16_SFLOAT, (sw, sh), out_usage);
-    let bias = image(dev, F::R8_UNORM, (sw, sh), out_usage);
+    let bias = image(dev, BIAS_FORMAT, (sw, sh), out_usage);
     let buf = |bytes: u64, usage: vk::BufferUsageFlags| {
         dev.buffer(
             bytes,

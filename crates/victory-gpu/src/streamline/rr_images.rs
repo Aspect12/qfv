@@ -7,7 +7,7 @@
 //!   `R16G16B16A16_SFLOAT`, hit distance `R16_SFLOAT`) and a 1×1 stand-in
 //!   bound where a source is missing (never read: its flag is clear);
 //! - [`HitImages`], per hit source format and size: the two snapshot slots;
-//! - [`BiasImage`], per render size: the `R8_UNORM` bias mask (SR's merged
+//! - [`BiasImage`], per render size: the `R16_SFLOAT` bias mask (SR's merged
 //!   `0x108` mask, and RR's), apart so SR allocates no guides;
 //! - the state buffer ([`state`]), for the process: the stamps and counters
 //!   (`victory_vk::list::rr_guides::STATE_*`), host-visible and zeroed.
@@ -23,6 +23,7 @@ use std::sync::{Arc, Mutex, OnceLock};
 
 use ash::vk;
 use victory_vk::backend::Backend;
+use victory_vk::list::rr_guides::BIAS_FORMAT;
 
 /// One image of ours with its view (of the whole image, no usage limit).
 pub(crate) struct Img {
@@ -42,6 +43,14 @@ const STORE: vk::ImageUsageFlags = vk::ImageUsageFlags::from_raw(
 const COPY_IN: vk::ImageUsageFlags = vk::ImageUsageFlags::from_raw(
     vk::ImageUsageFlags::TRANSFER_DST.as_raw() | vk::ImageUsageFlags::SAMPLED.as_raw(),
 );
+
+/// The guides' formats: albedo, specular, normals, hit distance.
+const GUIDE_FORMATS: [vk::Format; 4] = [
+    vk::Format::R16G16B16A16_SFLOAT,
+    vk::Format::R16G16B16A16_SFLOAT,
+    vk::Format::R16G16B16A16_SFLOAT,
+    vk::Format::R16_SFLOAT,
+];
 
 /// RR's images at one render size.
 pub(crate) struct RrImages {
@@ -343,12 +352,7 @@ pub(crate) fn rr_images(b: &Backend, extent: [u32; 2]) -> Result<Arc<RrImages>, 
     for _ in 0..6 {
         made.0.push(make(b, F::R8G8B8A8_UNORM, extent, COPY_IN)?);
     }
-    for f in [
-        F::R16G16B16A16_SFLOAT,
-        F::R16G16B16A16_SFLOAT,
-        F::R16G16B16A16_SFLOAT,
-        F::R16_SFLOAT,
-    ] {
+    for f in GUIDE_FORMATS {
         made.0.push(make(b, f, extent, STORE)?);
     }
     made.0.push(make(
@@ -420,13 +424,24 @@ pub(crate) fn current_hit() -> Option<Arc<HitImages>> {
     HIT.lock().unwrap_or_else(|e| e.into_inner()).clone()
 }
 
+/// Lets go of the guides, the G-buffer copies and the hit slots (RR is off):
+/// they are destroyed once the last list that names them has run, and made
+/// again when RR is. The bias mask is SR's too and stays.
+pub(crate) fn release() {
+    let rr = RR.lock().unwrap_or_else(|e| e.into_inner()).take();
+    let hit = HIT.lock().unwrap_or_else(|e| e.into_inner()).take();
+    if rr.is_some() || hit.is_some() {
+        tracing::info!("DLSS RR: images let go");
+    }
+}
+
 /// The bias mask image at a render size of `extent`.
 pub(crate) fn bias_image(b: &Backend, extent: [u32; 2]) -> Result<Arc<BiasImage>, &'static str> {
     let mut g = BIAS.lock().unwrap_or_else(|e| e.into_inner());
     if let Some(i) = g.as_ref().filter(|i| i.img.extent == extent) {
         return Ok(i.clone());
     }
-    let img = make(b, vk::Format::R8_UNORM, extent, STORE)?;
+    let img = make(b, BIAS_FORMAT, extent, STORE)?;
     let made = Made(vec![img]);
     to_general(b, &made.0.iter().collect::<Vec<_>>())?;
     let mut made = made;
@@ -493,5 +508,24 @@ fn make_state(b: &Backend) -> Result<State, &'static str> {
             memory,
             mapped,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Every image of ours DLSS is given has a format Streamline can name
+    /// (the 12-25 playtest's log: `Cannot have undefined format`, four times
+    /// an evaluation, for the bias mask as `R8_UNORM`).
+    #[test]
+    fn streamline_knows_the_formats_of_what_we_tag() {
+        let known = |f: vk::Format| crate::streamline::abi::vk_format_known(f.as_raw());
+        for f in GUIDE_FORMATS {
+            assert!(known(f), "{f:?}");
+        }
+        assert!(known(BIAS_FORMAT));
+        assert!(known(crate::streamline::record::Scratch::FORMAT));
+        assert!(!known(vk::Format::R8_UNORM) && !known(vk::Format::UNDEFINED));
     }
 }

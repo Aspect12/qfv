@@ -62,6 +62,8 @@ pub(crate) mod record;
 pub mod rr;
 // Ray Reconstruction's and the bias mask's images and state buffer.
 pub(crate) mod rr_images;
+// Which of SR and RR runs, and when the other's resources go.
+pub mod switch;
 pub mod window;
 
 pub use plan::Mode;
@@ -81,9 +83,6 @@ const ENGINE_VERSION: &CStr = c"VIctory 0.1";
 const VIEWPORT_DLSS: u32 = 1;
 /// Ray Reconstruction's viewport (its own history).
 const VIEWPORT_RR: u32 = 2;
-/// Evaluations in a row on one feature after which the other's resources
-/// are freed (made again on demand).
-const IDLE_FREE_AFTER: u64 = 600;
 
 /// What the user asked for, read from the environment once.
 #[derive(Clone, Debug)]
@@ -294,6 +293,10 @@ static RR_LIVE_STATE: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8:
 /// Live DLSS RR preset override (`PRESET_UNSET` = use startup `plan.asked.rr_preset`).
 static RR_LIVE_PRESET: std::sync::atomic::AtomicU32 =
     std::sync::atomic::AtomicU32::new(PRESET_UNSET);
+/// RR was refused ([`switch::Refused`]) until its switch, or DLSS's, is touched.
+static RR_REFUSED: AtomicBool = AtomicBool::new(false);
+/// One of the switches was touched: the next upscaling may try RR again.
+static RR_RETRY: AtomicBool = AtomicBool::new(false);
 /// DLSS is off for the rest of the run (said once why).
 static GIVEN_UP: AtomicBool = AtomicBool::new(false);
 /// CUDA started by [`preload_cuda`], before the title ran.
@@ -417,7 +420,7 @@ fn load_and_init(asked: &Asked) -> Result<Plan, String> {
     })?;
     // Pre-load Ray Reconstruction whenever its signed DLLs are present beside
     // SR (unless `VICTORY_DLSS_RR_PRELOAD=0`), so the in-game menu can toggle
-    // RR live without a restart. Unused RR allocates zero VRAM (`IDLE_FREE_AFTER`).
+    // RR live without a restart. Unused RR holds no VRAM (`switch`).
     let rr_preload = asked.rr
         || (!std::env::var("VICTORY_DLSS_RR_PRELOAD").is_ok_and(|v| v.trim() == "0")
             && rr_files(&dir).is_ok());
@@ -1177,6 +1180,18 @@ pub fn sr_live_enabled() -> bool {
 
 pub fn set_sr_live_enabled(on: bool) {
     DLSS_LIVE_ON.store(on, Relaxed);
+    rr_retry();
+}
+
+/// A refused RR may be tried again, from the next upscaling on.
+fn rr_retry() {
+    RR_REFUSED.store(false, Relaxed);
+    RR_RETRY.store(true, Relaxed);
+}
+
+/// RR is on, but was refused: SR runs (for the menu).
+pub fn rr_refused() -> bool {
+    RR_REFUSED.load(Relaxed)
 }
 
 pub fn sr_preset_live() -> u32 {
@@ -1198,6 +1213,7 @@ pub fn rr_ready() -> bool {
 
 pub fn set_rr_live_enabled(on: bool) {
     RR_LIVE_STATE.store(if on { 2 } else { 1 }, Relaxed);
+    rr_retry();
 }
 
 pub fn rr_preset_live() -> u32 {
@@ -1228,6 +1244,10 @@ pub fn upscale(up: &Upscale) -> Taken {
         return Taken::No("DLSS is off for this run");
     }
     if !upscaling() {
+        if sr_ready() {
+            // DLSS was turned off in the menu: its card memory goes.
+            turn(up, switch::Want::Nothing);
+        }
         return Taken::No("Streamline has no device yet, or DLSS did not start");
     }
     if [COLOUR, DEPTH, MOTION, OUTPUT]
@@ -1322,7 +1342,11 @@ pub fn upscaler_destroyed(context: usize) {
         );
     }
     calls.last_feature = None;
-    calls.run = 0;
+    calls.switcher.freed_all();
+    drop(calls);
+    rr_retry();
+    victory_vk::mem::set_feature_reserve(0);
+    rr_images::release();
     tracing::info!(
         context = format_args!("{context:#x}"),
         code,
@@ -1333,7 +1357,6 @@ pub fn upscaler_destroyed(context: usize) {
 
 /// Library calls that are not thread safe, and what the upscaling keeps
 /// between frames, one caller at a time.
-#[derive(Default)]
 struct Calls {
     /// What DLSS answered by output size and mode: the optimal render size
     /// and the mode's minimum and maximum (none where it answered no size).
@@ -1345,10 +1368,13 @@ struct Calls {
     /// The mode, sizes, preset and normals mode RR's last options named
     /// (the matrices, new each frame, are not part of it).
     last_rr: Option<(u32, [u32; 2], [u32; 2], u32, u32)>,
-    /// The feature of the last evaluation (SR 0, RR 1001) and how many in a
-    /// row it has had.
+    /// The feature of the last evaluation (SR 0, RR 1001); `None` after an
+    /// upscaling neither did, whose history the next one must not use.
     last_feature: Option<u32>,
-    run: u64,
+    /// Which feature may hold card memory.
+    switcher: switch::Switcher,
+    /// The feature room is being made for.
+    reserved: Option<switch::Feature>,
 }
 
 static CALLS: Mutex<Calls> = Mutex::new(Calls {
@@ -1357,47 +1383,203 @@ static CALLS: Mutex<Calls> = Mutex::new(Calls {
     optimal_rr: Vec::new(),
     last_rr: None,
     last_feature: None,
-    run: 0,
+    switcher: switch::Switcher::new(),
+    reserved: None,
 });
 
-/// An evaluation of `feature` follows: whether it switched from the other
-/// (its history is stale: reset). Release idle RR after [`IDLE_FREE_AFTER`].
-/// SR can go earlier, once an RR evaluation succeeds and SR lists retire.
+/// An evaluation of `feature` follows: whether its history is stale (the last
+/// upscaling was another feature's, or a plain scaling).
 fn note_feature(calls: &mut Calls, feature: u32) -> bool {
-    let switched = calls.last_feature.is_some_and(|f| f != feature);
-    if calls.last_feature == Some(feature) {
-        calls.run += 1;
-    } else {
-        calls.last_feature = Some(feature);
-        calls.run = 1;
+    calls.last_feature.replace(feature) != Some(feature)
+}
+
+/// Held by every list that names a feature's resources, from its recording
+/// to the end of its last execution: a count of 1 is none left. Taken and
+/// counted under [`CALLS`].
+static LISTS: [OnceLock<std::sync::Arc<()>>; 2] = [const { OnceLock::new() }; 2];
+
+/// NGX's own figure for a feature's card memory, and the output it was for.
+static SAID: Mutex<[([u32; 2], u64); 2]> = Mutex::new([([0; 2], 0); 2]);
+
+fn said(f: switch::Feature, output: [u32; 2]) -> u64 {
+    let s = SAID.lock().unwrap_or_else(|e| e.into_inner())[f as usize];
+    if s.0 == output { s.1 } else { 0 }
+}
+
+/// `VICTORY_DLSS_VRAM_GUARD=0`: DLSS's features are made whatever room the
+/// card has (default: room is made first, and RR is refused without).
+fn vram_guard() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var("VICTORY_DLSS_VRAM_GUARD").map_or(true, |v| v.trim() != "0"))
+}
+
+/// Where the upscaling `up` goes ([`switch`]), what is in its way freed
+/// first. The list is to hold what comes with it (`Side::rr_keep`) whatever
+/// becomes of the recording.
+pub(crate) fn turn(up: &Upscale, want: switch::Want) -> (switch::Go, Option<std::sync::Arc<()>>) {
+    use switch::{Feature, Go, Want};
+    let (Some(sl), Some(b)) = (SL.get(), crate::backend::vk()) else {
+        return (Go::Evaluate(Feature::Sr), None);
+    };
+    let output = up.camera.output;
+    let mut g = calls();
+    let calls = &mut *g;
+    if RR_RETRY.swap(false, Relaxed) {
+        calls.switcher.retry();
     }
-    if calls.run == IDLE_FREE_AFTER
-        && (feature == abi::FEATURE_DLSS || !early_sr_release())
-        && RR_READY.load(Relaxed)
-        && let Some(sl) = SL.get()
-    {
-        let (other, viewport) = if feature == abi::FEATURE_DLSS {
-            (abi::FEATURE_DLSS_RR, VIEWPORT_RR)
-        } else {
-            (abi::FEATURE_DLSS, VIEWPORT_DLSS)
+    let mut keys = [(0, output, 0); 2];
+    if want != Want::Nothing {
+        let (sr, rr) = (sr_preset_live(), rr_preset_live());
+        // A size no mode takes is refused when it is prepared.
+        if let Some(mode) = FUNCTIONS
+            .get()
+            .and_then(|f| pick(&up.camera, |m| optimal_sizes(calls, f, sr, output, m)).0)
+        {
+            keys[Feature::Sr as usize] = (mode, output, plan::resolve(sr, mode));
+        }
+        if rr_armed()
+            && let Some(mode) = RR_FUNCTIONS
+                .get()
+                .and_then(|f| pick(&up.camera, |m| optimal_sizes_rr(calls, f, rr, output, m)).0)
+        {
+            keys[Feature::Rr as usize] = (mode, output, rr);
+        }
+    }
+    let need = |f: Feature| switch::footprint(f, output, said(f, output));
+    // The card's figures cost a query: only while something is to be made.
+    let making = want != Want::Nothing
+        && match want {
+            Want::Rr => calls.switcher.to_make(Feature::Rr, keys[1]),
+            _ => calls.switcher.to_make(Feature::Sr, keys[0]),
         };
+    let card = (making && vram_guard()).then(|| victory_vk::mem::budget_whole(&b.dev));
+    let room = [Feature::Sr, Feature::Rr]
+        .map(|f| card.is_none_or(|c| switch::room_for(c.device_usage, c.device_budget, need(f))));
+    let idle = [0, 1].map(|i: usize| {
+        LISTS[i]
+            .get()
+            .is_none_or(|a| std::sync::Arc::strong_count(a) == 1)
+    });
+    let step = calls.switcher.step(&switch::Seen {
+        want,
+        keys,
+        idle,
+        room,
+    });
+    for (f, feature, viewport) in [
+        (Feature::Sr, abi::FEATURE_DLSS, VIEWPORT_DLSS),
+        (Feature::Rr, abi::FEATURE_DLSS_RR, VIEWPORT_RR),
+    ] {
+        if !step.free[f as usize] {
+            continue;
+        }
         let v = abi::ViewportHandle::new(viewport);
-        // SAFETY: the other feature's viewport, last evaluated at least
-        // `IDLE_FREE_AFTER` upscalings ago (long run on the card).
-        let code = unsafe { (sl.free_resources)(other, &v) };
-        if other == abi::FEATURE_DLSS {
-            calls.last = None;
-        } else {
-            calls.last_rr = None;
+        let _ngx = ngx_lock();
+        // SAFETY: our viewport, which no list recorded or running names.
+        let code = unsafe { (sl.free_resources)(feature, &v) };
+        match f {
+            Feature::Sr => calls.last = None,
+            Feature::Rr => calls.last_rr = None,
         }
         tracing::info!(
-            freed = other,
+            feature = ?f,
             code,
             result = abi::result_name(code),
-            "DLSS: {IDLE_FREE_AFTER} evaluations in a row on one feature; the other's resources freed"
+            next = ?step.go,
+            "DLSS: a feature's resources freed before the next is made"
         );
     }
-    switched
+    let began = step.reserve.filter(|_| step.reserve != calls.reserved);
+    if step.reserve != calls.reserved {
+        calls.reserved = step.reserve;
+        victory_vk::mem::set_feature_reserve(step.reserve.map_or(0, need));
+    }
+    if let (Some(f), Some(c)) = (began, card) {
+        tracing::info!(
+            feature = ?f,
+            need_mb = need(f) >> 20,
+            usage_mb = c.device_usage >> 20,
+            budget_mb = c.device_budget >> 20,
+            "DLSS: making room on the card for a feature before it is made (VICTORY_DLSS_VRAM_GUARD=0: not)"
+        );
+    }
+    if let Some(why) = step.refused {
+        refuse_rr(why, need(Feature::Rr), card);
+    }
+    if step.go == Go::Bridge {
+        calls.last_feature = None;
+    }
+    let held = match step.go {
+        Go::Evaluate(f) => Some(LISTS[f as usize].get_or_init(Default::default).clone()),
+        _ => None,
+    };
+    drop(g);
+    if began == Some(Feature::Rr) {
+        crate::vk_tex::mips::reserve_rr();
+    }
+    if !rr_armed() {
+        // RR is off or refused: its guides go when their last list has run.
+        rr_images::release();
+    }
+    (step.go, held)
+}
+
+/// Says once that RR was refused, and keeps it off until a switch is touched.
+fn refuse_rr(why: switch::Refused, need: u64, card: Option<victory_mem::Budget>) {
+    RR_REFUSED.store(true, Relaxed);
+    let card = card.unwrap_or_default();
+    tracing::warn!(
+        need_mb = need >> 20,
+        usage_mb = card.device_usage >> 20,
+        budget_mb = card.device_budget >> 20,
+        "DLSS RR refused, SR runs: {}; turn it off and on again to retry",
+        match why {
+            switch::Refused::NoRoom => "the card has no room for it",
+            switch::Refused::ListsHeld => "the lists that name SR did not go",
+            switch::Refused::Failed => "its evaluations fail",
+        }
+    );
+}
+
+/// An upscaling went to RR and was recorded, or was not.
+pub(crate) fn rr_result(ok: bool) {
+    let mut calls = calls();
+    if !ok {
+        calls.last_feature = None;
+    }
+    if let Some(why) = calls.switcher.rr_result(ok) {
+        refuse_rr(why, 0, None);
+    }
+}
+
+/// The mode whose render size holds the scene's, and every mode's size.
+/// `sizes` answers a mode's optimal, smallest and largest. A driver-side DLSS
+/// override answers every mode with its own optimal size: where the optimal
+/// size is smaller than the scene but the mode's range holds it, the mode is
+/// offered at its maximum (SandBar).
+#[allow(clippy::type_complexity)]
+fn pick(
+    camera: &plan::Camera,
+    mut sizes: impl FnMut(u32) -> Option<[[u32; 2]; 3]>,
+) -> (Option<u32>, Vec<(u32, Option<[u32; 2]>)>) {
+    let render = camera.render;
+    let range = std::env::var_os("VICTORY_DLSS_RANGE").is_none_or(|v| v != "0");
+    let sizes: Vec<(u32, Option<[u32; 2]>)> = plan::MODES
+        .iter()
+        .map(|&m| {
+            let size = sizes(m).map(|[opt, min, max]| {
+                let smaller = opt[0] < render[0] || opt[1] < render[1];
+                let held = min[0] <= render[0]
+                    && min[1] <= render[1]
+                    && max[0] >= render[0]
+                    && max[1] >= render[1];
+                if range && smaller && held { max } else { opt }
+            });
+            (m, size)
+        })
+        .collect();
+    let of_mode = |m: u32| sizes.iter().find(|s| s.0 == m).and_then(|s| s.1);
+    (plan::pick_mode(render, camera.output, of_mode), sizes)
 }
 
 fn calls() -> std::sync::MutexGuard<'static, Calls> {
@@ -1481,27 +1663,9 @@ pub(crate) fn prepare(
     let mut calls = calls();
     let output = camera.output;
     let render = camera.render;
-    // A driver-side DLSS override answers every mode with its own optimal
-    // size: where the optimal size is smaller than the scene but the mode's
-    // range holds it, the mode is offered at its maximum (SandBar).
-    let range = std::env::var_os("VICTORY_DLSS_RANGE").is_none_or(|v| v != "0");
     let preset = sr_preset_live();
-    let sizes: Vec<(u32, Option<[u32; 2]>)> = plan::MODES
-        .iter()
-        .map(|&m| {
-            let size = optimal_sizes(&mut calls, f, preset, output, m).map(|[opt, min, max]| {
-                let smaller = opt[0] < render[0] || opt[1] < render[1];
-                let held = min[0] <= render[0]
-                    && min[1] <= render[1]
-                    && max[0] >= render[0]
-                    && max[1] >= render[1];
-                if range && smaller && held { max } else { opt }
-            });
-            (m, size)
-        })
-        .collect();
-    let of_mode = |m: u32| sizes.iter().find(|s| s.0 == m).and_then(|s| s.1);
-    let Some(mode) = plan::pick_mode(render, output, of_mode) else {
+    let (mode, sizes) = pick(camera, |m| optimal_sizes(&mut calls, f, preset, output, m));
+    let Some(mode) = mode else {
         if let Some(fixed) = plan::one_size_for_all(&sizes) {
             once!(
                 warn,
@@ -1535,7 +1699,7 @@ pub(crate) fn prepare(
     let token = frame_token(sl, id)?;
     let mut constants = camera.constants(plan.asked.jitter, plan.asked.mvec);
     if switched {
-        // RR ran meanwhile: SR's history is stale.
+        // Something else ran meanwhile: SR's history is stale.
         constants.reset = abi::TRUE;
     }
     // SAFETY: constants for this frame and viewport.
@@ -1632,23 +1796,10 @@ pub(crate) fn prepare_rr(
     let output = camera.output;
     let render = camera.render;
     let preset = rr_preset_live();
-    let range = std::env::var_os("VICTORY_DLSS_RANGE").is_none_or(|v| v != "0");
-    let sizes: Vec<(u32, Option<[u32; 2]>)> = plan::MODES
-        .iter()
-        .map(|&m| {
-            let size = optimal_sizes_rr(&mut calls, f, preset, output, m).map(|[opt, min, max]| {
-                let smaller = opt[0] < render[0] || opt[1] < render[1];
-                let held = min[0] <= render[0]
-                    && min[1] <= render[1]
-                    && max[0] >= render[0]
-                    && max[1] >= render[1];
-                if range && smaller && held { max } else { opt }
-            });
-            (m, size)
-        })
-        .collect();
-    let of_mode = |m: u32| sizes.iter().find(|s| s.0 == m).and_then(|s| s.1);
-    let Some(mode) = plan::pick_mode(render, output, of_mode) else {
+    let (mode, _) = pick(camera, |m| {
+        optimal_sizes_rr(&mut calls, f, preset, output, m)
+    });
+    let Some(mode) = mode else {
         return Err(format!(
             "no DLSS RR mode takes a {render:?} render for a {output:?} output"
         ));
@@ -1699,47 +1850,16 @@ pub(crate) fn prepare_rr(
     })
 }
 
-fn early_sr_release() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var("VICTORY_DLSS_RR_FREE_SR").map_or(true, |v| v.trim() != "0"))
-}
-
-// The executable holds a reference through its final submission. Prepared
-// serializes acquiring one against the RR strong-count check.
-static SR_LISTS: OnceLock<std::sync::Arc<()>> = OnceLock::new();
-
-pub(crate) fn sr_list(_p: &Prepared) -> std::sync::Arc<()> {
-    SR_LISTS.get_or_init(Default::default).clone()
-}
-
-pub(crate) fn rr_evaluated(p: &mut Prepared) {
-    let calls = &mut p._calls;
-    if p.feature != abi::FEATURE_DLSS_RR
-        || !early_sr_release()
-        || calls.last.is_none()
-        || SR_LISTS
-            .get()
-            .is_some_and(|a| std::sync::Arc::strong_count(a) > 1)
-    {
-        return;
-    }
-    let Some(sl) = SL.get() else { return };
-    let _ngx = ngx_lock();
-    let viewport = abi::ViewportHandle::new(VIEWPORT_DLSS);
-    // SAFETY: no recorded or in-flight list can still use SR.
-    let code = unsafe { (sl.free_resources)(abi::FEATURE_DLSS, &viewport) };
+/// Keeps NGX's figure for `f` at `output` ([`SAID`]).
+fn note_said(f: switch::Feature, output: [u32; 2], code: i32, s: &abi::DlssdState) {
     if code == abi::RESULT_OK {
-        calls.last = None;
+        SAID.lock().unwrap_or_else(|e| e.into_inner())[f as usize] =
+            (output, s.estimated_vram_usage_in_bytes);
     }
-    tracing::info!(
-        code,
-        evaluations = calls.run,
-        "DLSS RR: releasing idle SR after evaluation"
-    );
 }
 
 /// After RR's first evaluation: `slDLSSDGetState`'s VRAM estimate, once.
-pub(crate) fn rr_say_state() {
+pub(crate) fn rr_say_state(output: [u32; 2]) {
     static ONCE: std::sync::Once = std::sync::Once::new();
     ONCE.call_once(|| {
         let Some(f) = RR_FUNCTIONS.get() else {
@@ -1749,6 +1869,7 @@ pub(crate) fn rr_say_state() {
         let mut s = abi::DlssdState::default();
         // SAFETY: RR's viewport and a structure to fill.
         let code = unsafe { (f.state)(&viewport, &mut s) };
+        note_said(switch::Feature::Rr, output, code, &s);
         tracing::info!(
             code,
             result = abi::result_name(code),
@@ -1790,9 +1911,13 @@ pub(crate) fn rr_hold() -> u32 {
     PLAN.get().map_or(1, |p| p.asked.rr_hold)
 }
 
-/// Whether an upscaling is to go to RR first: RR ready and its switch on.
+/// Whether an upscaling is to go to RR first: RR ready, its switch and DLSS's
+/// on, and not refused. Its guides are copied only while this holds.
 pub(crate) fn rr_armed() -> bool {
-    RR_READY.load(Relaxed) && Asked::rr_now()
+    RR_READY.load(Relaxed)
+        && DLSS_LIVE_ON.load(Relaxed)
+        && !RR_REFUSED.load(Relaxed)
+        && Asked::rr_now()
 }
 
 /// Whether the reactive mask goes to DLSS (`VICTORY_DLSS_REACTIVE`).
@@ -1826,6 +1951,7 @@ pub(crate) fn recorded(up: &Upscale, p: &Prepared, code: i32, formats: &[i32]) {
             let _ngx = ngx_lock();
             // SAFETY: SR's viewport and the version 1 DLSSState layout.
             let code = unsafe { state(&p.viewport, &mut s) };
+            note_said(switch::Feature::Sr, up.camera.output, code, &s);
             tracing::info!(
                 code,
                 vram_mb = s.estimated_vram_usage_in_bytes >> 20,
@@ -1866,6 +1992,12 @@ pub(crate) fn recorded(up: &Upscale, p: &Prepared, code: i32, formats: &[i32]) {
         );
     }
     if all == 1 || p.changed {
+        for &f in formats.iter().filter(|&&f| !abi::vk_format_known(f)) {
+            tracing::warn!(
+                format = ?ash::vk::Format::from_raw(f),
+                "DLSS: Streamline has no name for a tagged image's format; it logs an undefined format at every evaluation"
+            );
+        }
         let asked = PLAN.get().map(|p| p.asked.clone());
         let rr = p.feature == abi::FEATURE_DLSS_RR;
         tracing::info!(
@@ -1874,11 +2006,11 @@ pub(crate) fn recorded(up: &Upscale, p: &Prepared, code: i32, formats: &[i32]) {
             output = ?up.camera.output,
             mode = plan::sl_mode_name(p.mode),
             asked = asked.as_ref().map_or("?", |a| a.mode.name()),
-            preset = asked.as_ref().map_or("?", |a| if rr {
-                abi::rr_preset::name(a.rr_preset)
+            preset = if rr {
+                abi::rr_preset::name(rr_preset_live())
             } else {
-                plan::preset_name(plan::resolve(a.preset, p.mode))
-            }),
+                plan::preset_name(plan::resolve(sr_preset_live(), p.mode))
+            },
             hdr = up.camera.flags & plan::FFX_HIGH_DYNAMIC_RANGE != 0,
             depth_inverted = up.camera.depth_inverted(),
             auto_exposure = !used(up, EXPOSURE)

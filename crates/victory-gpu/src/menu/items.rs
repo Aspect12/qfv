@@ -530,7 +530,9 @@ pub(crate) fn rows_for(tab: Tab, cached: &CachedSettings) -> Vec<RowView> {
                 RowView {
                     id: ItemId::DlssRr,
                     label: "DLSS Ray Reconstruction",
-                    description: if rr_ready {
+                    description: if rr_ready && rr_on && crate::streamline::rr_refused() {
+                        "Super Resolution runs instead: Ray Reconstruction could not start, usually for lack of video memory. Turn it off and on to retry."
+                    } else if rr_ready {
                         "AI-denoised ray-traced reflections and GI. Toggles live between RR and SR."
                     } else {
                         "Requires DLSS enabled at launch and signed sl.dlss_d.dll + nvngx_dlssd.dll."
@@ -542,7 +544,12 @@ pub(crate) fn rows_for(tab: Tab, cached: &CachedSettings) -> Vec<RowView> {
                     },
                     control: ControlView::Stepper {
                         text: if rr_ready {
-                            if rr_on { "On" } else { "Off" }.into()
+                            match (rr_on, crate::streamline::rr_refused()) {
+                                (true, true) => "Not started",
+                                (true, false) => "On",
+                                (false, _) => "Off",
+                            }
+                            .into()
                         } else {
                             "Unavailable".into()
                         },
