@@ -13,20 +13,35 @@ const MB: u64 = 1 << 20;
 
 #[test]
 fn vk_cpu_shrink_takes_more_the_shorter_the_card_is() {
-    let r = |fill, over| rule(fill, over, 200 * MB, 30);
+    let r = |fill, over| rule(fill, over, 200 * MB, 30, true);
     assert_eq!(r(890, 0), None, "the card has room");
     let normal = r(920, 100 * MB).unwrap();
     assert_eq!((normal.frames, normal.thin, normal.limit), (600, 0, 1600));
-    assert!(normal.spare_recalled);
+    assert!(normal.spare_recalled && normal.deep.is_none());
     let high = r(970, 100 * MB).unwrap();
-    assert_eq!((high.frames, high.thin), (120, 8));
+    assert_eq!((high.frames, high.thin, high.deep), (120, 8, Some(600)));
     let over = r(1032, 4096 * MB).unwrap();
-    assert_eq!((over.frames, over.thin), (30, 16));
+    assert_eq!((over.frames, over.thin, over.deep), (30, 16, Some(240)));
     assert_eq!(over.limit as u64, SCAN_MAX / PAGE);
     assert!(!over.spare_recalled);
     // Thinning frees nothing at once: not past 512 MiB of free backings.
     assert_eq!(over.thin_limit as u64, 312 * MB / PAGE);
-    assert_eq!(rule(1032, MB, 600 * MB, 30).unwrap().thin_limit, 0);
+    assert_eq!(rule(1032, MB, 600 * MB, 30, true).unwrap().thin_limit, 0);
+    // Without the packing the holes would be of no use.
+    let alone = rule(1032, 4096 * MB, 200 * MB, 30, false).unwrap();
+    assert_eq!(alone, ShrinkRule { deep: None, ..over });
+}
+
+#[test]
+fn vk_cpu_pack_leaves_the_reclaim_what_it_keeps_in_hand() {
+    let r = |fill, over, free| pack_rule(fill, over * MB, free * MB);
+    assert_eq!(r(940, 100, 500), None);
+    let block = u64::from(block_pages()) * PAGE / MB;
+    let high = r(960, 100, 500).unwrap();
+    assert_eq!((high.free as u64, high.spare as u64), (500 * 16, 256 * 16));
+    assert_eq!(high.blocks as u64, 100u64.div_ceil(block));
+    let over = r(1000, 4000, 500).unwrap();
+    assert_eq!((over.spare as u64, over.blocks), (128 * 16, PLAN_BLOCKS));
 }
 
 /// `SparsePool`'s blocks and free lists alone: the fullest block's backings
@@ -62,10 +77,32 @@ impl Blocks {
         }
     }
 
-    fn reclaim(&mut self, freed: &[(PhysPage, Backing)], cushion: usize) {
-        for (_, b) in freed {
+    fn put(&mut self, freed: &[Backing]) {
+        for b in freed {
             self.free[b.block as usize].as_mut().unwrap().push(b.page);
         }
+    }
+
+    fn take_outside(&mut self, n: usize, out: &HashSet<u32>) -> Vec<Backing> {
+        let mut at: Vec<(usize, u32)> = (0..self.free.len() as u32)
+            .filter(|i| !out.contains(i))
+            .filter_map(|i| Some((self.free[i as usize].as_ref()?.len(), i)))
+            .filter(|f| (1..Self::N).contains(&f.0))
+            .collect();
+        at.sort_unstable();
+        let mut got = Vec::new();
+        for (_, block) in at {
+            let free = self.free[block as usize].as_mut().unwrap();
+            while got.len() < n && !free.is_empty() {
+                let page = free.pop().unwrap();
+                got.push(Backing { block, page });
+            }
+        }
+        got
+    }
+
+    fn reclaim(&mut self, freed: &[(PhysPage, Backing)], cushion: usize) {
+        self.put(&freed.iter().map(|f| f.1).collect::<Vec<_>>());
         for i in 0..self.free.len() {
             let empty = self.free[i].as_ref().is_some_and(|f| f.len() == Self::N);
             if empty && self.free_pages() >= Self::N + cushion {
@@ -88,8 +125,11 @@ impl Blocks {
 /// that names 4,500 of its own meanwhile; and the city again. `(MB after the
 /// city, at the cutscene's peak, 2,000 frames after it, and MB backed in those)`, with the
 /// reclaim's
-/// refill alone or with the shrink, the card short from the cutscene on.
-fn city_cutscene_city(shrink: bool) -> [u64; 4] {
+/// refill alone or with the shrink, the card short from the cutscene on. With
+/// `pins`, one page in that many of the city's and the cutscene's is pinned by
+/// a descriptor from the first time it is named; `pack`: and the live pages
+/// of thin blocks move.
+fn city_cutscene_city(shrink: bool, pack: bool, pins: Option<u64>) -> [u64; 4] {
     const A: u64 = 1 << 34;
     let window = Range::new(A, 1 << 30);
     let e = Engine::new(window);
@@ -131,6 +171,9 @@ fn city_cutscene_city(shrink: bool) -> [u64; 4] {
     let (city, cut) = (3000u32, 200u32);
     let reserve = (16 * MB / PAGE) as usize;
     let mut out = [0; 4];
+    let mut packing = Packing::default();
+    let mut left: Vec<Backing> = Vec::new();
+    let mut pinned: HashSet<u64> = HashSet::new();
     for f in 1..=city + cut + 2000 {
         near.pop_front();
         near.push_back(rnd(4500));
@@ -138,6 +181,12 @@ fn city_cutscene_city(shrink: bool) -> [u64; 4] {
         if (city..city + cut).contains(&f) {
             let at = 4500 + u64::from((f - city) / 4) * 90;
             named.extend((at..at + 90).map(page));
+        }
+        for r in &named {
+            let n = (r.start - A) / PAGE;
+            if pins.is_some_and(|p| n % p == 0) && pinned.insert(n) {
+                e.pin(*r);
+            }
         }
         let plan = e.begin_submission(f, &named);
         let mut freed = plan.free;
@@ -150,11 +199,35 @@ fn city_cutscene_city(shrink: bool) -> [u64; 4] {
             if scan.pages.is_empty() && f % 15 == 0 {
                 let over = blocks.held_mb().saturating_sub(out[0] / 2) * MB;
                 let free = blocks.free_pages() as u64 * PAGE;
-                if let Some(r) = rule(1020, over, free, 30) {
+                if let Some(r) = rule(1020, over, free, 30, pack) {
                     scan.look(&e, f, r);
                 }
             }
             freed.extend(scan.take(&e, f));
+        }
+        // The last moves' copies are done.
+        e.pages.end_move(&left);
+        blocks.put(&left);
+        left.clear();
+        if pack && f > city {
+            if packing.pages.is_empty() && f % 15 == 0 {
+                let r = CompactRule {
+                    per_block: Blocks::N as u32,
+                    free: blocks.free_pages(),
+                    spare: reserve,
+                    fullest: 48,
+                    blocks: PLAN_BLOCKS,
+                };
+                packing.plan(&e, f, r);
+            }
+            let pool = std::cell::RefCell::new(&mut blocks);
+            let moves = packing.take(
+                &e,
+                f,
+                |n, out| pool.borrow_mut().take_outside(n, out),
+                |back| pool.borrow_mut().put(back),
+            );
+            left.extend(moves.iter().map(|m| m.from));
         }
         let backed: Vec<_> = plan.back.iter().map(|&p| (p, blocks.back())).collect();
         if f >= city + cut {
@@ -168,8 +241,9 @@ fn city_cutscene_city(shrink: bool) -> [u64; 4] {
         }
         out[1] = out[1].max(blocks.held_mb());
     }
-    // Every page named in the last frame is backed, each by its own backing.
-    let now: HashSet<u64> = near.into_iter().collect();
+    // Every page named in the last frame or pinned is backed, each by its own
+    // backing.
+    let now: HashSet<u64> = near.into_iter().chain(pinned).collect();
     let at: HashSet<Backing> = now
         .iter()
         .map(|&n| e.pages.backing(phys(n)).unwrap())
@@ -182,12 +256,147 @@ fn city_cutscene_city(shrink: bool) -> [u64; 4] {
 
 #[test]
 fn vk_cpu_shrink_undoes_the_cutscenes_ratchet() {
-    let [city, peak, after, backed] = city_cutscene_city(false);
+    let [city, peak, after, backed] = city_cutscene_city(false, false, None);
     eprintln!("refill alone: city {city} MB, peak {peak}, after {after}, {backed} MB backed");
-    let [city, peak, less, backed] = city_cutscene_city(true);
+    let [city, peak, less, backed] = city_cutscene_city(true, false, None);
     eprintln!("shrink: city {city} MB, peak {peak}, after {less}, {backed} MB backed");
     assert!(after > city * 9 / 10, "{after} MB kept without the shrink");
     assert!(less < after * 2 / 3, "{less} of {after} MB");
+}
+
+/// With one page in 40 pinned next to no block is ever cold whole: the shrink
+/// alone gives little back, and moving those pages gives back the rest.
+#[test]
+fn vk_cpu_pack_empties_the_blocks_that_pins_hold() {
+    let line = |what: &str, r: [u64; 4]| {
+        let [city, peak, after, backed] = r;
+        eprintln!("{what}: city {city} MB, peak {peak}, after {after}, {backed} MB backed");
+        r
+    };
+    let refill = line("refill alone", city_cutscene_city(false, false, Some(40)));
+    let shrink = line("shrink", city_cutscene_city(true, false, Some(40)));
+    let pack = line("shrink and pack", city_cutscene_city(true, true, Some(40)));
+    assert!(pack[2] < shrink[2] * 9 / 10, "{} of {}", pack[2], shrink[2]);
+    assert!(pack[2] < refill[2] * 2 / 3, "{} of {}", pack[2], refill[2]);
+}
+
+/// The release's own path on the card: live pages leave thin blocks with
+/// their bytes, whatever wrote those, and the blocks go back to the driver.
+#[test]
+fn vk_gpu_pack_moves_live_pages_with_their_bytes() {
+    struct Reset;
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            *CARD.lock().unwrap_or_else(PoisonError::into_inner) = None;
+        }
+    }
+    let Some(k) = Kit::for_test() else { return };
+    // 768 MiB, 192 blocks.
+    const PAGES: u64 = 12288;
+    let rig = Rig::new(k, 33, RING, true);
+    let _reset = Reset;
+    *PACKING.lock().unwrap_or_else(PoisonError::into_inner) = None;
+    let held = |rig: &Rig| rig.pool.lock().unwrap().bytes();
+    let before = held(&rig).0;
+    let gone = SectionId(9033);
+    // One page in 13 stays: some pinned, some named in every release.
+    let stays = |i: u64| i % 13 == 0;
+    for i in 0..PAGES {
+        if stays(i) {
+            rig.page_at(i, i as u32, (i % 250) as u8);
+        } else {
+            let p = PhysPage {
+                section: gone,
+                page: i as u32,
+            };
+            rig.bytes.put(p, pattern(1, PAGE as usize));
+            rig.engine.map(rig.va(i), p);
+        }
+    }
+    let live: Vec<u64> = (0..PAGES).filter(|&i| stays(i)).collect();
+    let at = |i: u64| Range::new(rig.va(i), 0x40);
+    let (pinned, named): (Vec<u64>, Vec<u64>) = live.iter().partition(|&&i| i % 2 == 0);
+    let named = recorded(&named.iter().map(|&i| at(i)).collect::<Vec<_>>(), &[]);
+    let release = |lists: &[&crate::list::Recorded]| {
+        let r = rig.release(lists);
+        rig.staging.recycle(r.epoch);
+        rig.retire_through(r.epoch);
+        r
+    };
+    // In the order of their addresses, so every block gets a few that stay.
+    for from in (0..PAGES).step_by(1024) {
+        for &i in pinned.iter().filter(|&&i| i / 1024 == from / 1024) {
+            rig.engine.pin(at(i));
+        }
+        let all = Range::new(rig.va(from), 1024 * PAGE);
+        release(&[&recorded(&[all], &[])]);
+    }
+    rig.engine.drop_section(gone);
+    release(&[&named]);
+    release(&[&named]);
+    let (start, free) = held(&rig);
+    assert!(free > 600 * MB, "{} MB free", free / MB);
+    // Bytes that only the card has, in a page it does not own: a write that
+    // no list declared. A copy from title memory would lose them.
+    let undeclared = live[14];
+    rig.pool_put(rig.va(undeclared), &[0xA5; 256]);
+    let was: Vec<Backing> = live
+        .iter()
+        .map(|&i| rig.engine.pages.backing(rig.phys(i as u32)).unwrap())
+        .collect();
+
+    // 98 % of the budget.
+    *CARD.lock().unwrap() = Some((980, 700 * MB));
+    let (mut frames, mut wrote) = (0u32, 0u8);
+    let written = live[21];
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    while held(&rig).0 > before + 330 * MB && std::time::Instant::now() < deadline {
+        // The title writes to a live page all the while.
+        wrote = (frames % 200) as u8 + 1;
+        rig.bytes
+            .patch(rig.phys(written as u32), 0x100, &[wrote; 64]);
+        let r = Range::new(rig.va(written) + 0x100, 64);
+        rig.engine.record(r, victory_mem::Producer::Hle);
+        release(&[&named]);
+        frames += 1;
+        if frames % 20 == 0 {
+            std::thread::sleep(std::time::Duration::from_millis(15));
+        }
+    }
+    let (end, end_free) = held(&rig);
+    let moved = (live.iter().zip(&was))
+        .filter(|&(&i, b)| rig.engine.pages.backing(rig.phys(i as u32)) != Some(*b))
+        .count();
+    eprintln!(
+        "vk_gpu_pack: {} MB held ({} free) -> {} MB ({} free) in {frames} releases, {moved} of {} \
+         live pages moved",
+        start / MB,
+        free / MB,
+        end / MB,
+        end_free / MB,
+        live.len()
+    );
+    assert!(end <= before + 330 * MB, "{} MB held", end / MB);
+    assert!(moved > 200, "{moved} moved");
+    *CARD.lock().unwrap() = Some((800, 0));
+    for _ in 0..4 {
+        release(&[&named]);
+    }
+    assert!(!rig.engine.pages.parked_any(), "every move is over");
+    for &i in &live {
+        let mut want = pattern((i % 250) as u8, PAGE as usize);
+        if i == undeclared {
+            want[..256].fill(0xA5);
+        } else if i == written {
+            want[0x100..0x140].fill(wrote);
+        }
+        let got = rig.pool_read(rig.va(i), PAGE);
+        same(&got, &want, &format!("live page {i}"));
+    }
+    for &i in &pinned {
+        rig.engine.unpin(at(i));
+    }
+    rig.finish();
 }
 
 /// The release's own path on the card: a cutscene's cold pages leave the

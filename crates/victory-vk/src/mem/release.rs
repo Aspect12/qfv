@@ -319,6 +319,10 @@ pub struct Prepared {
     device: ash::Device,
     /// The sparse pool's buffer (the copies' destination).
     pool: vk::Buffer,
+    /// Live pages that change their backing (`shrink::compact`): pool to
+    /// pool, ahead of `copies` and `zeros`; and the backings they leave.
+    moves: Vec<vk::BufferCopy>,
+    moved_from: Vec<Backing>,
     /// The copies `record` makes, in order (grouped by source buffer there).
     copies: Vec<CopyOp>,
     /// Pool offsets of the 64 KiB pages `record` fills with zero.
@@ -458,6 +462,18 @@ fn t32_class_c(engine: &victory_mem::Engine) -> String {
     )
 }
 
+/// The budget's watermarks (`VICTORY_VK_RES_HIGH`, `VICTORY_VK_RES_LOW`).
+fn watermarks() -> victory_mem::Watermarks {
+    static MARKS: std::sync::OnceLock<victory_mem::Watermarks> = std::sync::OnceLock::new();
+    *MARKS.get_or_init(|| {
+        let get = |k: &str| std::env::var(k).ok();
+        victory_mem::Watermarks::from_percent(
+            get("VICTORY_VK_RES_HIGH").as_deref(),
+            get("VICTORY_VK_RES_LOW").as_deref(),
+        )
+    })
+}
+
 /// The budget's reclaim of cold class B pages (main 12-03, run 1190: nothing
 /// called `Engine::reclaim_sections`, so the pool kept every page the card
 /// ever named: 0.2 to 6.9 GB in 420 frames, device use 18.9 GB of a 16 GB
@@ -517,10 +533,7 @@ fn reclaim_cold(
         let num = |k: &str, d: u64| get(k).and_then(|v| v.trim().parse().ok()).unwrap_or(d);
         Cfg {
             on: get("VICTORY_VK_RECLAIM").is_none_or(|v| v != "0"),
-            marks: victory_mem::Watermarks::from_percent(
-                get("VICTORY_VK_RES_HIGH").as_deref(),
-                get("VICTORY_VK_RES_LOW").as_deref(),
-            ),
+            marks: watermarks(),
             frames: num("VICTORY_VK_COLD_FRAMES", 30) as u32,
             max_pages: ((num("VICTORY_VK_RECLAIM_MB", 512) << 20) / PAGE).max(1) as usize,
             reserve: num("VICTORY_VK_RECLAIM_RESERVE_MB", 128) << 20,
@@ -737,7 +750,6 @@ fn reclaim_cold(
             chunk = eff_chunk,
             pressure_drain,
             total_freed_mb = (PAGES.load(Ordering::Relaxed) * PAGE) >> 20,
-            card_total = CARD_LEFT.load(Ordering::Relaxed),
             "vk memory path: budget reclaim of cold pages (chunked scan)"
         );
         if cold.is_empty() {
@@ -1052,6 +1064,12 @@ pub struct MemRelease {
     /// H30: where this release's freed backings went (the remap sources on
     /// the 10 s line), set by `before` for its flush (or the deferred one).
     remap_src: Mutex<RemapSrc>,
+    /// The old backings of moved pages (`shrink::compact`) whose copies the
+    /// card has done: the next release takes their parking pages back.
+    moved: Arc<Mutex<Vec<Backing>>>,
+    /// The queued binds move live pages: their flush waits for all the card
+    /// has to do.
+    moving: std::sync::atomic::AtomicBool,
 }
 
 /// H30: the backings one release let go of, by why (the `src=` counts of
@@ -2222,6 +2240,8 @@ impl MemRelease {
             sparse,
             totals: Totals::default(),
             remap_src: Mutex::new(RemapSrc::default()),
+            moved: Arc::default(),
+            moving: std::sync::atomic::AtomicBool::new(false),
         }
     }
 
@@ -2259,6 +2279,10 @@ impl MemRelease {
             }
             for &z in &p.zeros {
                 pool.stamp(q, v, z, PAGE);
+            }
+            for m in &p.moves {
+                pool.stamp(q, v, m.src_offset, PAGE);
+                pool.stamp(q, v, m.dst_offset, PAGE);
             }
             if let Some(b) = &p.base {
                 for &(_, o) in &b.pages {
@@ -2337,7 +2361,8 @@ impl MemRelease {
         // pin goes, under the log's lock: a page seen unpinned here is in
         // the log taken next), then the stamps.
         let narrow = crate::mem::sparse::sparse_narrow_wait_on();
-        let pinned = narrow && pool.remap_pinned(&|va| self.engine.pages.pinned(va));
+        let moving = self.moving.swap(false, Ordering::Relaxed);
+        let pinned = narrow && (moving || pool.remap_pinned(&|va| self.engine.pages.pinned(va)));
         let readers = [slot.readers[0].1, slot.readers[1].1];
         if narrow {
             stamp_unpinned(&mut pool, &self.engine.take_unpinned(), readers);
@@ -2450,6 +2475,13 @@ impl MemRelease {
             Vec::new()
         };
         note_rebacks(engine, frame, &reclaimed, &plan.back);
+        // Live pages out of the pool's thin blocks (`shrink`), and the
+        // backings that earlier moves left, their copies done.
+        let ended = std::mem::take(&mut *self.moved.lock().unwrap_or_else(PoisonError::into_inner));
+        if !ended.is_empty() {
+            engine.pages.end_move(&ended);
+        }
+        let moved = shrink::compact(engine, &self.sparse, dev, frame, &watermarks());
         // H30: this release's freed backings by why, for its flush's
         // remap-source counts (counters only).
         *self
@@ -2542,9 +2574,22 @@ impl MemRelease {
         // What to copy: each backed page whole, then the push runs. A page
         // with no pool address bound to its backing cannot be copied to: it
         // is left out.
-        let (fills, pushes) = {
+        let (fills, pushes, moves) = {
             let mut pool = lock_pool(&self.sparse);
             pool.bind(&binds);
+            // From the old backing's parking page to the page's address. (One
+            // that the title unmapped just now is parked itself.)
+            let moves: Vec<vk::BufferCopy> = moved
+                .iter()
+                .filter_map(|m| {
+                    Some(vk::BufferCopy {
+                        src_offset: pool.target(m.from)?,
+                        dst_offset: pool.target(m.to)?,
+                        size: PAGE,
+                    })
+                })
+                .collect();
+            self.moving.fetch_or(!moves.is_empty(), Ordering::Relaxed);
             let fills: Vec<(PhysPage, u64)> = backed
                 .iter()
                 .filter_map(|&(p, b)| pool.target(b).map(|o| (p, o)))
@@ -2565,7 +2610,7 @@ impl MemRelease {
                     pushes.push((run, off + u64::from(run.offset)));
                 }
             }
-            (fills, pushes)
+            (fills, pushes, moves)
         };
         // Wave 33: `pushes` is already sorted by `run.page`. When `fills` is
         // empty (99% of submissions), build `pages` and `push_page_idx` in one
@@ -3082,6 +3127,8 @@ impl MemRelease {
             ring_copies: None,
             device: dev.device.clone(),
             pool: pool_buffer,
+            moves,
+            moved_from: moved.iter().map(|m| m.from).collect(),
             copies: sink.copies,
             zeros,
             tickets: sink.tickets,
@@ -3092,6 +3139,7 @@ impl MemRelease {
                 .chain(reclaimed)
                 .chain(bypassed)
                 .map(|(_, b)| b)
+                .chain(ended)
                 .collect(),
             claims,
             claim_pages,
@@ -3106,7 +3154,11 @@ impl MemRelease {
     /// zero fills) or the hook added uploads: then lists on the other
     /// queues read what this release wrote (Neon 12-03, bug B).
     pub fn writes_anything(&self, p: &Prepared) -> bool {
-        !p.copies.is_empty() || !p.zeros.is_empty() || !p.uploads.is_empty() || p.wrote
+        !p.copies.is_empty()
+            || !p.zeros.is_empty()
+            || !p.moves.is_empty()
+            || !p.uploads.is_empty()
+            || p.wrote
     }
 }
 
@@ -3167,7 +3219,7 @@ impl MemRelease {
     }
 
     fn record_copies(&self, dev: &ash::Device, cb: vk::CommandBuffer, p: &Prepared) {
-        if p.copies.is_empty() && p.zeros.is_empty() {
+        if p.copies.is_empty() && p.zeros.is_empty() && p.moves.is_empty() {
             return;
         }
         // Earlier work on the pool's bytes finishes before the first write.
@@ -3175,12 +3227,25 @@ impl MemRelease {
             .src_stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS)
             .src_access_mask(vk::AccessFlags2::MEMORY_WRITE)
             .dst_stage_mask(vk::PipelineStageFlags2::ALL_TRANSFER)
-            .dst_access_mask(vk::AccessFlags2::TRANSFER_WRITE)];
+            .dst_access_mask(vk::AccessFlags2::TRANSFER_READ | vk::AccessFlags2::TRANSFER_WRITE)];
         // SAFETY: `cb` is recording; every buffer named below lives until the
         // release's epoch passes (the pool for good, the sources through the
         // ring's tickets or `Retire`).
         unsafe {
             dev.cmd_pipeline_barrier2(cb, &vk::DependencyInfo::default().memory_barriers(&before));
+            if !p.moves.is_empty() {
+                // Moved pages first: a push to one of them is newer.
+                dev.cmd_copy_buffer(cb, p.pool, p.pool, &p.moves);
+                if !p.copies.is_empty() || !p.zeros.is_empty() {
+                    let moved = [vk::MemoryBarrier2::default()
+                        .src_stage_mask(vk::PipelineStageFlags2::ALL_TRANSFER)
+                        .src_access_mask(vk::AccessFlags2::TRANSFER_WRITE)
+                        .dst_stage_mask(vk::PipelineStageFlags2::ALL_TRANSFER)
+                        .dst_access_mask(vk::AccessFlags2::TRANSFER_WRITE)];
+                    let dep = vk::DependencyInfo::default().memory_barriers(&moved);
+                    dev.cmd_pipeline_barrier2(cb, &dep);
+                }
+            }
             for &dst in &p.zeros {
                 dev.cmd_fill_buffer(cb, p.pool, dst, PAGE, 0);
             }
@@ -3321,6 +3386,16 @@ impl MemRelease {
             self.staging.commit(&tickets, commit_at);
         }
         let t3 = std::time::Instant::now();
+        if !p.moved_from.is_empty() {
+            let (moved, from) = (self.moved.clone(), p.moved_from);
+            retire.after(
+                commit_at,
+                Box::new(move || {
+                    let mut m = moved.lock().unwrap_or_else(PoisonError::into_inner);
+                    m.extend(from);
+                }),
+            );
+        }
         if !p.free.is_empty() {
             let sparse = self.sparse.clone();
             let device = p.device.clone();

@@ -3969,6 +3969,25 @@ impl Engine {
         self.pages.shrink_scan(now, rule, |p| card.contains(p))
     }
 
+    /// [`PageTable::compact_plan`] with the card's pages left where they are.
+    ///
+    /// [`PageTable::compact_plan`]: crate::page::PageTable::compact_plan
+    pub fn compact_plan(
+        &self,
+        rule: crate::page::compact::CompactRule,
+    ) -> crate::page::compact::CompactPlan {
+        let card = self.owners.card_owned_pages();
+        self.pages.compact_plan(rule, |p| card.contains(p))
+    }
+
+    /// Whether `phys` may get another backing now: it has one in `blocks` (what
+    /// this returns) and is the CPU's. Only the submitting thread claims pages
+    /// for the card, so what it reads here stays so until it submits.
+    pub fn movable(&self, phys: PhysPage, blocks: impl Fn(u32) -> bool) -> Option<Backing> {
+        let b = self.pages.backing(phys)?;
+        (blocks(b.block) && !crate::copy::card_owned(self.owners.owner(phys))).then_some(b)
+    }
+
     /// H29 (the budget's reclaim in chunks): of `candidates` (a list
     /// [`PageTable::cold`] gave a little earlier, in its order), the ones
     /// still cold by the same rule ([`PageTable::still_cold`]) are reclaimed

@@ -1192,6 +1192,31 @@ impl SparsePool {
         Ok(out)
     }
 
+    /// Up to `n` free backings in blocks that have a page in use and are not in
+    /// `out`, the fullest first: where pages of the blocks `out` go.
+    pub(crate) fn take_outside(
+        &mut self,
+        n: usize,
+        out: &std::collections::HashSet<u32>,
+    ) -> Vec<Backing> {
+        let mut blocks: Vec<(usize, u32)> = (0..self.blocks.len())
+            .filter(|&i| self.blocks[i].is_some() && !out.contains(&(i as u32)))
+            .map(|i| (self.free_by_block[i].len(), i as u32))
+            .filter(|&(free, _)| free > 0 && free < block_pages() as usize)
+            .collect();
+        blocks.sort_unstable();
+        let mut got = Vec::with_capacity(n);
+        for (_, block) in blocks {
+            while got.len() < n
+                && let Some(page) = self.free_by_block[block as usize].pop()
+            {
+                got.push(Backing { block, page });
+            }
+        }
+        self.free_count -= got.len();
+        got
+    }
+
     /// One more 64 MiB block (reusing a freed slot if any), its backings
     /// pushed so that page 0 comes out first.
     fn new_block(&mut self, dev: &Device) -> Result<()> {
