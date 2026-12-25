@@ -853,11 +853,13 @@ const ACCEL_SLAB_BYTES_TIGHT: u64 = 8 << 20;
 const ACCEL_SLAB_MAX_ALLOC: u64 = 8 << 20;
 
 fn accel_slab_class(aligned: u64) -> (u8, u64) {
-    let tight = crate::mem::tight_vram();
+    // Smaller slabs strand less: at 8 and 16 MiB half of what the slabs held
+    // was free (12-25: 376 MB for 189 live).
+    let small = crate::mem::by_vram(true, true, false);
     if aligned <= ACCEL_SMALL_CLASS_MAX {
         (
             0,
-            if tight {
+            if small {
                 ACCEL_SMALL_SLAB_BYTES_TIGHT
             } else {
                 ACCEL_SMALL_SLAB_BYTES
@@ -866,7 +868,7 @@ fn accel_slab_class(aligned: u64) -> (u8, u64) {
     } else {
         (
             1,
-            if tight {
+            if small {
                 ACCEL_SLAB_BYTES_TIGHT
             } else {
                 ACCEL_SLAB_BYTES

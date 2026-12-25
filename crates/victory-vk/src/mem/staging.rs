@@ -85,7 +85,7 @@ pub fn detile_vram() -> bool {
 }
 
 /// Bytes the `Card` direction may hold (`VICTORY_VK_DETILE_VRAM_MB`, 128;
-/// 32 on tight-VRAM cards <= 13 GiB).
+/// 64 on 16 GB cards, 32 on tight-VRAM ones <= 13 GiB).
 pub(crate) fn card_cap() -> u64 {
     static ENV: std::sync::OnceLock<Option<u64>> = std::sync::OnceLock::new();
     let env = *ENV.get_or_init(|| {
@@ -93,7 +93,7 @@ pub(crate) fn card_cap() -> u64 {
             .ok()
             .and_then(|v| v.parse::<u64>().ok())
     });
-    let default_mb = if super::tight_vram() { 32 } else { 128 };
+    let default_mb = super::by_vram(32, 64, 128);
     env.unwrap_or(default_mb) << 20
 }
 

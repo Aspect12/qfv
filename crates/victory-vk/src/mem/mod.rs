@@ -105,6 +105,7 @@ pub fn init_vram_profile(dev: &Device) {
         ballast_mb = ballast >> 20,
         effective_vram_mb = effective >> 20,
         tight_vram = tight_vram(),
+        mid_vram = mid_vram(),
         "vk vram profile initialized"
     );
 }
@@ -140,6 +141,46 @@ pub fn tight_vram() -> bool {
         return b;
     }
     tight_vram_for(None, effective_vram_bytes())
+}
+
+/// The largest card of the middle profile ([`mid_vram`]): 16 GB ones
+/// (~15,995 MiB).
+pub const MID_VRAM_CEILING_BYTES: u64 = 17_408 << 20;
+
+fn mid_vram_for(env: Option<&str>, tight: bool, effective_bytes: u64) -> bool {
+    match env.map(|v| v.trim().to_ascii_lowercase()).as_deref() {
+        Some("1" | "on" | "true") => !tight,
+        Some("0" | "off" | "false") => false,
+        _ => (TIGHT_VRAM_CEILING_BYTES + 1..=MID_VRAM_CEILING_BYTES).contains(&effective_bytes),
+    }
+}
+
+/// Whether this card is on the middle profile (`VICTORY_VK_MID_VRAM`; unset:
+/// over 13 GiB and up to 17). At 4K with ray tracing a 16 GB card is as full
+/// as a 12 GB one (12-25: at 96-99 % of its budget for 99 % of 93 minutes),
+/// but had every buffer at the size meant for a card with room. This profile
+/// takes the reservations down, each to a size over the tight profile's, and
+/// only where running out is no error (a counted fall-back to host memory). It
+/// lowers no texture, and nothing whose cut has cost frame time before: not
+/// the kept mips, the texture-header hold or the scratch stock of the ray
+/// tracing builds.
+#[inline]
+pub fn mid_vram() -> bool {
+    static ENV: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
+    let env = ENV.get_or_init(|| std::env::var("VICTORY_VK_MID_VRAM").ok());
+    mid_vram_for(env.as_deref(), tight_vram(), effective_vram_bytes())
+}
+
+/// One of three sizes, by the card's profile.
+#[inline]
+pub(crate) fn by_vram<T>(tight: T, mid: T, full: T) -> T {
+    if tight_vram() {
+        tight
+    } else if mid_vram() {
+        mid
+    } else {
+        full
+    }
 }
 
 /// Live physical VRAM ballast allocated for `VICTORY_VK_SIM_VRAM_MB`.
@@ -547,5 +588,23 @@ mod sim_vram_tests {
         assert!(!tight_vram_for(None, 24576 << 20));
         assert!(tight_vram_for(Some("1"), 15995 << 20));
         assert!(!tight_vram_for(Some("0"), 12288 << 20));
+    }
+
+    #[test]
+    fn mid_vram_is_for_16gb_cards_alone() {
+        for (mb, mid) in [
+            (0u64, false),
+            (12288, false),
+            (13312, false),
+            (15995, true),
+            (16384, true),
+            (20480, false),
+            (24576, false),
+        ] {
+            assert_eq!(mid_vram_for(None, false, mb << 20), mid, "{mb} MB");
+        }
+        assert!(!mid_vram_for(Some("0"), false, 15995 << 20));
+        assert!(mid_vram_for(Some("1"), false, 24576 << 20));
+        assert!(!mid_vram_for(Some("1"), true, 12288 << 20), "tight wins");
     }
 }
