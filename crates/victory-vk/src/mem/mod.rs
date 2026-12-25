@@ -351,6 +351,10 @@ pub fn budget(dev: &Device) -> victory_mem::Budget {
         cap_budget(out, wddm::capacity()),
         SIM_BALLAST_BYTES.load(std::sync::atomic::Ordering::Relaxed),
     );
+    let out = hold_back(
+        out,
+        FEATURE_RESERVE.load(std::sync::atomic::Ordering::Relaxed),
+    );
     note_fill(&out);
     out
 }
@@ -462,6 +466,17 @@ pub fn device_fill_fast(dev: &Device) -> f64 {
 /// the smaller of Vulkan's and the WDDM one [`budget`] last read). Host
 /// figures are left at zero.
 pub fn budget_fast(dev: &Device) -> victory_mem::Budget {
+    let out = budget_whole(dev);
+    let out = hold_back(
+        out,
+        FEATURE_RESERVE.load(std::sync::atomic::Ordering::Relaxed),
+    );
+    note_fill(&out);
+    out
+}
+
+/// [`budget_fast`] without what [`set_feature_reserve`] holds back.
+pub fn budget_whole(dev: &Device) -> victory_mem::Budget {
     let mut mb = vk::PhysicalDeviceMemoryBudgetPropertiesEXT::default();
     let mut p2 = vk::PhysicalDeviceMemoryProperties2::default().push_next(&mut mb);
     // SAFETY: a plain query on our physical device; `mb` outlives the call.
@@ -488,12 +503,30 @@ pub fn budget_fast(dev: &Device) -> victory_mem::Budget {
             out.device_budget.min(os)
         };
     }
-    let out = apply_sim_ballast(
+    apply_sim_ballast(
         cap_budget(out, wddm::capacity()),
         SIM_BALLAST_BYTES.load(std::sync::atomic::Ordering::Relaxed),
-    );
-    note_fill(&out);
-    out
+    )
+}
+
+/// Bytes of the card's budget held back for memory a library is about to take
+/// (DLSS's features: NGX allocates them itself, at WDDM's default priority of
+/// 0.5, so on a full card they are demoted before any texture of ours).
+static FEATURE_RESERVE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Holds `bytes` of the budget back (0: none) until the next call: everything
+/// that reads [`budget`] or [`budget_fast`] sees a smaller card, so textures,
+/// kept mips, structures and the sparse pool make room as they do under any
+/// other pressure, and nothing grows into it.
+pub fn set_feature_reserve(bytes: u64) {
+    FEATURE_RESERVE.store(bytes, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// `b` with `bytes` less device budget, but never under three quarters of it
+/// (nor 0, which means "no figure").
+fn hold_back(mut b: victory_mem::Budget, bytes: u64) -> victory_mem::Budget {
+    b.device_budget -= bytes.min(b.device_budget / 4);
+    b
 }
 
 #[cfg(test)]
@@ -516,6 +549,26 @@ mod sim_vram_tests {
         // No budget figure stays none; a figure never becomes none.
         assert_eq!(cap_budget(Default::default(), Some(5)).device_budget, 0);
         assert_eq!(cap_budget(b, Some(0)).device_budget, 1);
+    }
+
+    #[test]
+    fn vk_cpu_a_feature_reserve_makes_pressure_and_never_takes_the_budget() {
+        let marks = victory_mem::Watermarks::DEFAULT;
+        // A 16 GB card just under the high line.
+        let b = victory_mem::Budget {
+            device_usage: 13_400 << 20,
+            device_budget: 14_900 << 20,
+            ..Default::default()
+        };
+        assert_eq!(hold_back(b, 0), b);
+        assert_eq!(b.headroom(&marks).pressure, 0);
+        let held = hold_back(b, 520 << 20);
+        assert_eq!(held.device_usage, b.device_usage);
+        assert!(held.headroom(&marks).pressure > 0);
+        assert_eq!(held.headroom(&marks).room, 0);
+        // A small card keeps most of its budget; no figure stays none.
+        assert_eq!(hold_back(b, u64::MAX).device_budget, 11_175 << 20);
+        assert_eq!(hold_back(Default::default(), 1 << 30).device_budget, 0);
     }
 
     #[test]

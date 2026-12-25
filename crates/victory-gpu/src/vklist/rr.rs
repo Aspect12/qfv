@@ -172,7 +172,8 @@ impl Side {
     /// The armed G-buffer pass's RT0..2 copied into our set of this frame (raw
     /// bits: an sRGB RT0 stays encoded) and stamped on the card.
     pub(super) fn record_gbuffer_copy(&mut self, p: Pending) {
-        if self.failed.is_some() || !matches!(self.phase, Phase::Open(_)) {
+        // A pass armed before RR was turned off: its images are gone.
+        if !sl::rr_armed() || self.failed.is_some() || !matches!(self.phase, Phase::Open(_)) {
             return;
         }
         let b = self.b;
@@ -507,7 +508,6 @@ impl Side {
         up: &Upscale,
         ri: &rr::RrInputs,
     ) -> Result<(), &'static str> {
-        crate::vk_tex::mips::reserve_rr();
         self.flush_deferred();
         if self.failed.is_some() {
             return Err("the list's recording had failed");
@@ -803,11 +803,10 @@ impl Side {
         }
 
         let id = sl::next_id();
-        let mut p =
-            sl::prepare_rr(cam, &ri.view, up.pre_exposure, cam.reset, id).map_err(|why| {
-                sl::once!(warn, "DLSS RR: an upscaling was left to SR: {why}");
-                "DLSS RR's options or constants were refused"
-            })?;
+        let p = sl::prepare_rr(cam, &ri.view, up.pre_exposure, cam.reset, id).map_err(|why| {
+            sl::once!(warn, "DLSS RR: an upscaling was left to SR: {why}");
+            "DLSS RR's options or constants were refused"
+        })?;
         if !sl::used(up, sl::EXPOSURE) {
             sl::once!(
                 info,
@@ -916,9 +915,8 @@ impl Side {
         }
         rr::note_queue(rr::Q_EVAL, queue, b.dev.queues.compute_apart());
         sl::recorded(up, &p, code, &formats);
-        sl::rr_evaluated(&mut p);
         drop(p);
-        sl::rr_say_state();
+        sl::rr_say_state(cam.output);
         rr::say_counters(state.counters());
         sl::once!(
             info,
