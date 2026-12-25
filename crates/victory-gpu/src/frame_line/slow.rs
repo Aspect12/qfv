@@ -124,6 +124,8 @@ struct Peaks {
     /// `[ring_ww_wait, ring_sync, tex_walk]` (ns).
     hook: [u64; 3],
     sync_max_ns: u64,
+    /// The memory half's phase with the longest single time.
+    mem: (&'static str, u64),
 }
 
 /// A present: the frame since the last one, and its line if it was slow.
@@ -138,6 +140,7 @@ pub(crate) fn presented() {
         host: cg::take_frame_host(),
         hook: victory_vk::submit::take_hook_frame_max(),
         sync_max_ns: crate::vkq::TITLE_SIDE_NS[crate::vkq::TS_SYNC_MAX].swap(0, Relaxed),
+        mem: victory_vk::mem::release::take_frame_phase_max(),
     };
     let mut guard = STATE.lock().unwrap_or_else(|e| e.into_inner());
     let Some(s) = guard.as_mut() else {
@@ -251,7 +254,7 @@ fn text(a: &Snap, b: &Snap, pk: &Peaks, ms: f64, mem: [u64; 4], n: [u64; 4]) -> 
          | title: pipe_wait_ms={:.1} (push={:.1} present_job={:.1} drain={:.1}) entry_ms={:.1} \
          sync_heaps_ms={:.1} sync_max_ms={:.1} \
          | release: n={rel_n} ms={rel_ms:.1} max={rel_max:.1} top={}:{:.1} \
-         [{} {} {} {} {} {}] ring_ww_max={:.1} ring_sync_max={:.1} tex_hook_max={:.1} \
+         [{} {} {} {} {} {}] mem_top={}:{:.1} ring_ww_max={:.1} ring_sync_max={:.1} tex_hook_max={:.1} \
          pipe_worker_ms={:.1} release_hook_ms={:.1} \
          | present: handoff_ms={:.1} pres_khr_ms={:.1}/{} gate_ms={:.1} n2_wait_ms={:.1} \
          acquire_ms={:.1} skipped={} \
@@ -277,6 +280,8 @@ fn text(a: &Snap, b: &Snap, pk: &Peaks, ms: f64, mem: [u64; 4], n: [u64; 4]) -> 
         hs(Host::QsubLock),
         hs(Host::QsubCall),
         hs(Host::WaitPending),
+        pk.mem.0,
+        pk.mem.1 as f64 / 1e6,
         pk.hook[0] as f64 / 1e6,
         pk.hook[1] as f64 / 1e6,
         pk.hook[2] as f64 / 1e6,
@@ -355,6 +360,7 @@ mod tests {
             host,
             hook: [1_000_000, 2_000_000, 3_000_000],
             sync_max_ns: 0,
+            mem: ("hash", 19_500_000),
         };
         let t = text(
             &a,
@@ -366,6 +372,7 @@ mod tests {
         );
         assert!(t.contains("ms=53.0"), "{t}");
         assert!(t.contains("top=mem_before:21.0"), "{t}");
+        assert!(t.contains("mem_top=hash:19.5"), "{t}");
         assert!(t.contains("release: n=12 ms=40.0 max=25.7"), "{t}");
         assert!(t.contains("bind_sparse=1/5.0/5.0"), "{t}");
         assert!(t.contains("pres_khr_ms=7.0/1"), "{t}");

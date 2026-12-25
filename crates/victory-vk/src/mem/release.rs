@@ -64,7 +64,33 @@ use crate::mem::sparse::SparsePool;
 use crate::mem::staging::{Direction, StagingRing, Ticket};
 use crate::submit::Retire;
 
+mod scan;
 mod shrink;
+mod slice;
+
+/// A switch that is on unless `0` / `off`.
+fn unless_off(name: &str) -> bool {
+    std::env::var(name).map_or(true, |v| {
+        let v = v.trim();
+        v != "0" && !v.eq_ignore_ascii_case("off")
+    })
+}
+
+/// What a cold scan was asked and found: the scan's frame, the free list and
+/// the card's figures then (for the log), how many pages were wanted, and the
+/// pages.
+struct ColdScan {
+    frame: u32,
+    pool_free: u64,
+    budget: victory_mem::Budget,
+    want: usize,
+    cold: Vec<PhysPage>,
+}
+
+static COLD_SCAN: scan::Slot<ColdScan> = scan::Slot::new();
+
+/// Pages the budget's reclaim has freed since the start.
+static PAGES: AtomicU64 = AtomicU64::new(0);
 
 /// Ring and overflow pieces start on this boundary.
 const ALIGN: u64 = 16;
@@ -491,7 +517,7 @@ fn t32_class_c(engine: &victory_mem::Engine) -> String {
 ///
 /// [`PageTable::note_recalled`]: victory_mem::page::PageTable::note_recalled
 fn reclaim_cold(
-    engine: &victory_mem::Engine,
+    engine: &Arc<victory_mem::Engine>,
     dev: &Device,
     frame: u32,
     pool_free: u64,
@@ -510,7 +536,6 @@ fn reclaim_cold(
     static CFG: OnceLock<Cfg> = OnceLock::new();
     static START: OnceLock<Instant> = OnceLock::new();
     static NEXT_MS: AtomicU64 = AtomicU64::new(0);
-    static PAGES: AtomicU64 = AtomicU64::new(0);
     static CARD_LEFT: AtomicU64 = AtomicU64::new(0);
     let cfg = CFG.get_or_init(|| {
         let get = |k: &str| std::env::var(k).ok();
@@ -548,7 +573,16 @@ fn reclaim_cold(
             .compare_exchange(rep, now_ms, Ordering::Relaxed, Ordering::Relaxed)
             .is_ok()
     {
-        let b = super::budget(dev);
+        // The report runs in a release: without the DXGI factory a full
+        // budget makes.
+        let b = if scan::on() {
+            victory_mem::Budget {
+                host_usage: super::usage(dev).host_usage,
+                ..super::budget_fast(dev)
+            }
+        } else {
+            super::budget(dev)
+        };
         let g = engine.guards.counters();
         tracing::info!(
             frame,
@@ -675,6 +709,31 @@ fn reclaim_cold(
         PAGES.fetch_add(freed.len() as u64, Ordering::Relaxed);
         return freed;
     }
+    let background = scan::on();
+    // A scan made in the background since: its pages go from here.
+    match COLD_SCAN.take() {
+        scan::Taken::Idle => {}
+        scan::Taken::Running => return Vec::new(),
+        scan::Taken::Done(s) => {
+            let freed = keep_scan(
+                engine,
+                s,
+                frame,
+                eff_frames,
+                pool_free,
+                eff_trigger,
+                eff_chunk,
+            );
+            match &freed {
+                Some(f) => {
+                    PAGES.fetch_add(f.len() as u64, Ordering::Relaxed);
+                }
+                // Nothing is cold: not again at once.
+                None => NEXT_MS.store(now_ms + 1000, Ordering::Relaxed),
+            }
+            return freed.unwrap_or_default();
+        }
+    }
     let next = NEXT_MS.load(Ordering::Relaxed);
     if now_ms < next {
         return Vec::new();
@@ -690,14 +749,26 @@ fn reclaim_cold(
     // The cheap fill first (T1.8): the full budget (a DXGI factory per
     // call) only above the ceiling (the high mark, or Wave D's lower one),
     // or every 2 s to refresh the WDDM figure the cheap one uses.
+    //
+    // `VICTORY_VK_RECLAIM_ASYNC`: the WDDM figure is read again on the scan's
+    // thread, and the cheap fill is all that is asked here (a full one the
+    // first time, when there is no WDDM figure yet).
     static FULL_MS: AtomicU64 = AtomicU64::new(0);
-    if now_ms.saturating_sub(FULL_MS.load(Ordering::Relaxed)) < 2_000
-        && super::device_fill_fast(dev) <= ceiling
-    {
-        return Vec::new();
-    }
-    FULL_MS.store(now_ms, Ordering::Relaxed);
-    let b = super::budget(dev);
+    let full_ms = FULL_MS.load(Ordering::Relaxed);
+    let stale = full_ms == 0 || now_ms.saturating_sub(full_ms) >= 2_000;
+    let b = if background && full_ms != 0 {
+        if stale && let Some(luid) = super::device_luid(dev) {
+            FULL_MS.store(now_ms, Ordering::Relaxed);
+            scan::refresh_budget(luid);
+        }
+        super::budget_fast(dev)
+    } else {
+        if !stale && super::device_fill_fast(dev) <= ceiling {
+            return Vec::new();
+        }
+        FULL_MS.store(now_ms, Ordering::Relaxed);
+        super::budget(dev)
+    };
     if b.device_budget == 0 || b.device_fill() <= ceiling {
         return Vec::new();
     }
@@ -725,32 +796,29 @@ fn reclaim_cold(
         // H29: the scan once; its pages go a chunk a release from here.
         // 12-17: without the card-owned pages (the reclaim cannot free
         // them; `victory_mem::Engine::cold_for_reclaim`).
-        let cold = engine.cold_for_reclaim(frame, eff_frames, want);
-        let found = cold.len();
-        tracing::info!(
+        let on = engine.clone();
+        COLD_SCAN.start(background, move |walk| ColdScan {
             frame,
-            usage_mb = b.device_usage >> 20,
-            budget_mb = b.device_budget >> 20,
-            pool_free_mb = pool_free >> 20,
+            pool_free,
+            budget: b,
             want,
-            found,
-            chunk = eff_chunk,
-            pressure_drain,
-            total_freed_mb = (PAGES.load(Ordering::Relaxed) * PAGE) >> 20,
-            card_total = CARD_LEFT.load(Ordering::Relaxed),
-            "vk memory path: budget reclaim of cold pages (chunked scan)"
-        );
-        if cold.is_empty() {
+            cold: on.cold_for_reclaim_walk(frame, eff_frames, want, walk),
+        });
+        let scan::Taken::Done(s) = COLD_SCAN.take() else {
+            return Vec::new();
+        };
+        let Some(freed) = keep_scan(
+            engine,
+            s,
+            frame,
+            eff_frames,
+            pool_free,
+            eff_trigger,
+            eff_chunk,
+        ) else {
             NEXT_MS.store(now_ms + 1000, Ordering::Relaxed);
             return Vec::new();
-        }
-        {
-            let mut c = lock_chunk_cache();
-            c.pages = cold.into();
-            c.frame = frame;
-        }
-        let freed = reclaim_chunk(engine, frame, eff_frames, pool_free, eff_trigger, eff_chunk)
-            .unwrap_or_default();
+        };
         PAGES.fetch_add(freed.len() as u64, Ordering::Relaxed);
         return freed;
     }
@@ -774,6 +842,40 @@ fn reclaim_cold(
         "vk memory path: budget reclaim of cold pages"
     );
     freed
+}
+
+/// A finished cold scan's pages, kept for the releases' chunks, and this
+/// release's own chunk of them (`None`: the scan found nothing).
+fn keep_scan(
+    engine: &victory_mem::Engine,
+    s: ColdScan,
+    frame: u32,
+    frames: u32,
+    pool_free: u64,
+    trigger: u64,
+    chunk: usize,
+) -> Option<Vec<(PhysPage, Backing)>> {
+    tracing::info!(
+        frame,
+        scan_frame = s.frame,
+        usage_mb = s.budget.device_usage >> 20,
+        budget_mb = s.budget.device_budget >> 20,
+        pool_free_mb = s.pool_free >> 20,
+        want = s.want,
+        found = s.cold.len(),
+        chunk,
+        total_freed_mb = (PAGES.load(Ordering::Relaxed) * PAGE) >> 20,
+        "vk memory path: budget reclaim of cold pages (chunked scan)"
+    );
+    if s.cold.is_empty() {
+        return None;
+    }
+    {
+        let mut c = lock_chunk_cache();
+        c.pages = s.cold.into();
+        c.frame = s.frame;
+    }
+    Some(reclaim_chunk(engine, frame, frames, pool_free, trigger, chunk).unwrap_or_default())
 }
 
 /// H29 (`VICTORY_VK_BIND_AFTER_DMA`, on by default; `=0` / `off` off): a
@@ -829,8 +931,8 @@ pub(crate) static BIND_AFTER_DMA: [AtomicU64; 2] = [const { AtomicU64::new(0) };
 /// that batch waits for the card's readers anyway, so the chunk's zero binds
 /// add no wait of their own (run 2418: 423 of 447 flushes held a remap).
 /// When the free list is under a quarter of the reserve, a chunk goes with
-/// any release. The kept pages are dropped once the free list holds twice
-/// the trigger, or after [`CHUNK_MAX_FRAMES`].
+/// any release. A frame's chunks together take at most [`slice`]'s time. The
+/// kept pages are dropped once the free list holds twice the trigger, or after [`CHUNK_MAX_FRAMES`].
 ///
 /// Sound as the one-shot reclaim is: the same pages by the same rule, the
 /// same zero binds and frees through the release that takes them, each page
@@ -903,7 +1005,8 @@ fn reclaim_chunk(
         return None;
     }
     let age = frame.wrapping_sub(c.frame);
-    if age > CHUNK_MAX_FRAMES || pool_free >= 2 * trigger {
+    // (A scan made beside the releases may be a frame ahead of a late one.)
+    if age as i32 > CHUNK_MAX_FRAMES as i32 || pool_free >= 2 * trigger {
         CHUNK_STATS[7].fetch_add(1, Ordering::Relaxed);
         c.pages.clear();
         return None;
@@ -915,13 +1018,22 @@ fn reclaim_chunk(
         return Some(Vec::new());
     }
     let n = chunk.min(c.pages.len());
-    let take: Vec<PhysPage> = c.pages.drain(..n).collect();
+    let (mut freed, mut card) = (Vec::new(), 0);
+    let n = slice::SPENT.run(frame, slice::limit(), urgent, n, |k| {
+        let take: Vec<PhysPage> = c.pages.drain(..k).collect();
+        let (f, left) = engine.reclaim_pages(frame, frames, &take);
+        freed.extend(f);
+        card += left.len();
+    });
     drop(c);
-    let (freed, card) = engine.reclaim_pages(frame, frames, &take);
+    if n == 0 {
+        // This frame's time is up.
+        return Some(freed);
+    }
     CHUNK_STATS[0].fetch_add(1, Ordering::Relaxed);
     CHUNK_STATS[1].fetch_add(n as u64, Ordering::Relaxed);
     CHUNK_STATS[2].fetch_add(freed.len() as u64, Ordering::Relaxed);
-    CHUNK_STATS[3].fetch_add(card.len() as u64, Ordering::Relaxed);
+    CHUNK_STATS[3].fetch_add(card as u64, Ordering::Relaxed);
     CHUNK_STATS[if rode { 4 } else { 5 }].fetch_add(1, Ordering::Relaxed);
     Some(freed)
 }
@@ -971,7 +1083,14 @@ fn note_rebacks(
             }
         }
         if !reclaimed.is_empty() {
-            m.retain(|_, at| frame.wrapping_sub(*at) <= REBACK_FRAMES);
+            // The map holds every page of the last 600 frames (100,000 and
+            // more under pressure): walked now and then, not in each release
+            // that takes a chunk. An old one still in it is told by its age.
+            static PRUNED: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+            if frame.wrapping_sub(PRUNED.load(Ordering::Relaxed)) >= 64 {
+                PRUNED.store(frame, Ordering::Relaxed);
+                m.retain(|_, at| frame.wrapping_sub(*at) <= REBACK_FRAMES);
+            }
             for (p, _) in reclaimed {
                 m.insert(*p, frame);
             }
@@ -1081,6 +1200,39 @@ impl RemapSrc {
 /// Sub-phase ns totals of `MemRelease::before` (outside `begin_submission`):
 /// `[arm, binds, with_bytes_overhead, par_hash, judge, copy, prep, post, reclaim, back, backed]`.
 static REL_SUB_NS: [AtomicU64; 13] = [const { AtomicU64::new(0) }; 13];
+/// The phases' names in the slow-frame line, and `begin_submission`'s after
+/// them.
+const REL_SUB_NAMES: [&str; 14] = [
+    "arm", "binds", "bytes", "hash", "judge", "copy", "prep", "post", "reclaim", "back", "backed",
+    "flush", "cbase", "begin",
+];
+/// Each phase's longest single time since [`take_frame_phase_max`].
+static REL_SUB_MAX: [AtomicU64; 14] = [const { AtomicU64::new(0) }; 14];
+
+/// Phase `i` took `ns`.
+fn rel_sub(i: usize, ns: u64) {
+    REL_SUB_NS[i].fetch_add(ns, Ordering::Relaxed);
+    REL_SUB_MAX[i].fetch_max(ns, Ordering::Relaxed);
+}
+
+/// The phase of the memory half with the longest single time since the last
+/// call, and that time (ns): what a slow frame's `mem_before` was. `post`
+/// holds `flush` and `cbase`: it is named only if neither is most of it.
+pub fn take_frame_phase_max() -> (&'static str, u64) {
+    longest_phase(std::array::from_fn(|i| {
+        REL_SUB_MAX[i].swap(0, Ordering::Relaxed)
+    }))
+}
+
+fn longest_phase(mut ns: [u64; 14]) -> (&'static str, u64) {
+    let inside = ns[11].max(ns[12]);
+    if inside * 2 > ns[7] {
+        ns[7] = 0;
+    }
+    let i = (0..ns.len()).max_by_key(|&i| ns[i]).unwrap_or(0);
+    (REL_SUB_NAMES[i], ns[i])
+}
+
 /// Wave 49 + 50: 10 s counters for `rel[hash]` — `[subs, runs, hashed_bytes, changed_bytes, skip_hot]`.
 static REL_HASH_STATS: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
 
@@ -1680,6 +1832,7 @@ pub fn run_parallel<F: Fn(usize, usize) + Sync>(threads: usize, f: F) {
                             // so the closure behind the words is alive.
                             let trait_obj: &(dyn Fn(usize, usize) + Sync) =
                                 unsafe { std::mem::transmute([fn_data, fn_vtable]) };
+                            let up = crate::feed_prio::share(2);
                             let ran =
                                 std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                                     let mut n = 0u64;
@@ -1706,6 +1859,8 @@ pub fn run_parallel<F: Fn(usize, usize) + Sync>(threads: usize, f: F) {
                                     .unwrap_or_else(PoisonError::into_inner);
                                 pool.finished.notify_one();
                             }
+                            // Once the caller knows.
+                            drop(up);
                             continue;
                         }
                         let active = pool.active.load(Ordering::Relaxed);
@@ -2377,7 +2532,7 @@ impl MemRelease {
         p.bind_deferred = false;
         p.binds_at = self.flush_binds(dev, reserve)?;
         BIND_AFTER_DMA[1].fetch_add(1, Ordering::Relaxed);
-        REL_SUB_NS[11].fetch_add(t_flush.elapsed().as_nanos() as u64, Ordering::Relaxed);
+        rel_sub(11, t_flush.elapsed().as_nanos() as u64);
         Ok(())
     }
 
@@ -2417,7 +2572,7 @@ impl MemRelease {
         if skip_hot {
             REL_HASH_STATS[4].fetch_add(1, Ordering::Relaxed);
         }
-        let engine = &*self.engine;
+        let engine = &self.engine;
         let named: Vec<Range> = lists.iter().flat_map(|l| l.named.iter().copied()).collect();
         // Weak names first, as names: the take below guarantees only what
         // was named before it. One call for every list, so a range an
@@ -2431,7 +2586,10 @@ impl MemRelease {
             let par = |items: usize, f: &(dyn Fn(usize, usize) + Sync)| {
                 par_run(w28, threads.min(items).max(1), items, f)
             };
-            engine.begin_submission_opts(frame, &named, skip_hot, Some(&par))
+            let t = std::time::Instant::now();
+            let plan = engine.begin_submission_opts(frame, &named, skip_hot, Some(&par));
+            REL_SUB_MAX[13].fetch_max(t.elapsed().as_nanos() as u64, Ordering::Relaxed);
+            plan
         };
         // The budget's reclaim, before the binds are taken so its zero binds
         // go out in this release and its backings are freed at its epoch.
@@ -2460,7 +2618,7 @@ impl MemRelease {
             reclaim: reclaimed.iter().map(|&(_, b)| b).collect(),
             bypass: bypassed.iter().map(|&(_, b)| b).collect(),
         };
-        REL_SUB_NS[8].fetch_add(t_reclaim.elapsed().as_nanos() as u64, Ordering::Relaxed);
+        rel_sub(8, t_reclaim.elapsed().as_nanos() as u64);
         let mut counters = MemCounters {
             refused_runs: plan.push.refused.len() as u64,
             homeless_writes: plan.homeless.len() as u64,
@@ -2479,10 +2637,10 @@ impl MemRelease {
             };
             (pool.buffer, backed)
         };
-        REL_SUB_NS[9].fetch_add(t_back.elapsed().as_nanos() as u64, Ordering::Relaxed);
+        rel_sub(9, t_back.elapsed().as_nanos() as u64);
         let t_backed = std::time::Instant::now();
         engine.backed_many(&backed);
-        REL_SUB_NS[10].fetch_add(t_backed.elapsed().as_nanos() as u64, Ordering::Relaxed);
+        rel_sub(10, t_backed.elapsed().as_nanos() as u64);
         counters.backed_pages = backed.len() as u64;
         // Guards before any byte is read: a CPU write after this point is
         // logged for the next release (module doc).
@@ -2497,7 +2655,7 @@ impl MemRelease {
         // would have counted them.
         engine.take_unkept(&mut plan);
         counters.unchanged_bytes += plan.hot_kept.iter().map(|r| u64::from(r.len)).sum::<u64>();
-        REL_SUB_NS[0].fetch_add(t_arm.elapsed().as_nanos() as u64, Ordering::Relaxed);
+        rel_sub(0, t_arm.elapsed().as_nanos() as u64);
         // VICTORY_VK_FINAL_CHECK: the final class's verifier (victory-mem
         // `final_class.rs`), outside the arm's time.
         if (victory_mem::final_class::final_chunks_on() || victory_mem::finals::hooked_on())
@@ -2522,7 +2680,7 @@ impl MemRelease {
             .flat_map(|l| l.gpu_writes.iter().copied())
             .collect();
         let (binds, claims) = engine.take_binds_resolving(&writes);
-        REL_SUB_NS[1].fetch_add(t_binds.elapsed().as_nanos() as u64, Ordering::Relaxed);
+        rel_sub(1, t_binds.elapsed().as_nanos() as u64);
         if super::copyback::verify_on() {
             armed.wait();
             super::copyback::note_claim_sources(engine, &writes, frame);
@@ -2594,7 +2752,7 @@ impl MemRelease {
                 .collect();
             (pages, idx)
         };
-        REL_SUB_NS[6].fetch_add(t_prep.elapsed().as_nanos() as u64, Ordering::Relaxed);
+        rel_sub(6, t_prep.elapsed().as_nanos() as u64);
         victory_mem::w28b::add_since(w28, victory_mem::w28b::C_PREP_NS, t_prep);
 
         let mut sink = Sink {
@@ -2928,13 +3086,13 @@ impl MemRelease {
             });
         });
         let wpb_total = t_wpb.elapsed().as_nanos() as u64;
-        REL_SUB_NS[2].fetch_add(
+        rel_sub(
+            2,
             wpb_total.saturating_sub(par_hash_ns + judge_ns + copy_ns),
-            Ordering::Relaxed,
         );
-        REL_SUB_NS[3].fetch_add(par_hash_ns, Ordering::Relaxed);
-        REL_SUB_NS[4].fetch_add(judge_ns, Ordering::Relaxed);
-        REL_SUB_NS[5].fetch_add(copy_ns, Ordering::Relaxed);
+        rel_sub(3, par_hash_ns);
+        rel_sub(4, judge_ns);
+        rel_sub(5, copy_ns);
         victory_mem::w28b::add(w28, victory_mem::w28b::C_HASH_NS, par_hash_ns);
         victory_mem::w28b::add(
             w28,
@@ -2974,7 +3132,7 @@ impl MemRelease {
                 }
             }
         };
-        REL_SUB_NS[11].fetch_add(t_flush.elapsed().as_nanos() as u64, Ordering::Relaxed);
+        rel_sub(11, t_flush.elapsed().as_nanos() as u64);
         self.totals.add(&counters);
 
         // The claim audit: CPU-owned, backed pages the lists will claim.
@@ -3061,10 +3219,10 @@ impl MemRelease {
             })
             .flatten();
         let cbase_ns = t_cbase.elapsed().as_nanos() as u64;
-        REL_SUB_NS[12].fetch_add(cbase_ns, Ordering::Relaxed);
+        rel_sub(12, cbase_ns);
         W14A_NS[2 + usize::from(!claims_opt)].fetch_add(cbase_ns, Ordering::Relaxed);
         W15B_NS[2 + usize::from(!dense_opt)].fetch_add(cbase_ns, Ordering::Relaxed);
-        REL_SUB_NS[7].fetch_add(t_post.elapsed().as_nanos() as u64, Ordering::Relaxed);
+        rel_sub(7, t_post.elapsed().as_nanos() as u64);
         victory_mem::w28b::add(w28, victory_mem::w28b::C_RELEASES, 1);
         victory_mem::w28b::add_since(w28, victory_mem::w28b::C_BEFORE_NS, t_w28);
 
@@ -3328,7 +3486,22 @@ impl MemRelease {
             retire.after(
                 commit_at,
                 Box::new(move || {
-                    lock_pool(&sparse).reclaim_and_free(&device, &backings);
+                    let mut pool = lock_pool(&sparse);
+                    let empty = pool.reclaim_and_take(&backings);
+                    // `VICTORY_VK_SPARSE_FREE_UNLOCKED` (on; `=0` off): a
+                    // release waits for the pool's lock, and `vkFreeMemory`
+                    // takes WDDM milliseconds on a card near its budget.
+                    static UNLOCKED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+                    let held = if *UNLOCKED
+                        .get_or_init(|| unless_off("VICTORY_VK_SPARSE_FREE_UNLOCKED"))
+                    {
+                        drop(pool);
+                        None
+                    } else {
+                        Some(pool)
+                    };
+                    empty.free(&device);
+                    drop(held);
                 }),
             );
         }
@@ -4732,6 +4905,20 @@ pub(crate) mod tests {
             "p1 at va 0",
         );
         rig.finish();
+    }
+
+    #[test]
+    fn vk_cpu_the_longest_phase_of_a_release_is_named() {
+        let mut ns = [1u64; 14];
+        ns[3] = 20;
+        assert_eq!(longest_phase(ns), ("hash", 20));
+        // `post` holds the bind flush.
+        (ns[7], ns[11]) = (31, 30);
+        assert_eq!(longest_phase(ns), ("flush", 30));
+        ns[11] = 2;
+        assert_eq!(longest_phase(ns), ("post", 31));
+        ns[13] = 40;
+        assert_eq!(longest_phase(ns), ("begin", 40));
     }
 
     /// H29 (`reclaim_chunk`): a kept scan goes a chunk at a time, only with a

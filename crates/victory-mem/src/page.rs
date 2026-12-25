@@ -528,6 +528,7 @@ impl<T> Deref for Padded<T> {
 }
 
 /// A physical page's card backing and when it was last named.
+#[derive(Clone, Copy)]
 struct BackedInfo {
     backing: Backing,
     /// The frame of the take that last named it.
@@ -698,6 +699,23 @@ impl AliasMemo {
 
 #[cfg(test)]
 mod alias_memo_tests;
+
+/// How a scan of every backed page holds the table's lock.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Walk {
+    /// In one hold: every other user of the table waits for the whole scan.
+    Whole,
+    /// A piece at a time, for a thread beside the submitter's. A page may
+    /// change between its listing and its look-up, so what such a scan finds
+    /// must be checked again ([`PageTable::still_cold`],
+    /// [`PageTable::clear_backing`]).
+    Pieces,
+}
+
+/// Pages a hold of [`Walk::Pieces`] looks at.
+const WALK_PIECE: usize = 512;
+/// Between two pieces (a scan of 3 GB is some 90).
+const WALK_PAUSE: std::time::Duration = std::time::Duration::from_micros(200);
 
 #[derive(Default)]
 struct Inner {
@@ -2016,6 +2034,18 @@ impl PageTable {
         limit: usize,
         skip: impl Fn(&PhysPage) -> bool,
     ) -> Vec<PhysPage> {
+        self.cold_walk(now, frames, limit, skip, Walk::Whole)
+    }
+
+    /// [`Self::cold_with_filter`], its walk over the backed pages by `walk`.
+    pub fn cold_walk(
+        &self,
+        now: u32,
+        frames: u32,
+        limit: usize,
+        skip: impl Fn(&PhysPage) -> bool,
+        walk: Walk,
+    ) -> Vec<PhysPage> {
         if limit == 0 {
             return Vec::new();
         }
@@ -2029,8 +2059,8 @@ impl PageTable {
                 .retain(|_, at| now.wrapping_sub(*at) < recall_frames);
             inner.recall_pruned = now;
         }
-        let inner = &*inner;
-        let recalled = |phys: &PhysPage| {
+        drop(inner);
+        let recalled = |inner: &Inner, phys: &PhysPage| {
             recall_frames != 0
                 && inner
                     .recall
@@ -2045,8 +2075,8 @@ impl PageTable {
         // the budget's high mark: `rel[reclaim]` ~1 ms a frame, run 1929).
         let mut block_total: Vec<u32> = Vec::new();
         let mut block_cold: Vec<u32> = Vec::new();
-        let mut cold: Vec<(u32, u32, PhysPage)> = Vec::new();
-        for (phys, info) in &inner.backed {
+        let mut cold: Vec<(u32, u32, bool, PhysPage)> = Vec::new();
+        self.visit_backed(walk, |inner, phys, info| {
             let blk = info.backing.block as usize;
             if blk >= block_total.len() {
                 block_total.resize(blk + 1, 0);
@@ -2055,7 +2085,7 @@ impl PageTable {
             block_total[blk] += 1;
             let age = now.wrapping_sub(info.stamp);
             if age <= frames || age >= 0x8000_0000 || skip(phys) {
-                continue;
+                return;
             }
             let pinned = inner
                 .aliases
@@ -2063,9 +2093,9 @@ impl PageTable {
                 .is_some_and(|vas| vas.as_slice().iter().any(|&va| self.pinned(va)));
             if !pinned {
                 block_cold[blk] += 1;
-                cold.push((blk as u32, age, *phys));
+                cold.push((blk as u32, age, recalled(inner, phys), *phys));
             }
-        }
+        });
         // Order:
         // 1. 100%-drainable blocks first (`total == cold`), smallest live count
         //    first so one reclaim pass frees the maximum number of whole blocks.
@@ -2075,16 +2105,13 @@ impl PageTable {
         // Recalled pages last of all (`false` sorts first).
         let mut keyed: Vec<((bool, bool, u32, u32, u32), PhysPage)> = cold
             .into_iter()
-            .map(|(blk, age, phys)| {
+            .map(|(blk, age, recalled, phys)| {
                 let b = blk as usize;
                 let drain = block_total[b].saturating_sub(block_cold[b]) == 0;
                 // Drainable first (false sorts first), then by live count and
                 // block; others tie there and go oldest first.
                 let (total, block) = if drain { (block_total[b], blk) } else { (0, 0) };
-                (
-                    (recalled(&phys), !drain, total, block, u32::MAX - age),
-                    phys,
-                )
+                ((recalled, !drain, total, block, u32::MAX - age), phys)
             })
             .collect();
         if keyed.len() > limit {
@@ -2093,6 +2120,57 @@ impl PageTable {
         }
         keyed.sort_unstable();
         keyed.into_iter().map(|(_, phys)| phys).collect()
+    }
+
+    /// Calls `visit` for every backed page, with the table's lock held as
+    /// `walk` says.
+    fn visit_backed(&self, walk: Walk, mut visit: impl FnMut(&Inner, &PhysPage, &BackedInfo)) {
+        match walk {
+            Walk::Whole => {
+                let inner = self.lock();
+                for (phys, info) in &inner.backed {
+                    visit(&inner, phys, info);
+                }
+            }
+            Walk::Pieces => {
+                // The list first (a copy of plain data), then the look-ups of
+                // each piece in a hold of their own. The thread is raised while
+                // it holds the lock, which `vk-pipe-submit` wants next.
+                let n = self.lock().backed.len();
+                // Written once before the lock is held: its memory is there.
+                let none = (
+                    PhysPage {
+                        section: SectionId(0),
+                        page: 0,
+                    },
+                    BackedInfo {
+                        backing: Backing { block: 0, page: 0 },
+                        stamp: 0,
+                    },
+                );
+                let mut pages: Vec<(PhysPage, BackedInfo)> = vec![none; n + n / 16];
+                pages.clear();
+                {
+                    let _up = crate::ceiling::raise();
+                    let inner = self.lock();
+                    pages.extend(inner.backed.iter().map(|(p, i)| (*p, *i)));
+                }
+                for piece in pages.chunks(WALK_PIECE) {
+                    {
+                        let _up = crate::ceiling::raise();
+                        let inner = self.lock();
+                        for (phys, info) in piece {
+                            visit(&inner, phys, info);
+                        }
+                    }
+                    // A real pause: the lock is not a fair one, and a thread
+                    // that takes it again at once has it before the one that
+                    // waits is awake (measured: that one then waited for the
+                    // whole scan).
+                    std::thread::sleep(WALK_PAUSE);
+                }
+            }
+        }
     }
 
     /// vk-vram-fast-retire-and-reback: `pages` came back in `frame` soon

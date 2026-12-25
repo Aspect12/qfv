@@ -355,6 +355,16 @@ pub fn budget(dev: &Device) -> victory_mem::Budget {
     out
 }
 
+/// Reads the WDDM budget again for [`budget_fast`] (a DXGI factory: for a
+/// thread nothing waits for).
+pub(crate) fn refresh_os_budget(luid: [u8; 8]) {
+    if let Some(os) = crate::platform::os_budget(luid)
+        && os.budget > 0
+    {
+        OS_BUDGET.store(os.budget, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
 /// `b` with the device budget no larger than `capacity`, the usage at which
 /// the card is full ([`wddm::capacity`]; `None`: no figure).
 fn cap_budget(mut b: victory_mem::Budget, capacity: Option<u64>) -> victory_mem::Budget {

@@ -30,11 +30,12 @@
 
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Mutex, OnceLock, PoisonError};
+use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 
 use victory_mem::page::shrink::{ShrinkBlocks, ShrinkRule};
 use victory_mem::{Backing, Engine, PAGE, PhysPage, Watermarks};
 
+use super::scan::{Slot, Taken};
 use crate::device::Device;
 use crate::mem::VramPressure;
 
@@ -142,7 +143,7 @@ pub(super) fn take_report() -> String {
 /// One release's part (under the submitter's lock): a chunk of the last
 /// scan's pages, or a new scan. Returns the backings to free.
 pub(super) fn step(
-    engine: &Engine,
+    engine: &Arc<Engine>,
     dev: &Device,
     frame: u32,
     pool_free: u64,
@@ -156,33 +157,62 @@ pub(super) fn step(
     let mut scan = SCAN.lock().unwrap_or_else(PoisonError::into_inner);
     if scan.pages.is_empty() {
         let now = crate::mem::grow_reserve::now_ms();
-        if now < NEXT_MS.load(Ordering::Relaxed) {
-            return Vec::new();
+        let mut found = FOUND.take();
+        if matches!(found, Taken::Idle) {
+            if now < NEXT_MS.load(Ordering::Relaxed) {
+                return Vec::new();
+            }
+            let (fill, over) = card(dev, marks);
+            if let Some(rule) = rule(fill, over, pool_free, cold) {
+                let engine = engine.clone();
+                FOUND.start(super::scan::on(), move |walk| {
+                    let (pages, blocks) = engine.shrink_scan(frame, rule, walk);
+                    Found {
+                        pages,
+                        blocks,
+                        frame,
+                        frames: rule.frames,
+                    }
+                });
+                found = FOUND.take();
+            }
         }
-        let (fill, over) = card(dev, marks);
-        let found = rule(fill, over, pool_free, cold).is_some_and(|r| scan.look(engine, frame, r));
-        NEXT_MS.store(now + if found { 250 } else { 1000 }, Ordering::Relaxed);
+        let any = match found {
+            Taken::Running => return Vec::new(),
+            Taken::Idle => false,
+            Taken::Done(f) => scan.keep(f),
+        };
+        NEXT_MS.store(now + if any { 250 } else { 1000 }, Ordering::Relaxed);
     }
     scan.take(engine, frame)
 }
 
+/// What a scan found, with its frame and its cold age.
+struct Found {
+    pages: Vec<PhysPage>,
+    blocks: ShrinkBlocks,
+    frame: u32,
+    frames: u32,
+}
+
+static FOUND: Slot<Found> = Slot::new();
+
 impl Scan {
-    /// Scans the pool by `rule`; whether it found a page to take.
-    fn look(&mut self, engine: &Engine, frame: u32, rule: ShrinkRule) -> bool {
-        let (pages, blocks) = engine.shrink_scan(frame, rule);
-        *BLOCKS.lock().unwrap_or_else(PoisonError::into_inner) = Some(blocks);
+    /// Keeps what a scan found; whether there is a page to take.
+    fn keep(&mut self, f: Found) -> bool {
+        *BLOCKS.lock().unwrap_or_else(PoisonError::into_inner) = Some(f.blocks);
         STATS[0].fetch_add(1, Ordering::Relaxed);
-        STATS[1].fetch_add(pages.len() as u64, Ordering::Relaxed);
-        self.pages = pages.into();
-        self.frame = frame;
-        self.frames = rule.frames;
+        STATS[1].fetch_add(f.pages.len() as u64, Ordering::Relaxed);
+        self.pages = f.pages.into();
+        self.frame = f.frame;
+        self.frames = f.frames;
         !self.pages.is_empty()
     }
 
     /// The next chunk, at most one a frame, with a release whose binds wait
     /// for the card's readers anyway or after [`RIDE_FRAMES`].
     fn take(&mut self, engine: &Engine, frame: u32) -> Vec<(PhysPage, Backing)> {
-        if frame.wrapping_sub(self.frame) > SCAN_FRAMES {
+        if frame.wrapping_sub(self.frame) as i32 > SCAN_FRAMES as i32 {
             self.pages.clear();
         }
         let since = frame.wrapping_sub(self.chunk);
@@ -191,8 +221,11 @@ impl Scan {
         }
         self.chunk = frame;
         let n = CHUNK.min(self.pages.len());
-        let pages: Vec<PhysPage> = self.pages.drain(..n).collect();
-        let (freed, _) = engine.reclaim_pages(frame, self.frames, &pages);
+        let mut freed = Vec::new();
+        super::slice::SPENT.run(frame, super::slice::limit(), true, n, |k| {
+            let pages: Vec<PhysPage> = self.pages.drain(..k).collect();
+            freed.extend(engine.reclaim_pages(frame, self.frames, &pages).0);
+        });
         STATS[2].fetch_add(freed.len() as u64, Ordering::Relaxed);
         freed
     }

@@ -354,6 +354,7 @@ pub(crate) fn role_of(name: &str) -> Option<(Role, bool)> {
         "vk-pipe-watch",
         "vk-pipe-dump",
         "vk-submit-watch",
+        "vk-reclaim-scan",
         "vk-ecl-stall",
         "victory-stats",
         "victory-budget-sampler",
