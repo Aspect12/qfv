@@ -140,23 +140,34 @@ It knows nothing of other programs, the driver or QFV's own images, so the card
 can be full while the pool is not. Windows then moves card memory to the PC's
 memory and frames take several times as long. The hook puts a cap on the pool:
 
-- It is set when 384 MB or more of ours have been off the card for ten seconds,
-  to what is in use less what is missing. QFV gives up what nothing draws
-  first, and that ends most small spills.
-- All cuts together take at most a quarter of what was in use. A further cut
-  waits 35 s, since QFV holds freed images for 30.
+- It is set when the card has been short of 384 MB or more for ten seconds, to
+  what is in use less what is missing. Short means what of ours is off the card
+  less the room on it: Windows leaves memory that nothing reads in the PC's
+  memory even when there is room, and that is no shortage. QFV gives up what
+  nothing draws first, and that ends most small spills.
+- All cuts together take at most a quarter of what was in use, and never leave
+  less than three eighths of the pool. After five minutes the cap goes back up
+  to half of the pool, whatever is missing. A further cut waits 35 s, since QFV
+  holds freed images for 30.
 - It rises by 128 MB a second once the card holds as much of ours as before the
-  cut, or 768 MB of room have been there for five seconds. Failing both, it
-  rises after five minutes without such a spill, and the wait doubles each time
-  that this was too early.
+  cut, or has had 192 MB to spare for five seconds. While all of ours fits with
+  less to spare, it rises after a minute, for as long as that stays so. Short of
+  less than 384 MB, it rises after five minutes. That wait doubles when it was
+  too early, up to twenty minutes.
 - It does not count while the title waits for a load.
+
+In a playtest of v0.4.0 the hook counted memory off the card without the room
+beside it. About 450 MB that nothing read then cut the pool from 3.5 to 2.7 GB
+and held it there for the last quarter of an hour, with up to 1 GB free. The
+rules above are the answer to that; they are tested on that session's figures
+and in a model of a spike, not yet in the game.
 
 The title gives textures back only when it wants to load others, so a cut has no
 effect while the view stands still. The figures of the card come from the spill
 watch, which runs on NVIDIA cards (`VICTORY_VK_SPILL_RECOVERY=1` starts it on
 others).
 
-Measured with card memory taken away on purpose (5600X, RTX 5070 Ti, 4K; one run
+Measured with v0.4.0's rules and card memory taken away on purpose (5600X, RTX 5070 Ti, 4K; one run
 each way):
 
 | | With | Without |

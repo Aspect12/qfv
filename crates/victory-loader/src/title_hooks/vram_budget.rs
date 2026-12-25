@@ -19,9 +19,20 @@
 //!
 //! | The card | The cap |
 //! |---|---|
-//! | has had 384 MB of ours moved off it for ten seconds | lower by what is missing |
-//! | holds again what it lost, or has plenty of room, for five seconds | rises by 128 MB a second |
-//! | has had next to nothing moved off it for five minutes | the same |
+//! | has been short of 384 MB for ten seconds | lower by what is missing |
+//! | holds again what it lost, or has 192 MB to spare, for five seconds | rises by 128 MB a second |
+//! | has had room for all of ours for a minute | the same, as far as the title fills it and all still fits |
+//! | has been short of less than 384 MB for five minutes | the same, to the end |
+//!
+//! **Short of what.** Memory of ours off the card, *less the room on it*
+//! ([`Reading::short`]). What is off the card says little alone: Windows
+//! leaves what nothing reads in the PC's memory though there is room for it.
+//! In the playtest of 12-25 about 450 MB stayed there for a quarter of an
+//! hour, for most of it beside 490 to 1,000 MB of room. Taken for a shortage, that cut the
+//! pool again and again and let no cap go: `rises=0`, interiors without
+//! detail and a scene of a mission that did not load. A real spike is short
+//! of far more than that session ever was (2,136 MB off and 256 free in
+//! run 2698; at most 301 MB short in the playtest).
 //!
 //! **Why ten seconds.** QFV gives up what nothing draws first, and most small
 //! spills are over with that. In the city a full card moves 30 to 300 MB back
@@ -30,27 +41,38 @@
 //! **Why mips do not come and go.** The shortage is taken once, as a cap, not
 //! added anew each frame. QFV holds an image's memory for 30 s after the title
 //! gave it up, so what was asked for counts as on its way for [`SETTLE_MS`],
-//! and the next step waits until the title has reached the cap.
+//! and the next step waits until the title has reached the cap. Between the
+//! shortage that cuts and the room that raises lie more than 500 MB.
 //!
-//! **What lets go of the cap.** Room alone does not say it: QFV fills the
-//! card with textures that nothing draws now, so after a spike 200 to 600 MB
-//! were free and no more, and a cap that waited for [`PLENTY`] stayed for good
-//! (run 2698). What the card holds of ours when it is full
-//! ([`Reading::capacity`]) does say it: it falls when others take memory and
-//! rises when they give it back, whatever we do. Where our own growth made
-//! the spill, neither may ever come, so there time does it ([`PATIENCE`]).
-//! It takes twice as long after each time that this turned out too early.
+//! **What lets go of the cap.** Room to spare, beyond what a cut aims for.
+//! After a spike there may be little of it, as QFV fills the card with
+//! textures that nothing draws now (200 to 600 MB in run 2698). What the card
+//! holds of ours when it is full ([`Reading::capacity`]) says it then: it
+//! falls when others take memory and rises when they give it back, whatever
+//! we do. Where our own growth made the spill neither may come, so there time
+//! does it. While all of ours fits, a minute is enough ([`FITS_FOR`]): such a
+//! rise ends by itself where the room does. Else it takes five
+//! ([`PATIENCE`]), and longer after each time that this was too early, but
+//! never more than twenty.
 //!
-//! **How low.** A quarter of what was in use, all cuts together ([`KEPT`]). In
-//! the city the title uses half of its pool (3.1 of 6.2 GB): with half the
-//! pool as the least there was nothing to give back (run 2698), and with a
-//! quarter of the pool roads lost their markings and houses their detail, and
-//! it took two minutes to come back (run 2703).
+//! **How low.** A quarter of what was in use, all cuts together ([`KEPT`]),
+//! and never under three eighths of the pool ([`least`]), however little was
+//! in use at that moment: the pool is all the title streams, and the next
+//! place may need more. In the city the title uses half of its pool (3.1 of
+//! 6.2 GB): with half the pool as the least there was nothing to give back
+//! (run 2698), and with a quarter of the pool roads lost their markings and
+//! houses their detail, and it took two minutes to come back (run 2703).
+//!
+//! That low is for a spike. After five minutes ([`DEEP_MS`]) the cap goes
+//! back up to half the pool, short or not, and stays there at the least until
+//! it ends: slow frames are better than a place that never loads.
 //!
 //! **While the title waits for a load** ([`LOADING`]) nothing is added. It
 //! waits for as long as it takes, so it must get what it asks for. It also
 //! traps when it is over its budget there and can free nothing. That trap
 //! ([`TRAP`]) is left out: it could still hit in the first frame of a load.
+//! This is no help to what the title streams *without* waiting: that gets what
+//! the cap leaves.
 //!
 //! The pool's own accounts are never touched: the title allocates and frees
 //! against its real figures.
@@ -100,20 +122,28 @@ const LOADING: [usize; 2] = [0xAB7_31E0, 0x744_6278];
 const MB: u64 = 1 << 20;
 /// What should be left on the card after a cut (`mem::wddm::SHORT_ROOM`).
 const HEADROOM: u64 = 192 * MB;
-/// The room from which the cap may rise.
+/// A card with this much room is not full, whatever is off it.
 const PLENTY: u64 = 768 * MB;
-/// Less than this off the card is left to QFV's own means.
+/// A shortage under this is left to QFV's own means.
 const SPILLED: u64 = 384 * MB;
 /// Readings in a row (four a second) before the cap is lowered, raised.
 const SPILLED_FOR: u32 = 40;
 const FREE_FOR: u32 = 20;
-/// And before it is raised with no sign but that nothing is spilled.
+/// And before it is raised, as long as this holds, because all of ours fits.
+const FITS_FOR: u32 = 60 * 4;
+/// And with no sign but that the shortage is small; doubled up to
+/// [`EARLY_MAX`] times.
 const PATIENCE: u32 = 5 * 60 * 4;
+const EARLY_MAX: u32 = 2;
 /// How long what the title gave up may take to leave the card: QFV's hold of
 /// 30 s and some more.
 const SETTLE_MS: u64 = 35_000;
-/// The least cap: this much of four parts of what was in use at the first cut.
+/// The least cap: this much of four parts of what was in use at the first cut,
 const KEPT: u64 = 3;
+/// and this much of eight parts of the pool.
+const POOL_KEPT: u64 = 3;
+/// How long a cap may stay under half of the pool.
+const DEEP_MS: u64 = 5 * 60 * 1000;
 /// How much the cap rises with a reading.
 const RISE: u64 = 32 * MB;
 /// A smaller shortage is not worth a cut.
@@ -124,12 +154,30 @@ const SLACK: u64 = 256 * MB;
 /// What the card's memory looks like.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Reading {
-    /// Card memory of ours that is in the PC's memory, bytes.
+    /// Card memory of ours that is in the PC's memory, bytes. No shortage by
+    /// itself: Windows does not hurry to bring back what nothing reads.
     pub demoted: u64,
     /// What still fits on the card, bytes.
     pub room: u64,
     /// What the card holds of ours when it is full, bytes.
     pub capacity: u64,
+}
+
+impl Reading {
+    /// What of ours would not fit on the card if all its room were used.
+    fn short(&self) -> u64 {
+        self.demoted.saturating_sub(self.room)
+    }
+
+    /// The room that would be left with all of ours on the card.
+    fn spare(&self) -> u64 {
+        self.room.saturating_sub(self.demoted)
+    }
+}
+
+/// The least cap for a pool of `size` with `in_use` in it.
+fn least(size: u64, in_use: u64) -> u64 {
+    (in_use / 4 * KEPT).max(size / 8 * POOL_KEPT)
 }
 
 /// What a reading did to the cap.
@@ -152,6 +200,7 @@ struct Budget {
     /// Readings in a row that said so.
     spilled: u32,
     free: u32,
+    fits: u32,
     calm: u32,
     /// The last cut.
     cut: Option<Cut>,
@@ -165,6 +214,8 @@ struct Budget {
 #[derive(Clone, Copy, Debug)]
 struct Cut {
     at: u64,
+    /// When the cap was set.
+    since: u64,
     /// What may not have left the card yet.
     coming: u64,
     /// All that was cut since the cap was set.
@@ -188,39 +239,57 @@ impl Budget {
         let back = self
             .cut
             .is_some_and(|c| r.capacity >= c.capacity + c.all + HEADROOM);
-        self.spilled = count(self.spilled, r.demoted >= SPILLED);
-        self.free = count(self.free, back || r.room >= r.demoted + PLENTY);
-        self.calm = count(self.calm, r.demoted < SPILLED);
+        let spilled = r.short() >= SPILLED && r.room < PLENTY;
+        self.spilled = count(self.spilled, spilled);
+        self.free = count(self.free, back || r.spare() >= HEADROOM);
+        self.fits = count(self.fits, r.short() == 0);
+        self.calm = count(self.calm, !spilled);
+
+        // Low for long enough: half the pool from here on.
+        if let Some(c) = &mut self.cut
+            && now.saturating_sub(c.since) >= DEEP_MS
+        {
+            c.least = c.least.max(size / 2);
+        }
 
         if self.spilled >= SPILLED_FOR
             && let Some(by) = self.missing(now, used, r)
         {
             let in_use = used.min(size);
-            let least = self.cut.map_or(in_use / 4 * KEPT, |c| c.least);
+            let least = self.cut.map_or(least(size, in_use), |c| c.least);
             let from = self.cap.map_or(in_use, |c| c.min(in_use));
             let to = from.saturating_sub(by).max(least);
-            if to < from {
+            // With less than the least in use, this only bounds its growth.
+            if to < self.cap.unwrap_or(size) {
+                let by = from.saturating_sub(to);
                 self.early += u32::from(std::mem::take(&mut self.by_time));
                 self.cut = Some(Cut {
                     at: now,
-                    coming: self.coming(now) + (from - to),
-                    all: self.cut.map_or(0, |c| c.all) + (from - to),
+                    since: self.cut.map_or(now, |c| c.since),
+                    coming: self.coming(now) + by,
+                    all: self.cut.map_or(0, |c| c.all) + by,
                     least,
                     capacity: r.capacity,
                 });
                 self.cap = Some(to);
-                return Did::Cut(from - to);
+                return Did::Cut(by);
             }
         }
         let Some(cap) = self.cap else {
             return Did::Nothing;
         };
+        let deep = self.cut.map(|c| c.least).filter(|l| cap < *l);
         let free = self.free >= FREE_FOR;
-        if !free && self.calm < PATIENCE << self.early.min(4) {
-            return Did::Nothing;
-        }
-        self.by_time = !free;
-        self.cap = Some(cap + RISE).filter(|c| *c < size);
+        // No further than the title follows, so that it ends with the room.
+        let fits = self.fits >= FITS_FOR && used + SLACK >= cap;
+        let calm = self.calm >= PATIENCE << self.early.min(EARLY_MAX);
+        let to = match deep {
+            _ if free || fits || calm => cap + RISE,
+            Some(least) => least.min(cap + RISE),
+            None => return Did::Nothing,
+        };
+        self.by_time = calm && !free;
+        self.cap = Some(to).filter(|c| *c < size);
         if self.cap.is_none() {
             self.cut = None;
             return Did::Ended;
@@ -269,6 +338,7 @@ static BUDGET: Mutex<Budget> = Mutex::new(Budget {
     cap: None,
     spilled: 0,
     free: 0,
+    fits: 0,
     calm: 0,
     cut: None,
     early: 0,
@@ -379,6 +449,7 @@ pub fn reading(r: Option<Reading>) {
             size_mb = size / MB,
             demoted_mb = r.demoted / MB,
             room_mb = r.room / MB,
+            short_mb = r.short() / MB,
             capacity_mb = r.capacity / MB,
             "vram budget: the cap on the title's streamed textures moved"
         );
@@ -409,6 +480,8 @@ mod tests {
     use std::collections::VecDeque;
 
     const SIZE: u64 = 6_236 * MB;
+    /// The least cap with little in use.
+    const LEAST: u64 = SIZE / 8 * 3;
 
     /// A reading of a card that holds 15,000 MB of ours, and one of any.
     fn r(demoted: u64, room: u64) -> Option<Reading> {
@@ -459,7 +532,7 @@ mod tests {
     #[test]
     fn a_card_that_is_full_but_spills_little_changes_nothing() {
         let mut b = Budget::default();
-        for (i, r) in [r(0, 1_500), r(0, 0), r(300, 150), None]
+        for (i, r) in [r(0, 1_500), r(0, 0), r(300, 0), r(1_500, 800), None]
             .into_iter()
             .enumerate()
         {
@@ -525,7 +598,7 @@ mod tests {
         steps(&mut b, 2_000_000, 400, 3_000, r(0, 5_000));
         assert_eq!(b.cap, None);
         steps(&mut b, 3_000_000, 200, 3_000, r(4_000, 0));
-        assert_eq!(b.cap, Some(2_250 * MB));
+        assert_eq!(b.cap, Some(LEAST));
     }
 
     /// Run 2698: after the spike the card is as full as before, with ours.
@@ -533,27 +606,120 @@ mod tests {
     fn a_card_that_holds_again_what_it_lost_ends_the_cap_without_room() {
         let mut b = Budget::default();
         let did = steps(&mut b, 0, 400, 3_000, on(2_136, 256, 11_496));
-        assert_eq!((did.len(), b.cap), (1, Some(2_250 * MB)));
+        assert_eq!((did.len(), b.cap), (1, Some(LEAST)));
         // Some of it back is not enough to refill what was cut.
-        assert_eq!(steps(&mut b, 100_000, 400, 2_250, on(0, 300, 12_400)), []);
-        let up = steps(&mut b, 200_000, 400, 3_000, on(0, 300, 15_020));
+        assert_eq!(steps(&mut b, 100_000, 400, 2_338, on(100, 0, 12_300)), []);
+        let up = steps(&mut b, 200_000, 400, 3_000, on(100, 0, 15_020));
         assert_eq!(up.last(), Some(&Did::Ended));
         assert_eq!((b.cap, b.withheld(SIZE)), (None, 0));
         // 128 MB a second, five seconds after.
-        assert_eq!(up.len() as u64, (SIZE - 2_250 * MB).div_ceil(RISE));
+        assert_eq!(up.len() as u64, (SIZE - LEAST).div_ceil(RISE));
     }
 
     #[test]
-    fn the_cap_rises_slowly_and_only_with_plenty_of_room() {
+    fn the_cap_rises_slowly_and_only_with_room_to_spare() {
         let mut b = Budget::default();
         steps(&mut b, 0, 41, 5_000, r(500, 0));
         let cap = b.cap.unwrap();
-        // Enough room is not plenty: it stays where it is, for minutes.
-        assert_eq!(steps(&mut b, 60_000, 1_100, 4_308, r(0, 700)), []);
-        assert_eq!(steps(&mut b, 400_000, 19, 4_308, r(0, 800)), []);
-        let up = steps(&mut b, 405_000, 4, 4_308, r(0, 800));
+        // Short of a little, for less than five minutes: it stays.
+        assert_eq!(steps(&mut b, 20_000, 1_100, 4_308, r(400, 300)), []);
+        assert_eq!(steps(&mut b, 295_000, 19, 4_308, r(400, 592)), []);
+        let up = steps(&mut b, 299_750, 4, 4_308, r(400, 592));
         assert_eq!(up, [Did::Raised; 4]);
         assert_eq!(b.cap, Some(cap + 4 * RISE));
+    }
+
+    #[test]
+    fn while_all_fits_the_cap_rises_after_a_minute_as_far_as_it_is_used() {
+        let mut b = Budget::default();
+        steps(&mut b, 0, 41, 5_000, r(500, 0));
+        assert_eq!(steps(&mut b, 20_000, 239, 4_308, r(400, 450)), []);
+        // The title asks for no more: a little over what it has.
+        let up = steps(&mut b, 79_750, 400, 4_308, r(400, 450));
+        assert_eq!(up, [Did::Raised; 9]);
+        // It stops as soon as something does not fit.
+        assert_eq!(steps(&mut b, 180_000, 40, 4_600, r(451, 450)), []);
+    }
+
+    #[test]
+    fn little_in_use_at_the_cut_does_not_starve_the_next_place() {
+        let mut b = Budget::default();
+        // 1 GB in use: nothing is taken, but it may not fill the pool now.
+        let did = steps(&mut b, 0, 1_000, 1_000, r(2_000, 0));
+        assert_eq!(did, [Did::Cut(0)]);
+        assert_eq!(b.cap, Some(LEAST));
+    }
+
+    #[test]
+    fn a_deep_cap_goes_back_to_half_the_pool_whatever_is_missing() {
+        let mut b = Budget::default();
+        for i in 0..1_160 {
+            let used = b.cap.map_or(3_100, |c| c / MB);
+            steps(&mut b, i * 250, 1, used, r(3_000, 0));
+        }
+        assert_eq!(b.cap, Some(LEAST));
+        for i in 1_160..20_000 {
+            let used = b.cap.unwrap() / MB;
+            let did = steps(&mut b, i * 250, 1, used, r(3_000, 0));
+            assert!(!matches!(did[..], [Did::Cut(_)]));
+        }
+        assert_eq!(b.cap, Some(SIZE / 2));
+    }
+
+    /// The playtest of 12-25: seconds since the first reading, then what was
+    /// in use, off the card and free. The last one is the overlay's.
+    const PLAYTEST: [(u64, u64, u64, u64); 9] = [
+        (0, 3_547, 512, 433),
+        (2, 3_498, 528, 385),
+        (3, 3_673, 528, 317),
+        (4, 3_701, 572, 271),
+        (177, 3_256, 464, 542),
+        (235, 3_014, 448, 560),
+        (249, 2_918, 448, 488),
+        (285, 2_788, 448, 557),
+        (300, 2_788, 448, 1_000),
+    ];
+
+    /// The playtest's `(in use, reading)` at every 250 ms; each logged one
+    /// lasts until the next, the last until minute 16.
+    fn playtest() -> impl Iterator<Item = (u64, Option<Reading>)> {
+        (0..16 * 60 * 4u64).map(|i| {
+            let at = PLAYTEST.iter().rev().find(|p| p.0 * 4 <= i).unwrap();
+            (at.1, on(at.2, at.3, 15_057))
+        })
+    }
+
+    #[test]
+    fn memory_nothing_reads_beside_free_room_is_no_shortage() {
+        let mut b = Budget::default();
+        for (i, (used, r)) in playtest().enumerate() {
+            assert_eq!(steps(&mut b, i as u64 * 250, 1, used, r), []);
+        }
+        // Nor does any of its readings cut, however long it lasts.
+        for (_, used, demoted, room) in PLAYTEST {
+            let mut b = Budget::default();
+            let r = on(demoted, room, 15_057);
+            assert_eq!(steps(&mut b, 0, 10_000, used, r), [], "{demoted} {room}");
+        }
+    }
+
+    /// The same quarter of an hour after a real shortage had set a cap.
+    #[test]
+    fn memory_nothing_reads_does_not_hold_a_cap() {
+        let mut b = Budget::default();
+        steps(&mut b, 0, 40, 3_547, on(2_000, 0, 15_057));
+        assert_eq!(b.cap, Some(3_547 * MB / 4 * 3));
+        let mut ended = None;
+        for (i, (_, r)) in playtest().enumerate() {
+            // The title wants as much as before.
+            let used = b.cap.map_or(3_547, |c| (c / MB).min(3_547));
+            let did = steps(&mut b, 10_000 + i as u64 * 250, 1, used, r);
+            assert!(!matches!(did[..], [Did::Cut(_)]), "{i}: {did:?}");
+            if did == [Did::Ended] {
+                ended = Some(i / 4);
+            }
+        }
+        assert!(ended.is_some_and(|s| s < 330), "{ended:?}");
     }
 
     #[test]
@@ -561,7 +727,7 @@ mod tests {
         let mut b = Budget::default();
         let mut now = 0;
         let mut waits = Vec::new();
-        for _ in 0..3 {
+        for _ in 0..4 {
             let mut run = |b: &mut Budget, r, until: fn(Did) -> bool| {
                 let from = now;
                 loop {
@@ -572,10 +738,10 @@ mod tests {
                 }
             };
             run(&mut b, r(500, 0), |d| matches!(d, Did::Cut(_)));
-            waits.push(run(&mut b, r(100, 200), |d| d == Did::Raised));
-            run(&mut b, r(100, 200), |d| d == Did::Ended);
+            waits.push(run(&mut b, r(200, 100), |d| d == Did::Raised));
+            run(&mut b, r(200, 100), |d| d == Did::Ended);
         }
-        assert_eq!(waits, [300, 600, 1_200]);
+        assert_eq!(waits, [300, 600, 1_200, 1_200]);
     }
 
     /// A card, a title that streams as asked, and QFV's hold on freed images.
@@ -586,6 +752,8 @@ mod tests {
         card: u64,
         /// All of ours but the title's textures.
         others: u64,
+        /// Of ours, what nothing reads: Windows leaves it off the card.
+        unread: u64,
         wants: u64,
         used: u64,
         /// Given up, by reading: leaves the card after 30 s.
@@ -600,6 +768,7 @@ mod tests {
                 now: 0,
                 card,
                 others,
+                unread: 0,
                 wants,
                 used: 3_100,
                 held: VecDeque::from(vec![0; 120]),
@@ -619,15 +788,25 @@ mod tests {
                 self.held.push_back(gone);
                 self.held.pop_front();
                 let ours = self.others + self.used + self.held.iter().sum::<u64>();
-                let demoted = ours.saturating_sub(self.card);
+                let demoted = ours.saturating_sub(self.card).max(self.unread);
                 most = most.max(demoted);
-                let reading = on(demoted, self.card.saturating_sub(ours), self.card);
+                let reading = on(
+                    demoted,
+                    (self.card + demoted).saturating_sub(ours),
+                    self.card,
+                );
                 let did = self.b.step(self.now, SIZE, self.used * MB, reading);
                 if did != Did::Nothing {
                     self.moves.push(did);
                 }
             }
             most
+        }
+
+        /// Whether a cut followed a rise.
+        fn flapped(&self) -> bool {
+            let up = |d: &Did| matches!(d, Did::Raised | Did::Ended);
+            self.moves.windows(2).any(|w| up(&w[0]) && !up(&w[1]))
         }
 
         /// How often the cap changed direction.
@@ -646,11 +825,11 @@ mod tests {
         for others in (9_000..13_500).step_by(250) {
             let mut w = World::new(15_900, others, 6_000);
             w.run(300);
-            assert_eq!(w.turns(), 0, "{others}: {:?}", w.moves);
-            // Five minutes, then ten, then twenty: no more than that in an
-            // hour, each up and down.
+            assert!(!w.flapped(), "{others}: {:?}", w.moves);
+            // Five minutes, then ten, then twenty each time: no more than that
+            // in an hour, each up and down.
             w.run(3_300);
-            assert!(w.turns() <= 7, "{others}: {} turns", w.turns());
+            assert!(w.turns() <= 9, "{others}: {} turns", w.turns());
         }
     }
 
@@ -658,14 +837,24 @@ mod tests {
     fn a_spike_costs_textures_once_and_they_come_back() {
         // As `VICTORY_VK_SPIKE_TEST=60:3584:240h` makes, on a card with 1.3 GB
         // of room, and one of 2 GB.
-        for (mb, hold) in [(3_584, 240), (2_048, 120)] {
+        // What the spike moved may stay off the card for good.
+        for (mb, hold, unread) in [
+            (3_584, 240, 0),
+            (2_560, 240, 450),
+            (3_584, 240, 450),
+            (2_048, 120, 0),
+            (3_584, 900, 450),
+        ] {
             let mut w = World::new(15_000, 10_600, 3_100);
             w.run(60);
             assert_eq!((w.moves.len(), w.used), (0, 3_100));
             w.card -= mb;
+            w.unread = unread;
             let most = w.run(hold);
-            assert!(w.used < 3_100 && most >= mb - 1_300, "{most}");
-            assert_eq!(w.turns(), 0, "{:?}", w.moves);
+            assert!(most >= mb - 1_300, "{most}");
+            // Textures are given up for it, but not for a quarter of an hour.
+            assert_eq!(w.used < 3_100, hold * 1_000 < DEEP_MS, "{}", w.used);
+            assert!(!w.flapped(), "{:?}", w.moves);
             // It is all back in a minute, though nothing makes room.
             w.card += mb;
             w.others += 900;

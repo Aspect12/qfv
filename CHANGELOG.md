@@ -2,6 +2,10 @@
 
 All notable changes to QFV are documented in this file.
 
+## Unreleased
+
+- **Streaming VRAM budget no longer starves the title (`VICTORY_HOOK_VRAM_BUDGET`):** Unread memory that Windows leaves off the card counted as a shortage even with free VRAM beside it, which cut the streaming pool and kept it cut (pop-in, bare interiors, a mission scene that did not load). Only memory that really does not fit counts now, the cap always lets go once it fits, and it stays under half of the pool for five minutes at most.
+
 ## v0.4.0 — 2026-12-25
 
 Major stability, VRAM management, visual quality, CPU/GPU performance, and launcher release.
