@@ -336,10 +336,35 @@ pub(crate) fn note_graphics(
     samples: u32,
     ia_rects: bool,
 ) {
+    note_drawn('g', shaders, state, colors, depth, samples, ia_rects);
+}
+
+/// The form of such a pipeline that leaves pixels out (`vkpipe::faded`),
+/// asked for at a draw.
+pub(crate) fn note_faded(
+    shaders: &[Arc<Shader>],
+    state: &PsoState,
+    colors: &[u32],
+    depth: u32,
+    samples: u32,
+    ia_rects: bool,
+) {
+    note_drawn('f', shaders, state, colors, depth, samples, ia_rects);
+}
+
+fn note_drawn(
+    kind: char,
+    shaders: &[Arc<Shader>],
+    state: &PsoState,
+    colors: &[u32],
+    depth: u32,
+    samples: u32,
+    ia_rects: bool,
+) {
     let colors: Vec<String> = colors.iter().map(|c| c.to_string()).collect();
     send(
         format!(
-            "g\t{}\t{}\t{}\t{depth}\t{samples}\t{}",
+            "{kind}\t{}\t{}\t{}\t{depth}\t{samples}\t{}",
             stages(shaders),
             hex(&state.encode()),
             colors.join(","),
@@ -392,6 +417,7 @@ mod tests {
                 depth,
                 samples,
                 ia_rects,
+                fade: false,
             }) => {
                 assert_eq!(format!("{:?}", read(&s)), format!("{shaders:?}"));
                 assert_eq!(st, state);

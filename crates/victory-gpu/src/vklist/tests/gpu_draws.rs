@@ -210,6 +210,9 @@ fn gpu_vk_a_quad_mask_leaves_out_pixels_then_draws() {
     let limit = Duration::from_secs(20);
     let there = || crate::vkpipe::faded(vk, &[28], 0, 1, false).is_some();
     assert!(within(limit, there), "the form that leaves pixels out");
+    // A warm of its record makes this very pipeline: it is there already.
+    let warm = |colors: &[u32]| crate::vkpipe::warm_faded(vk, colors, 0, 1, false).unwrap();
+    assert_eq!(warm(&[28]), victory_vk::shader::pipeline::Warmed::Cached);
     let known = || vk.writes_before_pixels().is_some();
     assert!(within(limit, known) && vk.writes_before_pixels() == Some(false));
 

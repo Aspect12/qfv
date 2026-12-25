@@ -13,6 +13,8 @@
 //! Line formats (tab separated):
 //! - `c <tab> <stages>`
 //! - `g <tab> <stages> <tab> <state hex> <tab> <colors> <tab> <depth> <tab> <samples> <tab> <ia rects>`
+//! - `f` with the fields of a `g`: the form of that pipeline that leaves pixels out, for the
+//!   title's fades between levels of detail (`vkpipe::faded`)
 //! - `p <tab> <stages> <tab> <state hex>`: a graphics PSO the title created (the PSO
 //!   book, `vk/vk-created.txt`, [`CREATED_FILE`]), drawn or not: `victory
 //!   warm --all-graphics` primes its format-free shader libraries.
@@ -117,6 +119,8 @@ pub enum Line<'a> {
         depth: u32,
         samples: u32,
         ia_rects: bool,
+        /// The form that leaves pixels out (`f`).
+        fade: bool,
     },
     /// A PSO-book record: the PSO as created, no draw.
     Created {
@@ -192,7 +196,15 @@ pub fn parse(line: &str) -> Option<Line<'_>> {
             stages: parse_stages(list)?,
             state: state_words(state)?,
         }),
-        ["g", list, state, colors, depth, samples, rects] => {
+        [
+            kind @ ("g" | "f"),
+            list,
+            state,
+            colors,
+            depth,
+            samples,
+            rects,
+        ] => {
             let colors: Option<Vec<u32>> = if colors.is_empty() {
                 Some(Vec::new())
             } else {
@@ -209,6 +221,7 @@ pub fn parse(line: &str) -> Option<Line<'_>> {
                     "0" => false,
                     _ => return None,
                 },
+                fade: *kind == "f",
             })
         }
         _ => None,
@@ -481,6 +494,7 @@ mod tests {
                 depth,
                 samples,
                 ia_rects,
+                fade: false,
             }) => {
                 assert_eq!(
                     stages,

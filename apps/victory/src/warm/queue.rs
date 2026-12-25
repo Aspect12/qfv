@@ -86,6 +86,9 @@ pub struct Queue {
     /// Records added for the libraries of the `g` records' programs
     /// (`vk_cover::leftovers`: a queue without the book).
     pub libraries: usize,
+    /// Records added for the forms of the `g` records' pipelines that leave
+    /// pixels out (`vk_cover::fades`: a queue with the book).
+    pub fades: usize,
 }
 
 impl Queue {
@@ -131,11 +134,16 @@ impl Queue {
     /// pipelines: with the PSO book in the queue, those of its records no `g`
     /// record covers; else (`book`: its text, where there is one) those a run
     /// may still ask for of the programs the `g` records draw with, last in
-    /// the queue and never in its core.
+    /// the queue and never in its core. With the book, last too, the forms
+    /// that leave pixels out of what the `g` records draw.
     pub fn plan_libraries(&mut self, book: &dyn Fn() -> Option<String>, bad: &HashSet<String>) {
         use victory_gpu::pipeline::{vk_cover, vk_list};
         if self.records.iter().any(|r| vk_list::is_created(r)) {
             self.covered = vk_cover::drop_covered(&mut self.records, self.core);
+            let mut more = vk_cover::fades(&self.records);
+            more.retain(|r| !bad.contains(r));
+            self.fades = more.len();
+            self.records.extend(more);
         } else if self.records.iter().any(|r| r.starts_with("g\t")) {
             let mut more = vk_cover::leftovers(&self.records, book().as_deref());
             more.retain(|r| !bad.contains(r));
@@ -607,6 +615,30 @@ mod tests {
         assert_eq!(made(vec![c(1)], None, &none), (vec![c(1)], 1, 0));
         let with_book = || vec![g(1), p(2)];
         assert_eq!(made(with_book(), None, &none), (with_book(), 1, 0));
+    }
+
+    #[test]
+    fn a_queue_with_the_book_ends_with_the_forms_that_fade() {
+        let drawn = |kind: char, n: u32| {
+            format!("{kind}\tmesh:{n:016x},pixel:{n:016x}\t00\t29,28,28,28,34,28\t20\t1\t0")
+        };
+        let p = |n: u32| format!("p\tvertex:{n:016x},pixel:{n:016x}\t00");
+        let made = |records: Vec<String>, bad: &HashSet<String>| {
+            let lists = [list("p", records, 1)];
+            let mut q = build(&lists, &BTreeSet::new(), true, bad, None, &size);
+            q.plan_libraries(&|| None, bad);
+            // In the last part, after the book.
+            assert!(q.parts.iter().all(|&end| end <= q.records.len() - q.fades));
+            (q.records, q.fades)
+        };
+        let none = HashSet::new();
+        // A run's own record of one is drawn work, and is not made twice.
+        let records = vec![drawn('g', 1), drawn('g', 2), drawn('f', 2), g(3), p(4)];
+        let want = [records.clone(), vec![drawn('f', 1)]].concat();
+        assert_eq!(made(records.clone(), &none), (want, 1));
+        // Not one known to break the driver.
+        let bad: HashSet<String> = [drawn('f', 1)].into_iter().collect();
+        assert_eq!(made(records, &bad).1, 0);
     }
 
     #[test]

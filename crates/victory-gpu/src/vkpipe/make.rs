@@ -221,7 +221,7 @@ pub(crate) fn warm_graphics(
     let made = pso
         .b
         .compile
-        .warm_graphics(&key, &programs)
+        .warm_graphics(&key, &programs, None)
         .map_err(|e| NotWarmed::Failed(e.to_string()))?;
     #[cfg(windows)]
     crate::pipeline::vk_warm::note_graphics(&g.shaders, state, colors, depth, samples, ia_rects);

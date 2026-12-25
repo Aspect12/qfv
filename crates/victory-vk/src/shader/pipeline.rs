@@ -1284,6 +1284,9 @@ impl std::fmt::Display for Phase {
 /// Where a graphics job's time went (`say_slow_gfx`): the monolithic cache
 /// probe, then each library (`(shared)`: another job's; `(hit ms)` /
 /// `(miss ms)`: the driver's feedback and own time) and the fast link.
+/// The feedback knows of our `VkPipelineCache` alone: where the driver keeps
+/// the pipelines itself (`driver_cache`) all say `miss`, and only the time
+/// tells one it had from one it compiled.
 #[derive(Clone, Copy, Debug, Default)]
 struct Phases {
     mono: f64,
@@ -1970,11 +1973,7 @@ impl CompilePool {
             seen.graphics.insert(key.clone(), id);
             id
         };
-        let roots: Vec<_> = programs
-            .iter()
-            .map(|(s, _, r)| (*s, r))
-            .chain(own.map(|r| (Stage::Compute, r)))
-            .collect();
+        let roots = roots_with(&programs, own);
         let planned = if sh.gpl {
             sh.plan(&roots)
         } else {
@@ -2652,7 +2651,12 @@ fn run(sh: &Shared, job: Job) {
             // hit (`FAIL_ON_PIPELINE_COMPILE_REQUIRED`), skip GPL libraries and
             // `slot.fast` completely.
             // T3.4: a pipeline whose statistics are captured is made whole.
-            let mono = if force_monolithic() || !sh.gpl || gfx_stats(sh, &j).is_some() {
+            // A form that leaves pixels out ([`draws_part`]) is made whole too:
+            // no draw waits for it, so the fast link gains nothing, and the
+            // libraries and the optimised link are two compiles of a pixel
+            // program that can take seconds.
+            let whole = draws_part(&j.push);
+            let mono = if force_monolithic() || !sh.gpl || whole || gfx_stats(sh, &j).is_some() {
                 build_graphics_monolithic(sh, &j, false)
             } else if sh.cache_control {
                 build_graphics_monolithic(sh, &j, true)
@@ -2706,7 +2710,18 @@ fn run(sh: &Shared, job: Job) {
         }
         Job::Optimise(j) => {
             let _guard = GfxActiveGuard(sh);
-            match link(sh, &j.libs, j.layout, true, How::default()) {
+            let t0 = std::time::Instant::now();
+            let linked = link(sh, &j.libs, j.layout, true, How::default());
+            // A compile of its own, beside the libraries' (`warm`'s module docs).
+            let ms = t0.elapsed().as_millis();
+            if ms >= slow_gfx_ms() {
+                tracing::warn!(
+                    ticket = j.ticket,
+                    ms,
+                    "vk: an optimised graphics link took long to make (driver)"
+                );
+            }
+            match linked {
                 Ok((pipeline, _)) => sh.publish_live(
                     j.ticket,
                     Pipeline {
@@ -2727,6 +2742,25 @@ fn run(sh: &Shared, job: Job) {
             }
         }
     }
+}
+
+/// The root layouts of `programs`, and of the draw's `own` words
+/// ([`CompilePool::graphics_with`]).
+fn roots_with<'a>(
+    programs: &'a [(Stage, Arc<Spirv>, RootLayout)],
+    own: Option<&'a RootLayout>,
+) -> Vec<(Stage, &'a RootLayout)> {
+    let of_programs = programs.iter().map(|(s, _, r)| (*s, r));
+    of_programs
+        .chain(own.map(|r| (Stage::Compute, r)))
+        .collect()
+}
+
+/// Whether a graphics pipeline with push block `push` is a form that leaves
+/// pixels out: words of the draw's own ([`CompilePool::graphics_with`]) are
+/// [`Stage::Compute`]'s part, and only such a form has them.
+fn draws_part(push: &[StagePush; 6]) -> bool {
+    push[Stage::Compute as usize].user_words != 0
 }
 
 /// Wave 35: a program's [`spirv_hash`] as the slow-compile warnings name it
@@ -2781,6 +2815,7 @@ fn say_slow_gfx(j: &GfxJob, t0: std::time::Instant, path: &str, phases: Option<&
         topology = ?j.key.topology_class,
         vertex_attrs = j.key.vertex_input.len(),
         rect_list = j.key.rect_list,
+        fade = draws_part(&j.push),
         phases = %phases,
         "vk: a graphics pipeline took long to make (driver)"
     );
@@ -4747,6 +4782,62 @@ mod tests {
             strip_cut: false,
             rect_list: false,
         }
+    }
+
+    #[test]
+    fn vk_gpu_a_form_that_leaves_pixels_out_is_made_whole_and_warmed() {
+        // With words of the draw's own (`graphics_with`) a pipeline is made
+        // whole at once, with no fast link before it; and a warm given the
+        // same words makes the very pipeline a run then finds.
+        let Some(k) = Kit::for_test() else { return };
+        let dev = &k.dev;
+        let w = world(dev, "form");
+        let programs = || {
+            vec![
+                (Stage::Vertex, spirv(TRI_VERT, 0), root(2, vec![], 0)),
+                (Stage::Pixel, spirv(TRI_FRAG, 0), root(4, vec![], 16)),
+            ]
+        };
+        let own = root(1, vec![], 32);
+        let pool = CompilePool::new(dev, w.layouts.clone(), w.cache.clone(), 1).unwrap();
+        let sh = pool.shared.clone();
+        if sh.cache_control {
+            let warm = |own| pool.warm_graphics(&key(true), &programs(), own).unwrap();
+            // (`Cached` where the driver has it on disk from an earlier test)
+            assert_ne!(warm(Some(&own)), Warmed::Seen);
+            assert_eq!(warm(Some(&own)), Warmed::Seen);
+        }
+        let made = pool
+            .wait(pool.graphics_with(&key(true), programs(), Some(&own)))
+            .unwrap();
+        assert!(made.optimised, "whole");
+        assert!(draws_part(&made.push));
+        assert_eq!(made.push[Stage::Compute as usize].base, 32);
+        assert!(lock(&sh.libs.frag).is_empty(), "no library was made");
+        if sh.cache_control {
+            let (push, push_bytes, layout) = sh.plan(&roots_with(&programs(), Some(&own))).unwrap();
+            let job = GfxJob {
+                ticket: NO_ROOM,
+                key: key(true),
+                programs: programs().into_iter().map(|(s, p, _)| (s, p)).collect(),
+                push,
+                push_bytes,
+                layout,
+            };
+            let again = build_graphics_monolithic(&sh, &job, true).unwrap();
+            let again = again.expect("what was warmed is found without a compile");
+            // SAFETY: made just now; nothing uses it.
+            unsafe { sh.device.destroy_pipeline(again.pipeline, None) };
+        }
+        let tg = targets(dev);
+        let got = draw(dev, &made, &tg);
+        assert_eq!(got[0], [u32::from_le_bytes([10, 200, 30, 255]); 16]);
+        k.vvl_check().unwrap();
+        drop_targets(dev, tg);
+        drop(sh);
+        pool.destroy(dev);
+        w.end(dev);
+        k.vvl_check().unwrap();
     }
 
     #[test]

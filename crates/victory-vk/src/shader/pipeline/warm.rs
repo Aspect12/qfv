@@ -99,18 +99,19 @@ impl CompilePool {
 
     /// Makes the whole (monolithic) graphics pipeline of `key` and
     /// `programs`, the one a run first looks for in the driver's cache
-    /// ([`Self::graphics`]), on this thread, and destroys it.
+    /// ([`Self::graphics_with`], `own` as there), on this thread, and destroys
+    /// it.
     pub fn warm_graphics(
         &self,
         key: &GraphicsKey,
         programs: &[(Stage, Arc<Spirv>, RootLayout)],
+        own: Option<&RootLayout>,
     ) -> Result<Warmed> {
         let sh = &self.shared;
         if !lock(&sh.primed).graphics.insert(key.clone()) {
             return Ok(Warmed::Seen);
         }
-        let roots: Vec<_> = programs.iter().map(|(s, _, r)| (*s, r)).collect();
-        let (push, push_bytes, layout) = sh.plan(&roots)?;
+        let (push, push_bytes, layout) = sh.plan(&roots_with(programs, own))?;
         let j = GfxJob {
             ticket: NO_ROOM,
             key: key.clone(),

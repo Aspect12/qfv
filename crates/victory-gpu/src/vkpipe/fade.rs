@@ -5,6 +5,10 @@
 //! draw that wants it asks for it ([`faded`]); a thread of its own reads the stages' SPIR-V, makes
 //! the pixel program's other form and hands the pipeline to the compile pool. Until it is there the
 //! draw is made whole, as every one was before.
+//!
+//! The pixel program of such a form is another one to the driver than the PSO's own, so neither
+//! the PSO's pipeline nor its libraries in the driver's cache serve it. A run records the forms it
+//! asks for (`f` records, `crate::pipeline::vk_list`), and a warm makes them ([`warm_faded`]).
 
 use std::sync::Weak;
 use std::sync::mpsc::{Sender, channel};
@@ -96,7 +100,21 @@ fn run(job: Job) {
 }
 
 /// The ticket of the pipeline of `key` with a pixel program that looks at the mask.
-fn form(b: &Backend, stages: &[Prepared], mut key: GraphicsKey) -> Result<Ticket, Why> {
+fn form(b: &Backend, stages: &[Prepared], key: GraphicsKey) -> Result<Ticket, Why> {
+    let Form { key, programs, own } = form_of(b, stages, key)?;
+    Ok(b.compile.graphics_with(&key, programs, Some(&own)))
+}
+
+/// What the compile pool is asked for: a pipeline whose pixel program looks at the mask.
+struct Form {
+    key: GraphicsKey,
+    programs: Vec<(Stage, Arc<Spirv>, RootLayout)>,
+    /// Where the mask lies in the push block.
+    own: RootLayout,
+}
+
+/// The form of the pipeline of `key`, made of `stages`.
+fn form_of(b: &Backend, stages: &[Prepared], mut key: GraphicsKey) -> Result<Form, Why> {
     let ends = stages
         .iter()
         .map(|p| p.root.push_base + p.root.push_bytes());
@@ -135,7 +153,47 @@ fn form(b: &Backend, stages: &[Prepared], mut key: GraphicsKey) -> Result<Ticket
         user_data_words: 1,
         ..RootLayout::default()
     };
-    Ok(b.compile.graphics_with(&key, programs, Some(&own)))
+    Ok(Form { key, programs, own })
+}
+
+/// `victory warm`: the form of `pso` that [`faded`] asks for with the same arguments, made into the
+/// driver's cache on this thread, and let go.
+pub(crate) fn warm_faded(
+    pso: &VkPso,
+    colors: &[u32],
+    depth: u32,
+    samples: u32,
+    ia_rects: bool,
+) -> Result<Warmed, NotWarmed> {
+    let made = || {
+        let (g, state) = pso.drawable()?;
+        let (stages, key) = stages_and_key(pso.b, g, state, colors, depth, samples, ia_rects)?;
+        form_of(pso.b, &stages, key)
+    };
+    let form = made().map_err(NotWarmed::Refused)?;
+    pso.b
+        .compile
+        .warm_graphics(&form.key, &form.programs, Some(&form.own))
+        .map_err(|e| NotWarmed::Failed(e.to_string()))
+}
+
+/// The stages in link order and the key of `g` (its `state`) drawn with these arguments, without
+/// the mask.
+fn stages_and_key(
+    b: &Backend,
+    g: &GraphicsPso,
+    state: &PsoState,
+    colors: &[u32],
+    depth: u32,
+    samples: u32,
+    ia_rects: bool,
+) -> Result<(Vec<Prepared>, GraphicsKey), Why> {
+    let rects = state.topology == RECTANGLES || ia_rects;
+    let bound = Bound::new(colors, depth, samples).with_rects(rects);
+    let stages = g.all_stages(b, rects)?;
+    let hashes = stages.iter().map(|p| (p.stage, p.hash)).collect();
+    let key = key_of(state, &bound, hashes, &g.locations)?;
+    Ok((stages, key))
 }
 
 /// The key of pixel program `of` with a mask at `at`.
@@ -193,18 +251,19 @@ pub(crate) fn faded(
     let known = lock(&g.faded).get(&bound).cloned();
     let asked = known.unwrap_or_else(|| {
         let asked = Asked::default();
-        let wanted = g.all_stages(pso.b, rects).and_then(|stages| {
-            let hashes = stages.iter().map(|p| (p.stage, p.hash)).collect();
-            let key = key_of(state, &bound, hashes, &g.locations)?;
-            Ok((stages, key))
-        });
-        match wanted {
-            Ok((stages, key)) => hand_over(Job::Form {
-                b: pso.b,
-                stages,
-                key: Box::new(key),
-                asked: asked.clone(),
-            }),
+        match stages_and_key(pso.b, g, state, colors, depth, samples, ia_rects) {
+            Ok((stages, key)) => {
+                hand_over(Job::Form {
+                    b: pso.b,
+                    stages,
+                    key: Box::new(key),
+                    asked: asked.clone(),
+                });
+                #[cfg(windows)]
+                crate::pipeline::vk_warm::note_faded(
+                    &g.shaders, state, colors, depth, samples, ia_rects,
+                );
+            }
             // (the whole form says why)
             Err(_) => drop(asked.set(None)),
         }

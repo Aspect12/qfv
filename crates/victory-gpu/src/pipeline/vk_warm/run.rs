@@ -421,9 +421,17 @@ impl Warm<'_> {
                 depth,
                 samples,
                 ia_rects,
+                fade,
             } => match make(&stages, state) {
-                Ok(p) => crate::vkpipe::warm_graphics(&p, &colors, depth, samples, ia_rects)
-                    .map_or_else(not, made(Outcome::Graphics)),
+                Ok(p) => {
+                    let warm = if fade {
+                        crate::vkpipe::warm_faded
+                    } else {
+                        crate::vkpipe::warm_graphics
+                    };
+                    warm(&p, &colors, depth, samples, ia_rects)
+                        .map_or_else(not, made(Outcome::Graphics))
+                }
                 Err(e) => e,
             },
             vk_list::Line::Created { stages, state } => match make(&stages, state) {

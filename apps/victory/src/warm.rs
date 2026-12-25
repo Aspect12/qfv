@@ -404,6 +404,12 @@ fn run_vk(o: &Options, cfg: &victory_core::Config, dir: &Path) -> Result<()> {
             q.libraries
         );
     }
+    if q.fades > 0 {
+        say!(
+            "vk fades     {} added: the forms of the drawn ones that fade between levels of detail",
+            q.fades
+        );
+    }
     if o.all_graphics && check.created == 0 {
         say!(
             "vk book      no created PSOs recorded yet ({}): a run fills it",
