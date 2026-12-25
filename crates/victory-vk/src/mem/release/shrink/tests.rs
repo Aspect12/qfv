@@ -393,9 +393,17 @@ fn vk_gpu_pack_moves_live_pages_with_their_bytes() {
         let got = rig.pool_read(rig.va(i), PAGE);
         same(&got, &want, &format!("live page {i}"));
     }
+    // The tests share the pool: nothing of this one stays in it.
     for &i in &pinned {
         rig.engine.unpin(at(i));
     }
+    rig.engine.drop_section(rig.section());
+    release(&[]);
+    release(&[]);
+    let mut pool = rig.pool.lock().unwrap();
+    pool.reclaim_and_free_with_cushion(&k.dev.device, &[], 0);
+    drop(pool);
+    assert!(held(&rig).0 <= before, "{} MB left", held(&rig).0 / MB);
     rig.finish();
 }
 
