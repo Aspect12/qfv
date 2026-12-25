@@ -160,6 +160,34 @@ pub fn leftovers(records: &[String], book: Option<&str>) -> Vec<String> {
     out
 }
 
+/// Color targets a draw of the title's G-buffer has at least.
+const GBUFFER_TARGETS: usize = 4;
+
+/// `f` records for the forms that leave pixels out (`vkpipe::faded`) a run
+/// may ask for of what the `g` records of `records` draw into the G-buffer
+/// (depth and [`GBUFFER_TARGETS`] or more), but for those `records` has. No
+/// record says which objects fade, and the G-buffer's pixel programs are the
+/// ones that take the driver seconds.
+pub fn fades(records: &[String]) -> Vec<String> {
+    let has: HashSet<&str> = records
+        .iter()
+        .filter(|r| r.starts_with("f\t"))
+        .map(String::as_str)
+        .collect();
+    let gbuffer = |r: &&String| {
+        let mut fields = r.split('\t').skip(3);
+        let colors = fields.next().unwrap_or_default().split(',');
+        let depth = fields.next().is_some_and(|d| d != "0");
+        let targets = colors.filter(|c| !c.is_empty() && *c != "0").count();
+        depth && targets >= GBUFFER_TARGETS && programs(r).any(|p| p.starts_with("pixel:"))
+    };
+    drawn(records)
+        .filter(gbuffer)
+        .map(|r| format!("f{}", &r[1..]))
+        .filter(|f| !has.contains(f.as_str()))
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -253,6 +281,44 @@ mod tests {
         let g = drawn(1, 2, &on(5), "28,24");
         assert!(covers(&g, created(1, 2, &on(5))));
         assert!(!covers(&g, created(1, 2, &on(6))));
+    }
+
+    /// A fade's form is another pipeline: it takes no record's place.
+    #[test]
+    fn a_form_that_fades_covers_no_pso() {
+        let g = drawn(1, 2, &state(|_| {}), "28,24");
+        let f = format!("f{}", &g[1..]);
+        assert!(covers(&g, created(1, 2, &state(|_| {}))));
+        assert!(!covers(&f, created(1, 2, &state(|_| {}))));
+    }
+
+    #[test]
+    fn what_the_g_buffer_draws_may_fade() {
+        let s = state(|_| {});
+        let g = |ps, colors: &str| drawn(1, ps, &s, colors);
+        let into = "29,28,28,28,34,28";
+        let f = |g: &str| format!("f{}", &g[1..]);
+        // (without depth: a full-screen pass)
+        let flat = g(5, into).replace("\t40\t1\t0", "\t0\t1\t0");
+        assert_ne!(flat, g(5, into));
+        let records = vec![
+            g(2, into),
+            g(3, "28,24"),
+            g(4, "28,0,0,24"),
+            flat,
+            g(6, into),
+            f(&g(6, into)),
+            format!("g\tvertex:{:016x}\t{}\t{into}\t40\t1\t0", 1, hex(&s)),
+            created(7, 8, &s),
+            "c\tcompute:0000000000000001".into(),
+        ];
+        assert_eq!(fades(&records), [f(&g(2, into))]);
+        let all = [records.clone(), fades(&records)].concat();
+        assert!(fades(&all).is_empty());
+        assert!(matches!(
+            vk_list::parse(&fades(&records)[0]),
+            Some(Line::Graphics { fade: true, .. })
+        ));
     }
 
     #[test]
