@@ -5919,7 +5919,10 @@ pub(crate) mod tests {
             assert!(blocks == 0 || pool.bytes().0 <= blocks, "it grew");
         }
         assert!((1..=8).contains(&drains), "{drains} drains");
-        assert!(most <= 160, "{most} pages owed");
+        // Due at 128. Behind a release with binds of its own, as each is here, a
+        // drain waits 4 frames more unless the free list is nearly dry (which
+        // depends on the card and the tests before), and that frame frees 16 too.
+        assert!(most <= 128 + 4 * 16 + 16, "{most} pages owed");
         assert_eq!(lock_pool(&rig.pool).owed_bytes(), 0, "all free again");
         same(&rig.pool_read(rig.va(0), 64), &[0; 64], "the zero page");
         lock_pool(&rig.pool).set_hold(false);
