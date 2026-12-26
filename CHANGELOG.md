@@ -8,7 +8,12 @@ All notable changes to QFV are documented in this file.
 
 ### Frame pacing
 - **Sparse binds no longer hold the card behind copy-backs (`VICTORY_VK_BIND_LANE`):** they have a queue and a timeline of their own, so graphics waits for the bind that it needs and not for the copies queued before it.
-- **Pages that the game gave up are unbound later, and nothing waits for that (`VICTORY_VK_SPARSE_HOLD`):** these binds go out with one that is needed anyway, or alone after 8 frames.
+- **Pages that the game gave up are unbound later, and nothing waits for that (`VICTORY_VK_SPARSE_HOLD`):** these binds go out alone, after 8 frames or once many are due.
+- **Unbinding given-up pages no longer lengthens the binds that graphics waits for (`VICTORY_VK_SPARSE_HOLD_SPLIT`):** it goes in a flush of its own behind them, at most one a frame and 128 runs long (256 when more than 64 MB is due).
+- **Sparse binds start before the release hashes and copies its bytes (`VICTORY_VK_BIND_EARLY`),** so the driver works on them meanwhile.
+- **The sparse pool takes back idle pages from 89 % of the VRAM budget, no longer from 80 % (`VICTORY_VK_SPARSE_IDLE_PCT`),** and at most 128 pages a frame (`VICTORY_VK_RECLAIM_FRAME_PAGES`).
+- **A growing sparse pool has its next blocks ready (`VICTORY_VK_SPARSE_SPARES`, 8 blocks):** a release that backed many pages used to allocate each block itself. Choosing the blocks is also one look at them for each release, not one for each page.
+- **Fixed page sets whose entries all fell into one hash slot:** a release that unbound many pages in use by descriptors took time with the square of their number.
 - **An unmapped page's readers end at the unmap (`VICTORY_VK_SPARSE_UNMAP_STAMP`):** mapping another page there no longer waits for the newest work on the card.
 - The slow-frame line also counts what the card's work waited for by name (`card_waits:`) and gives the longest sparse bind (`bind_land_max=`). The card timeline shows each bind's landing (`[bind]`) and names the wait behind a gap.
 - **The frame-rate limit holds the game's own thread (`VICTORY_PACE_TITLE`):** it used to sleep on the submit thread, and the next frame's lists and fence signals waited behind it.

@@ -33,16 +33,47 @@
 //!   back their backing and become CPU memory again; they don't spill.
 
 pub mod hold;
+mod spare;
 
-use std::collections::HashMap;
+use std::cmp::Reverse;
+use std::collections::BinaryHeap;
 use std::time::{Duration, Instant};
 
 use ash::vk;
+use victory_mem::fxhash::FxHashMap;
 use victory_mem::{ArenaId, Backing, Bind, PAGE, PhysPage};
 
 use crate::device::Device;
 use crate::error::{Error, Result};
 use crate::mem::release::TransferSlot;
+
+/// Hashes the offset or address of a whole page. `victory_mem::fxhash` must
+/// not: it multiplies the key, so the 16 low bits of a multiple of [`PAGE`]
+/// stay 0, and those pick the slot. Every page then falls into the same one,
+/// and a set of n pages takes n² steps to fill.
+#[derive(Clone, Copy, Default)]
+pub struct PageHasher(u64);
+
+impl std::hash::Hasher for PageHasher {
+    fn write(&mut self, bytes: &[u8]) {
+        for &b in bytes {
+            self.write_u64(u64::from(b) * PAGE);
+        }
+    }
+
+    fn write_u64(&mut self, at: u64) {
+        self.0 = (self.0.rotate_left(5) ^ (at / PAGE)).wrapping_mul(0x51_7c_c1_b7_27_22_0a_95);
+    }
+
+    fn finish(&self) -> u64 {
+        self.0
+    }
+}
+
+type PageBuild = std::hash::BuildHasherDefault<PageHasher>;
+/// By pool offset or title address of a page.
+pub type PageMap<V> = std::collections::HashMap<u64, V, PageBuild>;
+pub type PageSet = std::collections::HashSet<u64, PageBuild>;
 
 /// Title address of the pool buffer's byte 0.
 pub const POOL_BASE: u64 = 0;
@@ -168,6 +199,8 @@ pub struct SparsePool {
     remapped: Vec<(u64, Backing)>,
     /// Zero binds kept back, and the readers of unmapped pages ([`hold`]).
     hold: hold::Hold,
+    /// Blocks made ahead of need ([`spare`]).
+    spares: spare::Spares,
 }
 
 /// H30 (`VICTORY_VK_SPARSE_NARROW_WAIT`, on by default; `=0` / `off` the old
@@ -374,10 +407,10 @@ pub fn take_h30_report() -> String {
 #[derive(Default)]
 struct Bound {
     /// Pool offset (a multiple of `PAGE`) → the backing bound there.
-    at: HashMap<u64, Backing>,
+    at: PageMap<Backing>,
     /// The inverse: a backing → the pool offsets bound to it, most recently
     /// bound last.
-    by: HashMap<Backing, Vec<u64>>,
+    by: FxHashMap<Backing, Vec<u64>>,
 }
 
 impl Bound {
@@ -429,7 +462,7 @@ struct BindQueue {
     /// `VICTORY_VK_SPARSE_PRUNE`: each page queued in this batch, with what
     /// was bound there when the batch began (what the card has, once the
     /// batches before it have landed).
-    before: HashMap<u64, Option<Backing>>,
+    before: PageMap<Option<Backing>>,
 }
 
 /// Drop the binds of a batch that leave a page as the batch found it, and
@@ -846,7 +879,7 @@ impl BindQueue {
 /// `vkAllocateMemory` with the device-address flag every pool allocation
 /// carries (the pool buffer has device-address usage).
 fn allocate(
-    dev: &Device,
+    device: &ash::Device,
     memory_type: u32,
     size: u64,
     what: &'static str,
@@ -871,13 +904,21 @@ fn allocate(
     }
     // SAFETY: valid allocate info; freed by `destroy` (or by the caller on
     // an error path).
-    let m = unsafe { dev.device.allocate_memory(&ai, None) }.map_err(|r| Error::vk(what, r))?;
+    let m = unsafe { device.allocate_memory(&ai, None) }.map_err(|r| Error::vk(what, r))?;
     crate::vram::mem_made(
         m,
         size,
         crate::vram::MemKind::Other,
         crate::vram::SysSite::Named("sparse"),
     );
+    Ok(m)
+}
+
+/// The memory of one block of the pool.
+fn new_block_memory(device: &ash::Device, memory_type: u32) -> Result<vk::DeviceMemory> {
+    let what = "vkAllocateMemory (sparse block)";
+    let m = allocate(device, memory_type, block_bytes(), what)?;
+    crate::vram::made(crate::vram::Site::Sparse, block_bytes());
     Ok(m)
 }
 
@@ -955,6 +996,11 @@ impl BindCall {
     /// The transfer value it signals.
     pub fn value(&self) -> u64 {
         self.value
+    }
+
+    /// How many runs it binds.
+    pub fn runs(&self) -> usize {
+        self.binds.len()
     }
 
     pub fn what(&self) -> BindWhat {
@@ -1139,7 +1185,7 @@ impl SparsePool {
         };
 
         // The zero page: one allocation, zeroed on the card.
-        let zero = match allocate(dev, memory_type, zero_span, ZERO_PAGE) {
+        let zero = match allocate(&dev.device, memory_type, zero_span, ZERO_PAGE) {
             Ok(m) => m,
             Err(e) => {
                 // SAFETY: our buffer, never bound.
@@ -1187,6 +1233,7 @@ impl SparsePool {
             stamps: Stamps::new(),
             remapped: Vec::new(),
             hold: hold::Hold::new(hold::sparse_hold_on()),
+            spares: spare::Spares::default(),
         };
         // From here `pool` owns the handles: an error path destroys it.
         if pretouch_wanted(
@@ -1270,6 +1317,7 @@ impl SparsePool {
     /// Picks the most-occupied block that still has a free page (smallest
     /// non-zero `free_by_block[i].len()`), packing allocations into already
     /// busy blocks so cold blocks drain completely and can be `vkFreeMemory`'d.
+    #[cfg(test)]
     fn pop_free(&mut self) -> Option<Backing> {
         let block = self
             .free_by_block
@@ -1303,17 +1351,41 @@ impl SparsePool {
     /// blocks allocated as needed. Queues no binds.
     pub fn back(&mut self, dev: &Device, pages: &[PhysPage]) -> Result<Vec<(PhysPage, Backing)>> {
         let mut out: Vec<(PhysPage, Backing)> = Vec::with_capacity(pages.len());
+        // The busiest block stays that until its last page is taken, so the
+        // blocks are looked over once, not once a page (hundreds of blocks,
+        // up to a thousand pages a release).
+        let mut order: BinaryHeap<Reverse<(usize, usize)>> = self
+            .free_by_block
+            .iter()
+            .enumerate()
+            .filter(|&(i, v)| self.blocks[i].is_some() && !v.is_empty())
+            .map(|(i, v)| Reverse((v.len(), i)))
+            .collect();
+        let mut at = order.pop().map(|Reverse((_, i))| i);
         for &p in pages {
-            if self.free_count == 0 {
-                if let Err(e) = self.new_block(dev) {
-                    // Hand back what this call took.
-                    for &(_, b) in out.iter().rev() {
-                        self.push_free(b);
+            let b = loop {
+                let Some(block) = at else {
+                    match self.new_block(dev) {
+                        Ok(i) => at = Some(i),
+                        Err(e) => {
+                            // Hand back what this call took.
+                            for &(_, b) in out.iter().rev() {
+                                self.push_free(b);
+                            }
+                            return Err(e);
+                        }
                     }
-                    return Err(e);
+                    continue;
+                };
+                match self.free_by_block[block].pop() {
+                    Some(page) => {
+                        let block = block as u32;
+                        break Backing { block, page };
+                    }
+                    None => at = order.pop().map(|Reverse((_, i))| i),
                 }
-            }
-            let b = self.pop_free().expect("a block was just added");
+            };
+            self.free_count -= 1;
             out.push((p, b));
         }
         Ok(out)
@@ -1345,33 +1417,34 @@ impl SparsePool {
     }
 
     /// One more 64 MiB block (reusing a freed slot if any), its backings
-    /// pushed so that page 0 comes out first.
-    fn new_block(&mut self, dev: &Device) -> Result<()> {
+    /// pushed so that page 0 comes out first. Returns its index.
+    fn new_block(&mut self, dev: &Device) -> Result<usize> {
         let t0 = Instant::now();
-        let memory = allocate(
-            dev,
-            self.memory_type,
-            block_bytes(),
-            "vkAllocateMemory (sparse block)",
-        )?;
+        // One made ahead, if any; and more of them, as the pool is growing.
+        let memory = match self.spares.take() {
+            Some(m) => m,
+            None => new_block_memory(&dev.device, self.memory_type)?,
+        };
+        self.spares.want(&dev.device, self.memory_type);
         block_stat(
             BS_MADE,
             BS_MADE_NS,
             BS_MADE_MAX,
             t0.elapsed().as_nanos() as u64,
         );
-        crate::vram::made(crate::vram::Site::Sparse, block_bytes());
         let pages: Vec<u32> = (0..block_pages()).rev().collect();
-        if let Some(slot) = self.blocks.iter().position(|b| b.is_none()) {
+        let slot = if let Some(slot) = self.blocks.iter().position(|b| b.is_none()) {
             self.blocks[slot] = Some(memory);
             self.free_by_block[slot] = pages;
+            slot
         } else {
             self.blocks.push(Some(memory));
             self.free_by_block.push(pages);
-        }
+            self.blocks.len() - 1
+        };
         self.live_blocks += 1;
         self.free_count += block_pages() as usize;
-        Ok(())
+        Ok(slot)
     }
 
     /// Queues the engine's binds, in order. A later bind of a page replaces
@@ -1380,6 +1453,12 @@ impl SparsePool {
     /// Whether a bind is a remap is judged per page against the binds queued
     /// before it.
     pub fn bind(&mut self, binds: &[Bind]) {
+        self.bind_all(binds, false);
+    }
+
+    /// [`bind`](Self::bind). `zero_later`: a zero bind is noted, but its run is
+    /// left to the caller ([`hold`]).
+    fn bind_all(&mut self, binds: &[Bind], zero_later: bool) {
         for b in binds {
             let off =
                 b.va.checked_sub(POOL_BASE)
@@ -1398,6 +1477,10 @@ impl SparsePool {
                 self.bound.set(off, b.to);
             } else if self.bound.set(off, b.to) {
                 self.remap = true;
+            }
+            if zero_later && b.to.is_none() {
+                self.queue.cut(off);
+                continue;
             }
             let (memory, memory_offset) = match b.to {
                 Some(to) => (
@@ -1553,7 +1636,9 @@ impl SparsePool {
             let s = if off >= POOL_SIZE {
                 SRC_PARK
             } else {
-                src(off, was).min(REMAP_SRCS - 1)
+                self.held_source(off)
+                    .unwrap_or_else(|| src(off, was))
+                    .min(REMAP_SRCS - 1)
             };
             h30_stat(12 + s, 1);
         }
@@ -1669,6 +1754,10 @@ impl SparsePool {
             self.free_by_block[i].shrink_to_fit();
             self.live_blocks -= 1;
             self.free_count -= block_pages() as usize;
+        }
+        if super::vram_pressure() >= super::VramPressure::High {
+            // The card is short of memory: none made ahead.
+            out.blocks.extend(self.spares.drain());
         }
         if kept > 0 {
             BLOCK_STATS[BS_KEPT].fetch_add(kept, std::sync::atomic::Ordering::Relaxed);
@@ -1786,6 +1875,11 @@ impl SparsePool {
     /// Destroys the buffer, the blocks and the zero page. The caller has
     /// waited for every use.
     fn release(&mut self, dev: &Device) {
+        for m in self.spares.close() {
+            crate::vram::mem_freed(m);
+            // SAFETY: ours, never bound; its maker has ended.
+            unsafe { dev.device.free_memory(m, None) };
+        }
         // SAFETY: ours, and idle (callers wait before destroying).
         unsafe {
             dev.device.destroy_buffer(self.buffer, None);
@@ -1932,9 +2026,54 @@ pub(crate) mod tests {
             stamps: Stamps::new(),
             remapped: Vec::new(),
             hold: hold::Hold::new(false),
+            spares: spare::Spares::default(),
         };
         assert_eq!(pool.bytes(), (3 * block_bytes(), 5 * PAGE));
         std::mem::forget(pool); // no handles to destroy: nothing was made
+    }
+
+    /// Pages next to each other get slots of their own ([`PageHasher`]).
+    #[test]
+    fn vk_cpu_page_addresses_do_not_share_a_hash_slot() {
+        use std::hash::{BuildHasher, BuildHasherDefault, Hasher};
+        fn slots<H: Hasher + Default>() -> usize {
+            let b = BuildHasherDefault::<H>::default();
+            let s: std::collections::HashSet<u64> = (0..4096u64)
+                .map(|i| b.hash_one((1 << 34) + i * PAGE) & 0xFFF)
+                .collect();
+            s.len()
+        }
+        assert_eq!(slots::<PageHasher>(), 4096);
+        assert_eq!(slots::<victory_mem::fxhash::FxHasher>(), 1);
+    }
+
+    /// [`SparsePool::back`] empties the busiest block first, then the next, as
+    /// a look at every block for each page would.
+    #[test]
+    fn vk_gpu_back_takes_from_the_busiest_blocks_in_turn() {
+        let Some(k) = Kit::for_test() else { return };
+        let full: Vec<u32> = (0..block_pages()).rev().collect();
+        let make = || {
+            let mut p = cpu_pool();
+            p.blocks = vec![Some(vk::DeviceMemory::null()); 5];
+            p.blocks[2] = None;
+            p.free_by_block = vec![full.clone(), vec![9, 4], Vec::new(), vec![7], vec![8, 1]];
+            p.free_count = full.len() + 5;
+            p.live_blocks = 4;
+            p
+        };
+        let (mut a, mut b) = (make(), make());
+        let pages: Vec<PhysPage> = (0..8).map(|i| page(3, i)).collect();
+        // (No block is made: there are free pages enough.)
+        let got = a.back(&k.dev, &pages).unwrap();
+        for (i, &(p, at)) in got.iter().enumerate() {
+            assert_eq!((p, Some(at)), (pages[i], b.pop_free()));
+        }
+        assert_eq!(
+            (a.free_count, &a.free_by_block),
+            (b.free_count, &b.free_by_block)
+        );
+        std::mem::forget((a, b));
     }
 
     /// `VICTORY_VK_SPARSE_CONTIG`: backings given back in any order come
@@ -1959,6 +2098,7 @@ pub(crate) mod tests {
             stamps: Stamps::new(),
             remapped: Vec::new(),
             hold: hold::Hold::new(false),
+            spares: spare::Spares::default(),
         };
         for page in [9, 3, 7, 4, 5, 8] {
             pool.push_free(Backing { block: 1, page });
@@ -2441,6 +2581,7 @@ pub(crate) mod tests {
             stamps: Stamps::new(),
             remapped: Vec::new(),
             hold: hold::Hold::new(false),
+            spares: spare::Spares::default(),
         }
     }
 

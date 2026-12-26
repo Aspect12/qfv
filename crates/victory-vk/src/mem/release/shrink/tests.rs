@@ -365,6 +365,12 @@ fn pack_moves_live_pages(hold: bool) {
     rig.engine.drop_section(gone);
     release(&[&named]);
     release(&[&named]);
+    // (The drop's zero binds go in short drains, one a frame.)
+    let mut drains = 0;
+    while hold && rig.pool.lock().unwrap().owed_bytes() > 0 && drains < 24 {
+        release(&[&named]);
+        drains += 1;
+    }
     let (start, free) = held(&rig);
     assert!(free > 600 * MB, "{} MB free", free / MB);
     // Bytes that only the card has, in a page it does not own: a write that
@@ -429,7 +435,11 @@ fn pack_moves_live_pages(hold: bool) {
         rig.engine.unpin(at(i));
     }
     rig.engine.drop_section(rig.section());
-    for _ in 0..if hold { 12 } else { 2 } {
+    // (Held binds go once they are old, a short drain a frame.)
+    for n in 0..64 {
+        if n >= 2 && (!hold || rig.pool.lock().unwrap().owed_bytes() == 0) {
+            break;
+        }
         release(&[]);
     }
     let mut pool = rig.pool.lock().unwrap();

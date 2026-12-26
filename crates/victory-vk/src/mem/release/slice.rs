@@ -39,6 +39,66 @@ fn parse(v: Option<&str>) -> Option<Duration> {
     (us > 0).then_some(Duration::from_micros(us))
 }
 
+/// `VICTORY_VK_RECLAIM_FRAME_PAGES` (default 128, 8 MiB; `0` / `off`: a chunk a
+/// release, as before): how many of its `have` cold pages a release of `frame`
+/// may take, `chunk` at most. A frame has ten releases, and ten chunks were
+/// 1,280 pages: their protects, their zero binds, and as many backings that
+/// come back at one epoch. `urgent` (the free list is nearly dry): twice that,
+/// so that the reclaim keeps up. A larger chunk is a frame's whole share.
+pub(super) fn frame_pages(frame: u32, chunk: usize, urgent: bool, have: usize) -> usize {
+    static CAP: OnceLock<usize> = OnceLock::new();
+    static TAKEN: Pages = Pages::new();
+    let cap = *CAP.get_or_init(|| {
+        parse_pages(
+            std::env::var("VICTORY_VK_RECLAIM_FRAME_PAGES")
+                .ok()
+                .as_deref(),
+        )
+    });
+    let n = chunk.min(have);
+    // Tests of a release: as `limit`.
+    if cap == 0 || cfg!(test) {
+        return n;
+    }
+    TAKEN.take(frame, cap.max(chunk) << u32::from(urgent), n)
+}
+
+fn parse_pages(v: Option<&str>) -> usize {
+    match v.map(str::trim) {
+        Some("off") => 0,
+        v => v.and_then(|v| v.parse().ok()).unwrap_or(128).min(1 << 20),
+    }
+}
+
+/// The pages one frame has taken.
+struct Pages {
+    /// `frame + 1` (0: none yet), and the pages taken in it.
+    frame: AtomicU64,
+    n: AtomicU64,
+}
+
+impl Pages {
+    const fn new() -> Pages {
+        Pages {
+            frame: AtomicU64::new(0),
+            n: AtomicU64::new(0),
+        }
+    }
+
+    /// Up to `want` of what `frame` has left of `cap`. (Releases are one at a
+    /// time: the submitter's lock.)
+    fn take(&self, frame: u32, cap: usize, want: usize) -> usize {
+        let at = self.frame.load(Relaxed);
+        if at == 0 || frame.wrapping_sub((at - 1) as u32) as i32 > 0 {
+            self.frame.store(u64::from(frame) + 1, Relaxed);
+            self.n.store(0, Relaxed);
+        }
+        let n = want.min(cap.saturating_sub(self.n.load(Relaxed) as usize));
+        self.n.fetch_add(n as u64, Relaxed);
+        n
+    }
+}
+
 /// The time one frame has spent.
 pub(super) struct Spent {
     /// `frame + 1` (0: none yet), and the ns spent in it.
@@ -108,6 +168,23 @@ mod tests {
         assert_eq!(parse(Some(" 250 ")), Some(Duration::from_micros(250)));
         assert_eq!(parse(Some("0")), None);
         assert_eq!(parse(Some("off")), None);
+    }
+
+    #[test]
+    fn vk_cpu_reclaim_pages_are_a_frames_not_a_releases() {
+        assert_eq!(parse_pages(None), 128);
+        assert_eq!(parse_pages(Some("0")), 0);
+        assert_eq!(parse_pages(Some("off")), 0);
+        assert_eq!(parse_pages(Some(" 64 ")), 64);
+        let p = Pages::new();
+        assert_eq!(p.take(0, 128, 100), 100);
+        assert_eq!(p.take(0, 128, 100), 28);
+        assert_eq!(p.take(0, 128, 100), 0);
+        // The free list runs dry in the same frame: the rest of twice the cap.
+        assert_eq!(p.take(0, 256, 100), 100);
+        assert_eq!(p.take(1, 128, 128), 128, "the next frame");
+        assert_eq!(p.take(0, 128, 128), 0, "a late release");
+        assert_eq!(p.take(2, 128, 5), 5);
     }
 
     #[test]

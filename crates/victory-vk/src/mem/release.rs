@@ -322,6 +322,9 @@ pub struct Prepared {
     /// The value of the bind that this release sent, whether or not its
     /// batch waits for it (held binds sent alone: `mem::sparse::hold`).
     pub binds_sent: Option<(u64, BindWhat)>,
+    /// The last bind value that this release took: `binds_sent`'s, or that of
+    /// the held binds sent behind it.
+    pub binds_last: Option<u64>,
     /// H29: `before` left this release's remap binds queued in the pool;
     /// [`MemRelease::flush_deferred`] sends them and sets `binds_at`.
     bind_deferred: bool,
@@ -512,8 +515,8 @@ fn watermarks() -> victory_mem::Watermarks {
     })
 }
 
-/// `VICTORY_VK_RECLAIM_EARLY` (percent of the budget, default 80; `0` / `off`:
-/// none) and `VICTORY_VK_RECLAIM_EARLY_FRAMES` (default 600): from this line on,
+/// `VICTORY_VK_SPARSE_IDLE_PCT` (percent of the budget, default 89; `0` / `off`:
+/// none; else `VICTORY_VK_RECLAIM_EARLY`, its name before) and `VICTORY_VK_RECLAIM_EARLY_FRAMES` (default 600): from this line on,
 /// under the high mark, a pool that has no free backing left takes back pages
 /// idle for that many frames before it grows.
 ///
@@ -522,12 +525,20 @@ fn watermarks() -> victory_mem::Watermarks {
 /// buffers gave up, it took. In run 2868 those held 0.9 GB less than in run 2857
 /// and the pool 1.0 GB more, 3.2 GB of it before the first reclaim; the peak was
 /// the same.
+///
+/// **Why 89 and no longer 80.** In run 2885 the card peaked at 91.5 % of its
+/// budget with nothing spilled, and 31 % of the pages rebound were ones that the
+/// reclaim had taken: from 80 % on every page newly backed cost one taken, its
+/// zero binds, and all of it again when the page came back. The high mark stays:
+/// over it the textures give way too, so the pool must first.
 fn early_line() -> Option<(f64, u32)> {
     static LINE: std::sync::OnceLock<Option<(f64, u32)>> = std::sync::OnceLock::new();
     *LINE.get_or_init(|| {
         let get = |k: &str| std::env::var(k).ok();
         parse_early(
-            get("VICTORY_VK_RECLAIM_EARLY").as_deref(),
+            get("VICTORY_VK_SPARSE_IDLE_PCT")
+                .or_else(|| get("VICTORY_VK_RECLAIM_EARLY"))
+                .as_deref(),
             get("VICTORY_VK_RECLAIM_EARLY_FRAMES").as_deref(),
         )
     })
@@ -536,7 +547,7 @@ fn early_line() -> Option<(f64, u32)> {
 fn parse_early(line: Option<&str>, frames: Option<&str>) -> Option<(f64, u32)> {
     let percent = match line.map(str::trim) {
         Some("off") => 0.0,
-        v => v.and_then(|v| v.parse::<f64>().ok()).unwrap_or(80.0),
+        v => v.and_then(|v| v.parse::<f64>().ok()).unwrap_or(89.0),
     };
     let frames = frames.and_then(|v| v.trim().parse().ok()).unwrap_or(600);
     (percent > 0.0 && percent < 100.0).then_some((percent / 100.0, frames))
@@ -1022,7 +1033,8 @@ pub(crate) static BIND_AFTER_DMA: [AtomicU64; 2] = [const { AtomicU64::new(0) };
 /// that batch waits for the card's readers anyway, so the chunk's zero binds
 /// add no wait of their own (run 2418: 423 of 447 flushes held a remap).
 /// When the free list is under a quarter of the reserve, a chunk goes with
-/// any release. A frame's chunks together take at most [`slice`]'s time. The
+/// any release. A frame's chunks together are at most [`slice::frame_pages`],
+/// and they take at most [`slice`]'s time. The
 /// kept pages are dropped once the free list holds twice the trigger, or after [`CHUNK_MAX_FRAMES`].
 ///
 /// Sound as the one-shot reclaim is: the same pages by the same rule, the
@@ -1110,7 +1122,11 @@ fn reclaim_chunk(
         CHUNK_STATS[6].fetch_add(1, Ordering::Relaxed);
         return Some(Vec::new());
     }
-    let n = chunk.min(c.pages.len());
+    let n = slice::frame_pages(frame, chunk, urgent, c.pages.len());
+    if n == 0 {
+        // This frame's releases took their pages.
+        return Some(Vec::new());
+    }
     // As cold as the scan asked: a page of an early scan that was named since
     // stays, though it may be cold by the high mark's age.
     let frames = frames.max(c.frames);
@@ -2480,6 +2496,55 @@ totals!(
     binds,
 );
 
+/// What a flush of the pool's binds sent ([`MemRelease::flush_binds`]).
+#[derive(Clone, Copy, Debug, Default)]
+struct Flushed {
+    /// The value that this release's batch waits for.
+    at: Option<u64>,
+    /// [`Prepared::binds_sent`] and [`Prepared::binds_last`].
+    sent: Option<(u64, BindWhat)>,
+    last: Option<u64>,
+}
+
+/// Hands a bind to the thread that makes the call, or makes it.
+pub type SendBind<'a> = &'a dyn Fn(crate::mem::sparse::BindCall) -> Result<()>;
+
+/// How [`MemRelease::before_opts`] goes about a release.
+#[derive(Clone, Copy, Default)]
+pub struct BeforeOpts<'a> {
+    /// Wave 50: skips re-hashing `carry.hot` on back-to-back batches in the
+    /// same `pump_batches` call whose queue already flushed hot units.
+    pub skip_hot: bool,
+    /// H29 ([`bind_after_dma_on`]): when the batch's binds hold a remap, they
+    /// are not flushed here: the caller sends them with
+    /// [`flush_deferred`](MemRelease::flush_deferred) once the release's ring
+    /// DMA is on the transfer timeline (see there), before the batch.
+    pub defer_remap_flush: bool,
+    /// [`bind_early_on`]: the binds go here as soon as they are known.
+    pub early: Option<SendBind<'a>>,
+}
+
+/// `VICTORY_VK_BIND_EARLY` (on; `=0` / `off`): with a queue of their own
+/// (`device::queues::bind_lane_on`), a release's binds go out as soon as its
+/// pages have their backings, ahead of the hashes and copies of its bytes, the
+/// release hook and the ring DMA.
+///
+/// **Why.** A bind takes WDDM over 2 ms with nothing to wait for, and the batch
+/// waits for it. Sent last (a remap even after the hook, [`bind_after_dma_on`]),
+/// all of that came after the release's work on the CPU instead of beside it.
+/// The ring DMA is on another timeline there and never behind the bind.
+///
+/// **Why it is sound.** Nothing between here and the old place queues a bind:
+/// the copies ask the pool only where bytes go, and those answers are the ones
+/// that the batch sent now makes true. The copies are recorded into the batch,
+/// which waits for the bind as before. The bind's own waits are values that
+/// Vulkan or the `vk-qsub` FIFO ahead of it has already, and the submitter's
+/// lock is held from there to here.
+pub fn bind_early_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| unless_off("VICTORY_VK_BIND_EARLY"))
+}
+
 impl MemRelease {
     pub fn new(
         engine: Arc<victory_mem::Engine>,
@@ -2611,24 +2676,51 @@ impl MemRelease {
         lock_pool(&self.sparse).note_lanes(l);
     }
 
-    /// Sends the queued binds, if any, in one flush on a slot from `reserve`:
-    /// the value this release's batch waits for (`named`: what its lists
-    /// name strongly) and the value sent, if one was reserved.
+    /// Sends the queued binds, if any, in one flush on a slot from `reserve`,
+    /// then the held binds that are due in one of their own, for which no batch
+    /// waits (`mem::sparse::hold`). `named`: what the release's lists name
+    /// strongly. `early`: where the calls go ([`BeforeOpts::early`]).
     fn flush_binds(
         &self,
         dev: &Device,
         named: &[Range],
         reserve: &mut dyn FnMut() -> TransferSlot,
-    ) -> Result<(Option<u64>, Option<(u64, BindWhat)>)> {
+        early: Option<SendBind>,
+    ) -> Result<Flushed> {
         let mut pool = lock_pool(&self.sparse);
         // Binds that leave their page as the batch found it go first
         // (`VICTORY_VK_SPARSE_PRUNE`): a batch left empty is not sent.
         pool.prune();
         // Held binds sent alone and not landed, at a page named now.
-        let flight = Some(pool.flight_wait(named)).filter(|&v| v > 0);
-        if !pool.pending() {
-            return Ok((flight, None));
+        let mut out = Flushed {
+            at: Some(pool.flight_wait(named)).filter(|&v| v > 0),
+            ..Flushed::default()
+        };
+        if pool.pending() {
+            let alone = pool.alone();
+            let sent = self.send_batch(dev, &mut pool, reserve, early)?;
+            if !alone {
+                out.at = Some(sent.0);
+            }
+            (out.sent, out.last) = (Some(sent), Some(sent.0));
         }
+        if pool.queue_held(out.sent.is_some()) {
+            pool.prune();
+            let sent = self.send_batch(dev, &mut pool, reserve, early)?;
+            out.sent.get_or_insert(sent);
+            out.last = Some(sent.0);
+        }
+        Ok(out)
+    }
+
+    /// Sends the pool's pruned batch: its value and what it was.
+    fn send_batch(
+        &self,
+        dev: &Device,
+        pool: &mut SparsePool,
+        reserve: &mut dyn FnMut() -> TransferSlot,
+        early: Option<SendBind>,
+    ) -> Result<(u64, BindWhat)> {
         // H35a: `reserve` is told whether this batch remaps (it waits for
         // the card's readers then); see [`reserving_bind_remap`].
         let slot = {
@@ -2645,7 +2737,7 @@ impl MemRelease {
         let pinned = narrow && (moving || pool.remap_pinned(&|va| self.engine.pages.pinned(va)));
         let readers = [slot.readers[0].1, slot.readers[1].1];
         if narrow {
-            stamp_unpinned(&mut pool, &self.engine.take_unpinned(), readers);
+            stamp_unpinned(pool, &self.engine.take_unpinned(), readers);
         }
         let src = std::mem::take(
             &mut *self
@@ -2654,18 +2746,18 @@ impl MemRelease {
                 .unwrap_or_else(PoisonError::into_inner),
         );
         let w = pool.remap_waits(readers, slot.done, pinned, &|_, was| src.of(was));
-        let alone = pool.alone();
         let call = pool.prepare_flush(&slot, w.full.is_none().then_some(w.wait));
         let what = call.what();
-        if crate::mem::sparse::bind_outbox_on() {
+        if let Some(send) = early {
+            send(call)?;
+        } else if crate::mem::sparse::bind_outbox_on() {
             // `VICTORY_VK_QSUB_BINDS`: the submitter moves it into the
             // `vk-qsub` FIFO, behind every submission `reserve` counted.
             crate::mem::sparse::post_bind(call);
         } else {
             call.call(dev)?;
         }
-        let at = if alone { flight } else { Some(slot.value) };
-        Ok((at, Some((slot.value, what))))
+        Ok((slot.value, what))
     }
 
     /// H29: the remap binds `before_opts` left queued (`p`'s), sent now in
@@ -2685,17 +2777,17 @@ impl MemRelease {
         p.bind_deferred = false;
         // Not named by `p`'s lists: a deferred batch is a remap of its own,
         // and `before` asked about the pages in flight.
-        let (at, sent) = self.flush_binds(dev, &[], reserve)?;
-        p.binds_at = p.binds_at.max(at);
-        p.binds_sent = sent;
+        let f = self.flush_binds(dev, &[], reserve, None)?;
+        p.binds_at = p.binds_at.max(f.at);
+        (p.binds_sent, p.binds_last) = (f.sent, f.last);
         BIND_AFTER_DMA[1].fetch_add(1, Ordering::Relaxed);
         rel_sub(11, t_flush.elapsed().as_nanos() as u64);
         Ok(())
     }
 
     /// Step 1 of the module doc for `lists` (in release order). `reserve`
-    /// gives a transfer timeline value; call it at most once, and only if
-    /// the sparse pool has binds pending.
+    /// gives a transfer timeline value; it is called only for binds that are
+    /// sent then: the release's own, and held ones behind them.
     pub fn before(
         &self,
         dev: &Device,
@@ -2703,25 +2795,23 @@ impl MemRelease {
         frame: u32,
         reserve: &mut dyn FnMut() -> TransferSlot,
     ) -> Result<Prepared> {
-        self.before_opts(dev, lists, frame, false, false, reserve)
+        self.before_opts(dev, lists, frame, BeforeOpts::default(), reserve)
     }
 
-    /// Wave 50: `skip_hot` skips re-hashing `carry.hot` on back-to-back batches
-    /// in the same `pump_batches` call whose queue already flushed hot units.
-    ///
-    /// H29 (`defer_remap_flush`, [`bind_after_dma_on`]): when the batch's
-    /// binds hold a remap, they are not flushed here: the caller sends them
-    /// with [`flush_deferred`](Self::flush_deferred) once the release's ring
-    /// DMA is on the transfer timeline (see there), before the batch.
+    /// [`before`](Self::before), the way `opts` says.
     pub fn before_opts(
         &self,
         dev: &Device,
         lists: &[&Recorded],
         frame: u32,
-        skip_hot: bool,
-        defer_remap_flush: bool,
+        opts: BeforeOpts,
         reserve: &mut dyn FnMut() -> TransferSlot,
     ) -> Result<Prepared> {
+        let BeforeOpts {
+            skip_hot,
+            defer_remap_flush,
+            early,
+        } = opts;
         let _t = Meter(&BEFORE_NS, std::time::Instant::now());
         // Wave 28B (`victory_mem::w28b`), read once for this release.
         let w28 = victory_mem::w28b::on();
@@ -2861,7 +2951,7 @@ impl MemRelease {
                 pinned: !mapped && engine.pages.pinned(va),
             })
             .collect();
-        let zero_pinned: victory_mem::fxhash::FxHashSet<u64> = binds
+        let zero_pinned: crate::mem::sparse::PageSet = binds
             .iter()
             .filter(|b| b.to.is_none() && engine.pages.pinned(b.va))
             .map(|b| b.va)
@@ -2898,6 +2988,11 @@ impl MemRelease {
                 &|va| zero_pinned.contains(&va),
                 frame,
             );
+            if pool.held_any() {
+                let src = self.remap_src.lock();
+                let src = src.unwrap_or_else(PoisonError::into_inner);
+                pool.hold_sources(&|was| src.of(was));
+            }
             // From the old backing's parking page to the page's address. (One
             // that the title unmapped just now is parked itself.)
             let moves: Vec<vk::BufferCopy> = moved
@@ -2933,6 +3028,15 @@ impl MemRelease {
             }
             (fills, pushes, moves)
         };
+        let prep_ns = t_prep.elapsed().as_nanos() as u64;
+        // The binds, on their way while the bytes are hashed and copied.
+        let (mut flushed, mut early_ns) = (None, 0);
+        if early.is_some() {
+            let t_flush = std::time::Instant::now();
+            flushed = Some(self.flush_binds(dev, &named, reserve, early)?);
+            early_ns = t_flush.elapsed().as_nanos() as u64;
+        }
+        let t_prep2 = std::time::Instant::now();
         // Wave 33: `pushes` is already sorted by `run.page`. When `fills` is
         // empty (99% of submissions), build `pages` and `push_page_idx` in one
         // O(n) pass — zero sort, zero dedup, zero binary_search!
@@ -2960,8 +3064,9 @@ impl MemRelease {
                 .collect();
             (pages, idx)
         };
-        rel_sub(6, t_prep.elapsed().as_nanos() as u64);
-        victory_mem::w28b::add_since(w28, victory_mem::w28b::C_PREP_NS, t_prep);
+        let prep_ns = prep_ns + t_prep2.elapsed().as_nanos() as u64;
+        rel_sub(6, prep_ns);
+        victory_mem::w28b::add(w28, victory_mem::w28b::C_PREP_NS, prep_ns);
 
         let mut sink = Sink {
             dev,
@@ -3318,7 +3423,9 @@ impl MemRelease {
             // The binds are queued in the pool: send them (the next release
             // would, but a copy-back before it must not pick an address the
             // card has not been told about).
-            let _ = self.flush_binds(dev, &named, reserve);
+            if flushed.is_none() {
+                let _ = self.flush_binds(dev, &named, reserve, None);
+            }
             sink.abort();
             return Err(e);
         }
@@ -3327,24 +3434,30 @@ impl MemRelease {
         // H29: a remap batch, when the caller asks, is left queued for its
         // `flush_deferred` (nothing below reads `binds_at`).
         let t_flush = std::time::Instant::now();
-        let bind_deferred = defer_remap_flush && {
+        let bind_deferred = flushed.is_none() && defer_remap_flush && {
             let pool = lock_pool(&self.sparse);
             pool.pending() && pool.remap_judged()
         };
-        let (binds_at, binds_sent) = if bind_deferred {
+        let flushed = if let Some(f) = flushed {
+            f
+        } else if bind_deferred {
             BIND_AFTER_DMA[0].fetch_add(1, Ordering::Relaxed);
             let v = lock_pool(&self.sparse).flight_wait(&named);
-            (Some(v).filter(|&v| v > 0), None)
+            Flushed {
+                at: Some(v).filter(|&v| v > 0),
+                ..Flushed::default()
+            }
         } else {
-            match self.flush_binds(dev, &named, reserve) {
-                Ok(at) => at,
+            match self.flush_binds(dev, &named, reserve, None) {
+                Ok(f) => f,
                 Err(e) => {
                     sink.abort();
                     return Err(e);
                 }
             }
         };
-        rel_sub(11, t_flush.elapsed().as_nanos() as u64);
+        // (In `post` wherever it was: `take_frame_phase_max` takes it out.)
+        rel_sub(11, early_ns + t_flush.elapsed().as_nanos() as u64);
         self.totals.add(&counters);
 
         // The claim audit: CPU-owned, backed pages the lists will claim.
@@ -3434,14 +3547,15 @@ impl MemRelease {
         rel_sub(12, cbase_ns);
         W14A_NS[2 + usize::from(!claims_opt)].fetch_add(cbase_ns, Ordering::Relaxed);
         W15B_NS[2 + usize::from(!dense_opt)].fetch_add(cbase_ns, Ordering::Relaxed);
-        rel_sub(7, t_post.elapsed().as_nanos() as u64);
+        rel_sub(7, early_ns + t_post.elapsed().as_nanos() as u64);
         victory_mem::w28b::add(w28, victory_mem::w28b::C_RELEASES, 1);
         victory_mem::w28b::add_since(w28, victory_mem::w28b::C_BEFORE_NS, t_w28);
 
         Ok(Prepared {
             base,
-            binds_at,
-            binds_sent,
+            binds_at: flushed.at,
+            binds_sent: flushed.sent,
+            binds_last: flushed.last,
             bind_deferred,
             dirty_textures: plan.dirty_textures,
             counters,
@@ -4137,6 +4251,15 @@ pub(crate) mod tests {
         /// The value the last `reserve` handed out.
         pub(crate) fn last_bind_value(&self) -> u64 {
             self.last_bind.get()
+        }
+
+        /// The host brings the rig's graphics timeline to `v`.
+        pub(crate) fn signal_graphics(&self, v: u64) {
+            let si = vk::SemaphoreSignalInfo::default()
+                .semaphore(self.g.semaphore)
+                .value(v);
+            // SAFETY: a timeline of ours, signalled upward from the host.
+            unsafe { self.k.dev.device.signal_semaphore(&si) }.expect("signal");
         }
 
         /// What the submitter's reserve gives: the next value on the transfer
@@ -5079,8 +5202,10 @@ pub(crate) mod tests {
                     &self.k.dev,
                     lists,
                     self.frame.get(),
-                    false,
-                    true,
+                    BeforeOpts {
+                        defer_remap_flush: true,
+                        ..BeforeOpts::default()
+                    },
                     &mut reserve,
                 )
                 .expect("before")
@@ -5172,7 +5297,8 @@ pub(crate) mod tests {
     #[test]
     fn vk_cpu_the_pool_takes_idle_pages_back_before_it_grows_into_free_room() {
         let early = parse_early(None, None);
-        assert_eq!(early, Some((0.8, 600)));
+        assert_eq!(early, Some((0.89, 600)));
+        let early = Some((0.8, 600));
         let rule = |fill, early| reclaim_rule(fill, 0.9, early, 30, 0.84);
         assert_eq!(rule(0.7, early), None, "room for all");
         assert_eq!(rule(0.8, early), None);
@@ -5371,6 +5497,141 @@ pub(crate) mod tests {
         let e = rig.release(&[&none]).epoch;
         rig.retire_through(e);
         assert!(free(b), "landed: free");
+        lock_pool(&rig.pool).set_hold(false);
+        rig.finish();
+    }
+
+    /// `VICTORY_VK_SPARSE_HOLD_SPLIT` and `VICTORY_VK_BIND_EARLY` on the card:
+    /// a needed bind takes no held page with it and never waits for one, not
+    /// even while a held page's reader runs; the held ones follow in short
+    /// flushes, one a frame, for which no batch waits.
+    #[test]
+    fn vk_gpu_a_needed_bind_never_carries_or_waits_for_held_ones() {
+        use crate::mem::sparse::BindWhat;
+        use crate::mem::sparse::hold::{Lanes, sparse_hold_on};
+        let Some(k) = Kit::for_test() else { return };
+        if !sparse_hold_on() {
+            return;
+        }
+        let rig = Rig::new(k, 53, RING, false);
+        lock_pool(&rig.pool).set_hold(true);
+        lock_pool(&rig.pool).set_hold_split(true);
+        // 300 pages that will go, each a run of its own, and those that stay
+        // or come later between them.
+        const GONE: u64 = 300;
+        let gone = SectionId(9153);
+        for i in 0..GONE {
+            let p = PhysPage {
+                section: gone,
+                page: i as u32,
+            };
+            rig.bytes.put(p, pattern(7, PAGE as usize));
+            rig.engine.map(rig.va(2 * i), p);
+        }
+        let all = recorded(&[Range::new(rig.va(0), 2 * GONE * PAGE)], &[]);
+        let e = rig.release(&[&all]).epoch;
+        rig.retire_through(e);
+        // Graphics value 5 reads the even half of them, and still runs.
+        let half = Range::new(rig.va(0), GONE * PAGE);
+        let reads = recorded(&[half], &[]);
+        rig.rel.stamp_given(0, 5, None, &[&reads], [5, 0]);
+        let sent = Cell::new((0usize, 0usize));
+        // A release that needs page `i` (odd: nothing is there yet), sent as
+        // the submitter sends it; the bind values it waits for and took.
+        let need = |i: Option<u64>, done: u64| {
+            rig.rel.note_lanes(Lanes {
+                done: [done, 0],
+                binds_done: rig.t.completed(&k.dev).unwrap(),
+                ..Lanes::default()
+            });
+            let list = match i {
+                Some(i) => {
+                    rig.page_at(i, 1000 + i as u32, i as u8);
+                    recorded(&[Range::new(rig.va(i), 0x40)], &[])
+                }
+                None => recorded(&[], &[]),
+            };
+            rig.frame.set(rig.frame.get() + 1);
+            sent.set((0, 0));
+            let mut inner = rig.reserve();
+            let mut reserve = || TransferSlot {
+                readers: [(rig.g.semaphore, 5), (rig.c.semaphore, 0)],
+                done: [done, 0],
+                ..inner()
+            };
+            let send = |call: crate::mem::sparse::BindCall| {
+                let (needed, held) = sent.get();
+                if call.what() == BindWhat::Held {
+                    assert!(call.runs() <= 128, "{} runs", call.runs());
+                    sent.set((needed, held + call.runs()));
+                } else {
+                    assert_eq!(held, 0, "the needed bind goes first");
+                    assert_eq!(call.runs(), 1, "with nothing but its page");
+                    sent.set((needed + 1, held));
+                }
+                call.call(&k.dev)
+            };
+            let opts = BeforeOpts {
+                early: Some(&send),
+                ..BeforeOpts::default()
+            };
+            let p = rig
+                .rel
+                .before_opts(&k.dev, &[&list], rig.frame.get(), opts, &mut reserve)
+                .expect("before");
+            let at = (p.binds_at, p.binds_last);
+            // (Waits a second at most for `binds_at`: the reader still runs.)
+            rig.submit(&p);
+            let e = rig.after(p, &[&list]);
+            rig.retire_through(e);
+            if let Some(i) = i {
+                same(
+                    &rig.pool_read(rig.va(i), 64),
+                    &pattern(i as u8, 64),
+                    "the needed page",
+                );
+            }
+            at
+        };
+        rig.engine.drop_section(gone);
+        // Too young to go: the needed binds are alone on the queue.
+        for i in [1, 3, 5] {
+            let (at, last) = need(Some(i), 4);
+            assert_eq!(sent.get(), (1, 0));
+            assert!(at.is_some() && at == last);
+        }
+        let old = pattern(7, 64);
+        same(&rig.pool_read(rig.va(0), 64), &old, "held");
+        same(&rig.pool_read(rig.va(2 * GONE - 2), 64), &old, "held");
+        // Old: the half that nothing reads goes behind the needed ones.
+        let mut held = 0;
+        for i in 0..20 {
+            let (at, last) = need(Some(7 + 2 * i), 4);
+            assert_eq!(sent.get().0, 1);
+            if sent.get().1 > 0 {
+                held += sent.get().1;
+                assert_eq!(last, at.map(|v| v + 1), "behind it, unwaited");
+            }
+            // (As if the next release came once the drain had landed.)
+            assert!(rig.t.wait(&k.dev, last.unwrap(), SECOND).unwrap());
+        }
+        assert_eq!(held as u64, GONE / 2, "all that has no reader left");
+        same(&rig.pool_read(rig.va(0), 64), &old, "read still");
+        let zero = [0; 64];
+        same(&rig.pool_read(rig.va(2 * GONE - 2), 64), &zero, "gone");
+        // The reader ends: the rest goes, with releases that need no bind.
+        rig.signal_graphics(5);
+        for _ in 0..24 {
+            let (at, last) = need(None, 5);
+            assert_eq!((sent.get().0, at), (0, None), "nobody waits");
+            held += sent.get().1;
+            if let Some(v) = last {
+                assert!(rig.t.wait(&k.dev, v, SECOND).unwrap());
+            }
+        }
+        assert_eq!(held as u64, GONE);
+        same(&rig.pool_read(rig.va(0), 64), &zero, "gone too");
+        assert_eq!(lock_pool(&rig.pool).owed_bytes(), 0, "all free again");
         lock_pool(&rig.pool).set_hold(false);
         rig.finish();
     }

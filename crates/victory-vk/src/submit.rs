@@ -2290,20 +2290,24 @@ impl Shared {
         let calls = crate::mem::sparse::take_bind_outbox();
         let mut first_err = None;
         for call in calls {
-            match &self.qsub {
-                Some(q) => {
-                    let seq = q.push(QsubJob::Bind(call));
-                    // On the transfer queue and timeline (H35a's partial drain).
-                    self.qsub_transfer_seq.fetch_max(seq, Ordering::Relaxed);
-                }
-                None => {
-                    if let Err(e) = call.call(&self.dev) {
-                        first_err.get_or_insert(e);
-                    }
-                }
+            if let Err(e) = self.post_bind(call) {
+                first_err.get_or_insert(e);
             }
         }
         first_err.map_or(Ok(()), Err)
+    }
+
+    /// One of them: into the FIFO, or made now without the thread.
+    fn post_bind(&self, call: crate::mem::sparse::BindCall) -> Result<()> {
+        match &self.qsub {
+            Some(q) => {
+                let seq = q.push(QsubJob::Bind(call));
+                // On the transfer queue and timeline (H35a's partial drain).
+                self.qsub_transfer_seq.fetch_max(seq, Ordering::Relaxed);
+                Ok(())
+            }
+            None => call.call(&self.dev),
+        }
     }
 
     /// H24: every queued submission made (and queued flip handed on). Call
@@ -3576,8 +3580,8 @@ impl Shared {
                 // H24: the bind goes to the transfer queue directly, waiting
                 // on `given` and the transfer timeline's previous value:
                 // every queued submission first, so those are in Vulkan's
-                // hands (no wait before its signal). Called at most once a
-                // release, only when binds are pending.
+                // hands (no wait before its signal). Called only when binds
+                // are pending: the release's, then held ones behind them.
                 if !qbinds {
                     self.qsub_drain_bind();
                 }
@@ -3586,14 +3590,31 @@ impl Shared {
             };
             // H29: a remap's bind after this release's ring DMA, while the
             // card has work to drain (`bind_after_dma_on`).
-            let defer_remap = crate::mem::release::bind_after_dma_on() && self.card_busy(&given);
+            // Not on a queue of their own, where no bind holds the DMA up: they
+            // go as soon as they are known (`bind_early_on`), in the FIFO if
+            // that is where binds go (`reserve` has drained it if not).
+            let send = |call: crate::mem::sparse::BindCall| {
+                if qbinds {
+                    self.post_bind(call)
+                } else {
+                    call.call(&self.dev)
+                }
+            };
+            let early = crate::mem::release::bind_early_on() && self.bind_lane().is_some();
+            let opts = crate::mem::release::BeforeOpts {
+                skip_hot,
+                defer_remap_flush: !early
+                    && crate::mem::release::bind_after_dma_on()
+                    && self.card_busy(&given),
+                early: early.then_some(&send),
+            };
             let t_before = std::time::Instant::now();
             let r = if qbinds {
                 crate::mem::sparse::with_bind_outbox(|| {
-                    mem.before_opts(dev, &refs, frame, skip_hot, defer_remap, &mut reserve)
+                    mem.before_opts(dev, &refs, frame, opts, &mut reserve)
                 })
             } else {
-                mem.before_opts(dev, &refs, frame, skip_hot, defer_remap, &mut reserve)
+                mem.before_opts(dev, &refs, frame, opts, &mut reserve)
             };
             // Queued even when `before` failed: its value is reserved.
             let posted = self.post_binds();
@@ -3603,7 +3624,7 @@ impl Shared {
             p.skip_ring_sync = skip_ring;
             p.queue_idx = qi as u8;
             p.ring_transfer = ring_on_copy_lane(dev);
-            if let Some((v, _)) = p.binds_sent {
+            if let Some(v) = p.binds_last {
                 // The bind went to Vulkan inside `before`.
                 if self.bind_tl.is_none() {
                     sent[2] = v;
@@ -3665,7 +3686,7 @@ impl Shared {
                     }
                     self.bind_slot(core, bind_tx, given)
                 };
-                let before = p.binds_sent;
+                let before = p.binds_last;
                 let r = if qbinds {
                     crate::mem::sparse::with_bind_outbox(|| {
                         mem.flush_deferred(dev, &mut p, &mut reserve)
@@ -3676,9 +3697,9 @@ impl Shared {
                 let posted = self.post_binds();
                 r?;
                 posted?;
-                p.binds_sent != before
+                p.binds_last != before
             };
-            if let Some((v, _)) = p.binds_sent.filter(|_| deferred) {
+            if let Some(v) = p.binds_last.filter(|_| deferred) {
                 if self.bind_tl.is_none() {
                     sent[2] = sent[2].max(v);
                 }

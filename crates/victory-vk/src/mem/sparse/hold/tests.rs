@@ -3,7 +3,10 @@ use victory_mem::{Backing, Bind, PAGE, Range};
 
 use super::super::tests::cpu_pool;
 use super::super::{BindWhat, POOL_BASE, POOL_SIZE, SparsePool};
-use super::{Change, HOLD_FRAMES, Hold, Lanes, hold_cap, sparse_hold_on};
+use super::{
+    Change, DRAIN_MIN, DRAIN_RUNS, FULL_RUNS, HOLD_FRAMES, Hold, Lanes, QUIET_FRAMES, hold_cap,
+    sparse_hold_on,
+};
 use crate::mem::release::TransferSlot;
 
 fn bk(page: u32) -> Backing {
@@ -25,11 +28,26 @@ fn to(page: u64, b: Option<Backing>) -> Bind {
 fn pool(n: u32) -> SparsePool {
     let mut p = cpu_pool();
     p.hold = Hold::new(true);
+    p.hold.split = true;
     let binds: Vec<Bind> = (0..n).map(|i| to(u64::from(i), Some(bk(i)))).collect();
     p.bind_release(&binds, &[], &[], &|_| false, 0);
     let (what, wait) = flush(&mut p, 1, [0, 0]).expect("fresh binds");
     assert_eq!((what, wait), (BindWhat::Map, [0, 0]));
     p
+}
+
+/// Its second flush: the pages of the drain that follows (`busy`: a bind of the
+/// release's own), as bind `value`.
+fn drain(p: &mut SparsePool, value: u64, busy: bool) -> Vec<u64> {
+    if !p.queue_held(busy) {
+        return Vec::new();
+    }
+    assert!(p.alone());
+    let mut pages: Vec<u64> = p.queue.before.keys().map(|o| o / PAGE).collect();
+    pages.sort_unstable();
+    assert_eq!(flush(p, value, [99, 99]), Some((BindWhat::Held, [0, 0])));
+    assert!(!p.alone());
+    pages
 }
 
 /// What `MemRelease::flush_binds` does, without a driver: what was sent as
@@ -89,13 +107,12 @@ fn vk_cpu_a_held_bind_goes_alone_once_read_and_its_backing_waits_for_it() {
     // Old enough, but graphics 10 reads it still.
     p.bind_release(&[], &[], &[], NO_PIN, 1 + HOLD_FRAMES);
     assert_eq!(flush(&mut p, 2, [10, 0]), None);
+    assert_eq!(drain(&mut p, 2, false), []);
     // Weak names of the address meanwhile say nothing about the old bytes.
     p.stamp_weak(0, 12, 0, 8 * PAGE);
     done(&mut p, 10, 1);
     p.bind_release(&[], &[], &[], NO_PIN, 2 + HOLD_FRAMES);
-    assert!(p.alone());
-    assert_eq!(flush(&mut p, 2, [12, 0]), Some((BindWhat::Held, [0, 0])));
-    assert!(!p.alone());
+    assert_eq!(drain(&mut p, 2, false), [0]);
     assert_eq!(p.settle_free(vec![]), vec![], "sent, not landed");
     // A list that names the page before the bind lands waits for it.
     assert_eq!(p.flight_wait(&[Range::new(va(0) + 8, 4)]), 2);
@@ -112,6 +129,7 @@ fn vk_cpu_held_binds_ride_a_flush_only_when_they_add_no_wait() {
         return;
     }
     let mut p = pool(3);
+    p.set_hold_split(false);
     p.stamp(0, 4, 0, PAGE);
     p.stamp(0, 9, PAGE, PAGE);
     done(&mut p, 4, 1);
@@ -163,9 +181,10 @@ fn vk_cpu_a_named_or_pinned_page_is_not_held() {
         pin1,
         1,
     );
-    assert_eq!(p.hold.held.keys().copied().collect::<Vec<_>>(), []);
-    // Page 2 was held, and rode with the other two (it has no reader).
+    // Page 2 is held, and does not go with the other two.
+    assert_eq!(p.hold.held.keys().copied().collect::<Vec<_>>(), [2 * PAGE]);
     assert!(!p.alone());
+    assert_eq!(p.queue.before.len(), 2);
     assert_eq!(flush(&mut p, 2, [0, 0]), Some((BindWhat::Remap, [0, 0])));
     // A held page that a later release names goes ahead of that release.
     let mut p = pool(1);
@@ -257,6 +276,7 @@ fn vk_cpu_held_binds_are_bounded() {
     // Whatever the memory pressure another test sets.
     let most = 2 * hold_cap(crate::mem::VramPressure::Normal) as u32;
     let mut p = pool(most);
+    p.set_hold_split(false);
     p.stamp(0, 9, 0, POOL_SIZE);
     let zero: Vec<Bind> = (0..u64::from(most)).map(|i| to(i, None)).collect();
     p.bind_release(&zero, &[], &[], NO_PIN, 1);
@@ -264,4 +284,124 @@ fn vk_cpu_held_binds_are_bounded() {
     let got = flush(&mut p, 2, [9, 0]);
     assert_eq!(got, Some((BindWhat::Held, [9, 0])), "all, with their wait");
     assert!(p.hold.held.is_empty());
+}
+
+/// Every second page of `0..2 * n`, dropped in frame 1: a run each.
+fn scattered(n: u32) -> SparsePool {
+    let mut p = pool(2 * n);
+    let zero: Vec<Bind> = (0..u64::from(n)).map(|i| to(2 * i, None)).collect();
+    p.bind_release(&zero, &[], &[], NO_PIN, 1);
+    assert_eq!(flush(&mut p, 2, [0, 0]), None, "all held");
+    p
+}
+
+#[test]
+fn vk_cpu_a_needed_flush_carries_no_held_bind() {
+    if !sparse_hold_on() {
+        return;
+    }
+    let mut p = scattered(100);
+    // Old enough, with no reader left: the needed bind goes without them.
+    p.bind_release(&[to(500, Some(bk(900)))], &[], &[], NO_PIN, 20);
+    assert_eq!(p.queue.runs.len(), 1);
+    assert_eq!(flush(&mut p, 2, [0, 0]), Some((BindWhat::Map, [0, 0])));
+    assert_eq!(p.hold.held.len(), 100);
+    assert_eq!(drain(&mut p, 3, true).len(), 100, "behind it");
+    // One that a list names goes ahead of that list, and only that one.
+    let mut p = scattered(100);
+    let named = [Range::new(va(4), 8), Range::new(va(4) + 64, 8)];
+    p.bind_release(&[], &[], &named, NO_PIN, 20);
+    assert_eq!(
+        p.queue.before.keys().copied().collect::<Vec<_>>(),
+        [4 * PAGE]
+    );
+    assert_eq!(flush(&mut p, 2, [0, 0]), Some((BindWhat::Remap, [0, 0])));
+    assert_eq!(p.hold.held.len(), 99);
+}
+
+#[test]
+fn vk_cpu_drains_are_short_and_one_at_a_time() {
+    if !sparse_hold_on() {
+        return;
+    }
+    let n = DRAIN_RUNS as u32 + 40;
+    let mut p = scattered(n);
+    let frame = |p: &mut SparsePool, f: u32| p.bind_release(&[], &[], &[], NO_PIN, f);
+    frame(&mut p, HOLD_FRAMES);
+    assert_eq!(drain(&mut p, 2, false), [], "young");
+    // Old, but this release has sent a bind: rather behind a quiet one.
+    frame(&mut p, 1 + HOLD_FRAMES);
+    assert_eq!(drain(&mut p, 2, true), []);
+    let first = drain(&mut p, 2, false);
+    assert_eq!(
+        first,
+        (0..DRAIN_RUNS as u64).map(|i| 2 * i).collect::<Vec<_>>()
+    );
+    // One a frame, and none while that one is on its way.
+    assert_eq!(drain(&mut p, 3, false), []);
+    frame(&mut p, 2 + HOLD_FRAMES);
+    assert_eq!(drain(&mut p, 3, false), []);
+    done(&mut p, 0, 2);
+    // Page 0 is held again meanwhile, and the drain goes on where it was.
+    p.bind_release(
+        &[to(0, Some(bk(0)))],
+        &[],
+        &[],
+        NO_PIN,
+        1 + HOLD_FRAMES + QUIET_FRAMES,
+    );
+    flush(&mut p, 3, [0, 0]);
+    p.bind_release(
+        &[to(0, None)],
+        &[],
+        &[],
+        NO_PIN,
+        1 + HOLD_FRAMES + QUIET_FRAMES,
+    );
+    let rest = drain(&mut p, 4, true);
+    assert_eq!(
+        (rest.len(), rest.first(), rest.last()),
+        (41, Some(&0), Some(&u64::from(2 * n - 2)))
+    );
+    assert!(p.hold.held.is_empty());
+}
+
+#[test]
+fn vk_cpu_a_drain_waits_for_no_reader_and_for_enough_pages() {
+    if !sparse_hold_on() {
+        return;
+    }
+    let cap = hold_cap(crate::mem::VramPressure::Normal) as u32;
+    let mut p = scattered(cap / 2);
+    // All but a few are read by graphics 7, and the last by a copy-back.
+    let read = u64::from(cap) - 2 * (DRAIN_MIN as u64 - 1);
+    p.stamp(0, 7, 0, read * PAGE);
+    done(&mut p, 6, 1);
+    p.note_copied((u64::from(cap) - 2) * PAGE);
+    p.bind_release(&[], &[], &[], NO_PIN, 2);
+    assert_eq!(drain(&mut p, 2, false), [], "too few are ready");
+    p.bind_release(&[], &[], &[], NO_PIN, 1 + HOLD_FRAMES);
+    let got = drain(&mut p, 2, false);
+    assert_eq!(got.len(), DRAIN_MIN - 2);
+    assert!(got[0] >= read);
+}
+
+#[test]
+fn vk_cpu_drains_grow_with_what_is_held() {
+    if !sparse_hold_on() {
+        return;
+    }
+    let cap = hold_cap(crate::mem::VramPressure::Normal) as u32;
+    let high = crate::mem::vram_pressure() >= crate::mem::VramPressure::High;
+    let mut p = scattered(2 * cap);
+    p.bind_release(&[], &[], &[], NO_PIN, 2);
+    let got = drain(&mut p, 2, true).len();
+    // (Another test may hold the card near its budget: a lower cap.)
+    assert!(got == FULL_RUNS || high, "{got}");
+    // One still on its way does not stop the next.
+    p.bind_release(&[], &[], &[], NO_PIN, 3);
+    assert!(!drain(&mut p, 3, true).is_empty() || high);
+    let mut p = scattered(5 * cap);
+    p.bind_release(&[], &[], &[], NO_PIN, 2);
+    assert_eq!(drain(&mut p, 2, true).len(), FULL_RUNS, "never all at once");
 }
