@@ -39,6 +39,8 @@ use ash::vk;
 use crate::device::{Buf, Device};
 use crate::error::{Error, Result};
 
+pub(crate) mod spare;
+
 /// A claim on ring space until its submission's epoch passes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct Ticket(pub u64);
@@ -316,9 +318,10 @@ fn place(
     None
 }
 
-/// Space for a piece of `len` in `slabs`: in a slab there, else in a new
-/// one from `make` (given its bytes) if `grow` allows. `Ok(None)`: the
-/// direction is at its cap.
+/// What [`StagingRing::spot`] does, over `slabs` alone: space for a piece of
+/// `len` in a slab there, else in a new one from `make` (given its bytes) if
+/// `grow` allows. `Ok(None)`: the direction is at its cap.
+#[cfg(test)]
 fn claim(
     slabs: &mut Vec<Slab>,
     len: u64,
@@ -344,43 +347,29 @@ fn claim(
 }
 
 /// The trailing slabs of `slabs` with no piece, idle for `idle` at `now`,
-/// taken off down to `floor` slabs (the caller frees them).
+/// taken off down to `floor` slabs and `least` bytes free in the others (the
+/// caller frees them).
 fn trim_idle(
     slabs: &mut Vec<Slab>,
     floor: usize,
     idle: std::time::Duration,
     now: std::time::Instant,
+    least: u64,
 ) -> Vec<Buf> {
     let mut out = Vec::new();
     while slabs.len() > floor {
-        let Some(s) = slabs.last() else { break };
-        if s.pending != 0 || now.saturating_duration_since(s.last) < idle {
+        let Some((s, others)) = slabs.split_last() else {
+            break;
+        };
+        if s.pending != 0
+            || now.saturating_duration_since(s.last) < idle
+            || spare::free(others) < least
+        {
             break;
         }
         out.extend(slabs.pop().map(|s| s.buf));
     }
     out
-}
-
-/// `VICTORY_VK_STAGING_SPARE` (on; `=0` off): the watcher's
-/// [`StagingRing::recycle`] makes the up direction's next slab before the ones
-/// it has are full. A take that found them full made it itself: a 64 MiB
-/// `vkAllocateMemory` with the ring's lock held, in the release's memory half.
-fn spare_on() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var("VICTORY_VK_STAGING_SPARE").map_or(true, |v| v.trim() != "0"))
-}
-
-/// Whether `slabs` (some in use) have less than half a slab free in all, and
-/// may grow: the bytes of the slab to make.
-fn wants_spare(slabs: &[Slab], grow: Grow) -> Option<u64> {
-    let free: u64 = slabs
-        .iter()
-        .map(|s| s.buf.size - if s.pending == 0 { 0 } else { s.used })
-        .sum();
-    (!slabs.is_empty() && free < grow.slab / 2)
-        .then(|| grow.next(slabs, grow.slab))
-        .flatten()
 }
 
 struct Piece {
@@ -410,6 +399,9 @@ struct Inner {
     card_failed: bool,
     /// H35a: the trim's last look.
     trim_looked: Option<std::time::Instant>,
+    /// A slab of the direction is being made, without the lock
+    /// ([`StagingRing::spot`]).
+    making: [bool; 3],
 }
 
 pub struct StagingRing {
@@ -421,6 +413,8 @@ pub struct StagingRing {
     slab: u64,
     max_slabs: u32,
     inner: Mutex<Inner>,
+    /// A slab being made is there, or failed.
+    made: std::sync::Condvar,
     /// Wave 10D: the families slabs are shared over (`CONCURRENT`) when the
     /// copy lane (copy-backs read and write the up and down slabs) is on
     /// another family than graphics (`Queues::share`; with `async_compute`
@@ -479,6 +473,7 @@ impl StagingRing {
             slab,
             max_slabs,
             inner: Mutex::new(Inner::default()),
+            made: std::sync::Condvar::new(),
             share: dev.queues.share(),
             has_priority: dev.feats.priority.memory_priority != 0,
         })
@@ -756,11 +751,11 @@ impl StagingRing {
         let align = align.max(1);
         // Each direction has its own slab size and cap ([`Grow`]).
         let grow = self.grow(dir);
-        let mut guard = self.lock();
-        if card && guard.card_failed {
+        if card && self.lock().card_failed {
             CARD_DIAG[2].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             return Err(Error::Exhausted("staging card slabs"));
         }
+        let (mut guard, spot) = self.spot(dir, len, align, grow);
         let Inner {
             slabs,
             pieces,
@@ -770,9 +765,7 @@ impl StagingRing {
             card_failed,
             ..
         } = &mut *guard;
-        let spot = match claim(&mut slabs[d], len, align, grow, |size| {
-            self.make_slab(dir, size)
-        }) {
+        let spot = match spot {
             Ok(s) => s,
             Err(e) if card => {
                 *card_failed = true;
@@ -900,8 +893,10 @@ impl StagingRing {
                 // Up and down only: the card slabs are card memory.
                 let mut out: Vec<(usize, Buf)> = Vec::new();
                 for d in 0..2 {
+                    // (Not the spare: it would be made again.)
+                    let least = if d == 0 { self.spare_least() } else { 0 };
                     out.extend(
-                        trim_idle(&mut slabs[d], TRIM_FLOOR, TRIM_IDLE, now)
+                        trim_idle(&mut slabs[d], TRIM_FLOOR, TRIM_IDLE, now, least)
                             .into_iter()
                             .map(|b| (d, b)),
                     );
@@ -916,36 +911,6 @@ impl StagingRing {
         for (d, buf) in trimmed {
             TRIMMED[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             TRIMMED[1].fetch_add(buf.size, std::sync::atomic::Ordering::Relaxed);
-            self.free_slab(d, buf);
-        }
-        if spare_on() && !host_pressure() {
-            self.make_spare();
-        }
-    }
-
-    /// Makes the up direction's next slab if it will be wanted soon
-    /// ([`wants_spare`]), without the lock.
-    fn make_spare(&self) {
-        let d = dir_index(Direction::Up);
-        let grow = self.grow(Direction::Up);
-        let Some(size) = wants_spare(&self.lock().slabs[d], grow) else {
-            return;
-        };
-        // (A failure is the take's to meet and report.)
-        let Ok(buf) = self.make_slab(Direction::Up, size) else {
-            return;
-        };
-        let mut guard = self.lock();
-        // A take may have made one meanwhile: the cap still holds.
-        if wants_spare(&guard.slabs[d], grow).is_some() {
-            guard.slabs[d].push(Slab {
-                buf,
-                used: 0,
-                pending: 0,
-                last: std::time::Instant::now(),
-            });
-        } else {
-            drop(guard);
             self.free_slab(d, buf);
         }
     }
@@ -1008,7 +973,7 @@ mod tests {
 
     use super::{
         Buf, Direction, DownSizes, Grow, Slab, Staged, StagingRing, claim, down_sizes_from,
-        host_pressure, set_host_pressure, take_trim_report, trim_idle, wants_spare,
+        host_pressure, set_host_pressure, take_trim_report, trim_idle,
     };
     use crate::error::Error;
     use crate::testkit::Kit;
@@ -1028,53 +993,6 @@ mod tests {
             address: 0,
             size,
         })
-    }
-
-    /// The next slab is wanted while the ones there have under half a slab
-    /// free, never past the cap, and never for a ring nobody uses.
-    #[test]
-    fn vk_cpu_p99_a_spare_slab_is_wanted_only_when_the_others_fill() {
-        let grow = Grow {
-            slab: 64 * MIB,
-            cap: 192 * MIB,
-            max_n: 3,
-        };
-        let slab = |used: u64, pending: u32| Slab {
-            buf: fake(64 * MIB).unwrap(),
-            used: used * MIB,
-            pending,
-            last: std::time::Instant::now(),
-        };
-        assert_eq!(wants_spare(&[], grow), None);
-        assert_eq!(wants_spare(&[slab(30, 4)], grow), None);
-        assert_eq!(wants_spare(&[slab(40, 4)], grow), Some(64 * MIB));
-        // Full once, but nothing in it now: it starts again at its front.
-        assert_eq!(wants_spare(&[slab(64, 0)], grow), None);
-        assert_eq!(wants_spare(&[slab(60, 1), slab(0, 0)], grow), None);
-        let full = || slab(64, 1);
-        assert_eq!(wants_spare(&[full(), full()], grow), Some(64 * MIB));
-        assert_eq!(wants_spare(&[full(), full(), full()], grow), None);
-    }
-
-    /// `recycle` makes the spare on a ring that fills up, once, and the next
-    /// take uses it.
-    #[test]
-    fn vk_gpu_p99_recycle_makes_the_next_slab_ahead() {
-        let Some(k) = Kit::for_test() else { return };
-        let ring = StagingRing::new(&k.dev, MIB, 2).unwrap();
-        ring.recycle(e(0));
-        assert_eq!(ring.lock().slabs[0].len(), 0, "an unused ring stays empty");
-        let a = ring.take(Direction::Up, 900 << 10, 16).unwrap();
-        ring.recycle(e(0));
-        ring.recycle(e(0));
-        assert_eq!(ring.lock().slabs[0].len(), 2);
-        let b = ring.take(Direction::Up, 900 << 10, 16).unwrap();
-        assert_ne!(a.buffer, b.buffer);
-        ring.recycle(e(0));
-        assert_eq!(ring.lock().slabs[0].len(), 2, "at its cap");
-        ring.cancel(&[a.ticket, b.ticket]);
-        ring.destroy(&k.dev);
-        k.vvl_check().unwrap();
     }
 
     /// 12-17: the down direction's sizes: 16 MiB slabs and a 256 MiB cap by
@@ -1324,7 +1242,7 @@ mod tests {
             slab(0, old, 5),
             slab(0, old, 6),
         ];
-        let out = trim_idle(&mut v, 2, idle, now);
+        let out = trim_idle(&mut v, 2, idle, now, 0);
         assert_eq!(out.iter().map(|b| b.size).collect::<Vec<_>>(), vec![6, 5]);
         assert_eq!(v.len(), 4);
         // A pending piece at the end stops it.
@@ -1334,10 +1252,15 @@ mod tests {
             slab(0, old, 3),
             slab(1, old, 4),
         ];
-        assert!(trim_idle(&mut v, 0, idle, now).is_empty());
+        assert!(trim_idle(&mut v, 0, idle, now, 0).is_empty());
         // Never under the floor.
         let mut v = vec![slab(0, old, 1), slab(0, old, 2), slab(0, old, 3)];
-        assert_eq!(trim_idle(&mut v, 2, idle, now).len(), 1);
+        // (Slabs of 1, 2 and 3 bytes, all empty.)
+        assert!(
+            trim_idle(&mut v, 2, idle, now, 4).is_empty(),
+            "the spare stays"
+        );
+        assert_eq!(trim_idle(&mut v, 2, idle, now, 3).len(), 1);
         assert_eq!(v.len(), 2);
         set_host_pressure(true);
         assert!(host_pressure());
