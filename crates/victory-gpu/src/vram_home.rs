@@ -212,6 +212,28 @@ struct RingDirtyHub {
 static VK_RING_DIRTY_HUB: victory_vk::lockrank::Ranked<Option<RingDirtyHub>> =
     victory_vk::lockrank::Ranked::new(victory_vk::lockrank::Rank::Hub, None);
 
+/// `VICTORY_VK_RING_WW_UNLOCKED` (default on; `=0`: the helper drains under the
+/// hub's lock, as before): `vk-ring-ww` asks the kernel with only this lock
+/// held, and takes the hub's for the moment in which it marks the pages.
+///
+/// Why (run 2903): the call takes 0.28 ms, and there were 3,300 of them for
+/// 2,000 takes. A take whose own drain was long done waited for the hub
+/// whenever the next flush's drain was under way.
+///
+/// Held over each `GetWriteWatch` of the ring until its pages are marked: the
+/// call takes the pages from the kernel, so that a second drain in between
+/// would find them in neither place. Every drain takes it, and before the hub's
+/// lock; a take that asks the kernel nothing needs the hub alone. What such a
+/// take may miss is only in a drain that read a later sequence than it needs:
+/// those are pages of later lists, whose own takes wait for that drain.
+#[cfg(windows)]
+static RING_OS: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+#[cfg(windows)]
+fn ring_os_lock() -> std::sync::MutexGuard<'static, ()> {
+    RING_OS.lock().unwrap_or_else(|p| p.into_inner())
+}
+
 /// Whether the hub's `desc_drained_*` hold a drain. Written under the hub's
 /// lock only; [`clear_vk_ring_ww_cache`] reads it without: a sync that came
 /// before the clear let go of the lock after it wrote `true`, so the clear
@@ -226,6 +248,7 @@ const RING_OS_PAGE: usize = 4096;
 fn init_vk_ring_dirty_hub(at: usize, size: usize) {
     let pages = size.div_ceil(RING_OS_PAGE);
     let words = pages.div_ceil(64);
+    let _os = ring_os_lock();
     let mut g = VK_RING_DIRTY_HUB.lock();
     *g = Some(RingDirtyHub {
         base: at,
@@ -335,30 +358,8 @@ impl RingDirtyHub {
     /// the ring): every page written is marked in both bitmaps, and its index
     /// pushed to `os` if given.
     fn ww_range(&mut self, f: usize, t: usize, mut os: Option<&mut Vec<usize>>) {
-        use windows_sys::Win32::System::Memory::GetWriteWatch;
-        const WRITE_WATCH_FLAG_RESET: u32 = 1;
-        if f >= t {
-            return;
-        }
-        let max_pages = (t - f) / RING_OS_PAGE;
-        let mut count = max_pages.min(self.ww_buf.len());
-        let mut gran = 0u32;
-        // SAFETY: `[f, t)` lies inside our `MEM_WRITE_WATCH` ring;
-        // `ww_buf` has `pages` slots of `usize` (same layout as `*mut c_void`).
-        let rc = unsafe {
-            GetWriteWatch(
-                WRITE_WATCH_FLAG_RESET,
-                f as *const core::ffi::c_void,
-                t - f,
-                self.ww_buf.as_mut_ptr() as *mut *mut core::ffi::c_void,
-                &mut count,
-                &mut gran,
-            )
-        };
-        if rc != 0 || count == 0 {
-            return;
-        }
-        let step_pages = (gran as usize).max(RING_OS_PAGE) / RING_OS_PAGE;
+        // SAFETY: `[f, t)` lies inside our `MEM_WRITE_WATCH` ring.
+        let (count, step_pages) = unsafe { get_write_watch(f, t, &mut self.ww_buf) };
         for &pa in &self.ww_buf[..count] {
             if pa < self.base {
                 continue;
@@ -380,6 +381,107 @@ impl RingDirtyHub {
     fn drain_os(&mut self) {
         self.drain_os_range(self.base, self.base.saturating_add(self.len));
     }
+}
+
+/// `GetWriteWatch` with reset over `[f, t)`: the pages written since the last
+/// one, their addresses at the start of `buf`; how many there are, and how many
+/// OS pages each stands for.
+///
+/// # Safety
+/// `[f, t)`, OS-page aligned, lies inside a `MEM_WRITE_WATCH` allocation.
+#[cfg(windows)]
+unsafe fn get_write_watch(f: usize, t: usize, buf: &mut [usize]) -> (usize, usize) {
+    use windows_sys::Win32::System::Memory::GetWriteWatch;
+    const WRITE_WATCH_FLAG_RESET: u32 = 1;
+    if f >= t {
+        return (0, 1);
+    }
+    let mut count = ((t - f) / RING_OS_PAGE).min(buf.len());
+    let mut gran = 0u32;
+    // SAFETY: the caller's range; `buf` has `count` slots of `usize` (the
+    // layout of `*mut c_void`).
+    let rc = unsafe {
+        GetWriteWatch(
+            WRITE_WATCH_FLAG_RESET,
+            f as *const core::ffi::c_void,
+            t - f,
+            buf.as_mut_ptr().cast(),
+            &mut count,
+            &mut gran,
+        )
+    };
+    if rc != 0 {
+        return (0, 1);
+    }
+    (count, (gran as usize).max(RING_OS_PAGE) / RING_OS_PAGE)
+}
+
+/// What the `vk-ring-ww` helper keeps between drains: the kernel's answer, and
+/// the pages it named, before the hub has them.
+#[cfg(windows)]
+#[derive(Default)]
+struct HelperDrain {
+    ww: Vec<usize>,
+    dirty: Vec<u64>,
+}
+
+#[cfg(windows)]
+impl HelperDrain {
+    /// A drain of the whole ring; the sequence that it read before it asked the
+    /// kernel. `unlocked`: `VICTORY_VK_RING_WW_UNLOCKED` (not with the hooks'
+    /// feed, whose state is the hub's).
+    fn run(&mut self, unlocked: bool) -> u64 {
+        let _os = ring_os_lock();
+        let mut h = VK_RING_DIRTY_HUB.lock();
+        // H26: the sequence first (`SeqCst`), then the kernel's bits: every
+        // list stamped up to `seq` wrote its pages before this.
+        let seq = victory_vk::submit::ring_ww_seq();
+        let Some(hub) = h.as_mut() else {
+            return seq;
+        };
+        if !unlocked || hub.feed.is_some() {
+            hub.drain_os();
+            hub.prefetched_seq = hub.prefetched_seq.max(seq);
+            return seq;
+        }
+        let (base, len, pages) = (hub.base, hub.len, hub.pages);
+        self.dirty.resize(hub.vram_dirty.len(), 0);
+        drop(h);
+        self.ww.resize(pages.max(1), 0);
+        // SAFETY: the ring's own allocation: a hub is made and ended under
+        // `RING_OS`, which is held.
+        let (count, step) = unsafe { get_write_watch(base, base + len, &mut self.ww) };
+        #[cfg(test)]
+        tests::between_kernel_and_hub();
+        for &pa in &self.ww[..count] {
+            let p0 = pa.saturating_sub(base) / RING_OS_PAGE;
+            for p in p0..(p0 + step).min(pages) {
+                self.dirty[p >> 6] |= 1 << (p & 63);
+            }
+        }
+        let mut h = VK_RING_DIRTY_HUB.lock();
+        if let Some(hub) = h.as_mut() {
+            let to = hub.desc_dirty.iter_mut().zip(&mut hub.vram_dirty);
+            for ((d, v), new) in to.zip(&mut self.dirty) {
+                *d |= *new;
+                *v |= *new;
+                *new = 0;
+            }
+            hub.prefetched_seq = hub.prefetched_seq.max(seq);
+        } else {
+            self.dirty.fill(0);
+        }
+        seq
+    }
+}
+
+/// `VICTORY_VK_RING_WW_UNLOCKED` ([`RING_OS`]), read once.
+#[cfg(windows)]
+fn ring_ww_unlocked() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        std::env::var("VICTORY_VK_RING_WW_UNLOCKED").map_or(true, |v| v.trim() != "0")
+    })
 }
 
 /// Wave 119: when `VICTORY_VK_RING_SINGLE_WW` is on (default ON),
@@ -444,6 +546,7 @@ fn collect_vk_ring_desc_dirty(
 ) {
     let mut on_range = |from: usize, to: usize, kind: u8| out.push((from, to, kind));
     let t_lock = std::time::Instant::now();
+    let _os = ring_os_lock();
     let mut g = VK_RING_DIRTY_HUB.lock();
     RING_HUB_WAIT_NS.fetch_add(t_lock.elapsed().as_nanos() as u64, Relaxed);
     let Some(hub) = g.as_mut() else {
@@ -665,6 +768,9 @@ static PREFETCH: std::sync::Mutex<Prefetch> = std::sync::Mutex::new(Prefetch {
 });
 #[cfg(windows)]
 static PREFETCH_CV: std::sync::Condvar = std::sync::Condvar::new();
+/// Wakes the takes that wait for a drain (`PREFETCH_CV`: the helper).
+#[cfg(windows)]
+static PREFETCH_DONE_CV: std::sync::Condvar = std::sync::Condvar::new();
 /// The ring write-watch sequence the current release's take needs a drain
 /// of (0: none; [`RingPrefetch::Release`]'s `need`). Set and taken on the
 /// releasing thread, under `st`.
@@ -721,6 +827,7 @@ fn prefetch_loop() {
     // (`VICTORY_VK_SUBMIT_PRIO`, default HIGHEST), not NORMAL under the
     // title's job threads (run 2420: 10-25 ms waits on a busy CPU).
     victory_vk::raise_gating_thread();
+    let mut drain = HelperDrain::default();
     loop {
         // The card-feeding priority (`VICTORY_VK_FEED_PRIO`, vk-record-idle).
         victory_vk::feed_prio::apply(victory_vk::submit_thread_priority());
@@ -732,17 +839,8 @@ fn prefetch_loop() {
             g.req
         };
         let t = std::time::Instant::now();
-        let seq = {
-            let mut h = VK_RING_DIRTY_HUB.lock();
-            // H26: the sequence first (`SeqCst`), then the kernel's bits:
-            // every list stamped up to `seq` wrote its pages before this.
-            let seq = victory_vk::submit::ring_ww_seq();
-            if let Some(hub) = h.as_mut() {
-                hub.drain_os();
-                hub.prefetched_seq = hub.prefetched_seq.max(seq);
-            }
-            seq
-        };
+        let unlocked = ring_ww_unlocked();
+        let seq = drain.run(unlocked);
         let ns = t.elapsed().as_nanos() as u64;
         PREFETCH_DIAG[1].fetch_add(1, Relaxed);
         PREFETCH_DIAG[2].fetch_add(ns, Relaxed);
@@ -750,10 +848,15 @@ fn prefetch_loop() {
         RING_WW_NS[RW_VRAM_PREFETCH].fetch_add(ns, Relaxed);
         {
             let mut g = prefetch_lock();
-            g.done = gen_;
             g.done_seq = g.done_seq.max(seq);
+            // A drain asked for before this one read its sequence is this one.
+            g.done = if unlocked && g.done_seq >= g.req_seq {
+                g.req
+            } else {
+                gen_
+            };
         }
-        PREFETCH_CV.notify_all();
+        PREFETCH_DONE_CV.notify_all();
     }
 }
 
@@ -828,7 +931,7 @@ pub(crate) fn ring_prefetch_soon() -> bool {
         if left.is_zero() {
             return false;
         }
-        g = PREFETCH_CV
+        g = PREFETCH_DONE_CV
             .wait_timeout(g, left)
             .unwrap_or_else(|p| p.into_inner())
             .0;
@@ -864,7 +967,7 @@ pub(crate) fn take_vk_ring_vram_dirty_spans_prefetched() -> (Vec<BufferCopy>, u6
             if left.is_zero() {
                 break;
             }
-            g = PREFETCH_CV
+            g = PREFETCH_DONE_CV
                 .wait_timeout(g, left)
                 .unwrap_or_else(|p| p.into_inner())
                 .0;
@@ -926,7 +1029,17 @@ pub(crate) fn take_vk_ring_vram_dirty_spans() -> Vec<BufferCopy> {
 /// hub's latest one did, the kernel is not asked again.
 #[cfg(windows)]
 fn take_vk_ring_vram_dirty_spans_for(need: u64) -> Vec<BufferCopy> {
+    let drained = |g: &Option<RingDirtyHub>| {
+        need != 0 && g.as_ref().is_some_and(|hub| hub.prefetched_seq >= need)
+    };
+    let mut os = None;
     let mut g = VK_RING_DIRTY_HUB.lock();
+    if !drained(&g) {
+        // The kernel may be asked here: behind a drain that is under way.
+        drop(g);
+        os = Some(ring_os_lock());
+        g = VK_RING_DIRTY_HUB.lock();
+    }
     let Some(hub) = g.as_mut() else {
         return Vec::new();
     };
@@ -971,68 +1084,49 @@ fn take_vk_ring_vram_dirty_spans_for(need: u64) -> Vec<BufferCopy> {
     };
     RING_WW[path].fetch_add(1, Relaxed);
     RING_WW_NS[path].fetch_add(t_ww.elapsed().as_nanos() as u64, Relaxed);
-    // Pages `[from, to)`.
-    let span = |from: usize, to: usize| {
-        let at = (from * RING_OS_PAGE) as u64;
-        BufferCopy {
-            src_offset: at,
-            dst_offset: at,
-            size: ((to - from) * RING_OS_PAGE) as u64,
-        }
-    };
-    let mut spans = Vec::new();
-    let mut run_start: Option<usize> = None;
-    let mut run_end: usize = 0;
-    for (w, slot) in hub.vram_dirty.iter_mut().enumerate() {
-        let mut bits = *slot;
-        if bits == 0 {
-            if let Some(s) = run_start.take() {
-                spans.push(span(s, run_end));
-            }
-            continue;
-        }
-        *slot = 0;
-        // Fast path: all 64 pages in this word are dirty.
-        if bits == !0u64 {
-            let p0 = w << 6;
-            let p1 = (p0 + 64).min(hub.pages);
-            match run_start {
-                Some(_) if run_end == p0 => run_end = p1,
-                Some(s) => {
-                    spans.push(span(s, run_end));
-                    run_start = Some(p0);
-                    run_end = p1;
-                }
-                None => {
-                    run_start = Some(p0);
-                    run_end = p1;
-                }
-            }
-            continue;
-        }
-        while bits != 0 {
-            let b = bits.trailing_zeros() as usize;
-            bits &= bits - 1;
-            let p = (w << 6) + b;
-            if p >= hub.pages {
-                break;
-            }
-            match run_start {
-                Some(_) if run_end == p => run_end = p + 1,
-                Some(s) => {
-                    spans.push(span(s, run_end));
-                    run_start = Some(p);
-                    run_end = p + 1;
-                }
-                None => {
-                    run_start = Some(p);
-                    run_end = p + 1;
-                }
-            }
-        }
+    drop(os);
+    take_spans(&mut hub.vram_dirty, hub.pages)
+}
+
+/// The runs of the first `pages` bits of `dirty`, taken, as the copies of those
+/// pages.
+#[cfg(any(windows, test))]
+fn take_spans(dirty: &mut [u64], pages: usize) -> Vec<ash::vk::BufferCopy> {
+    const PAGE: u64 = 4096;
+    if !pages.is_multiple_of(64)
+        && let Some(last) = dirty.get_mut(pages / 64)
+    {
+        *last &= (1 << (pages % 64)) - 1;
     }
-    if let Some(s) = run_start {
-        spans.push(span(s, run_end));
+    // A run begins at each set bit behind a clear one.
+    let mut before = 0;
+    let runs: u32 = dirty
+        .iter()
+        .map(|&w| (w & !(w << 1 | std::mem::replace(&mut before, w >> 63))).count_ones())
+        .sum();
+    let mut spans: Vec<ash::vk::BufferCopy> = Vec::with_capacity(runs as usize);
+    // The end of the last span.
+    let mut end = u64::MAX;
+    for (w, word) in dirty.iter_mut().enumerate() {
+        let mut bits = std::mem::take(word);
+        while bits != 0 {
+            let first = bits.trailing_zeros();
+            let n = (bits >> first).trailing_ones();
+            bits &= u64::MAX.checked_shl(first + n).unwrap_or(0);
+            let (at, size) = (
+                ((w as u64) << 6 | u64::from(first)) * PAGE,
+                u64::from(n) * PAGE,
+            );
+            match spans.last_mut() {
+                Some(s) if end == at => s.size += size,
+                _ => spans.push(ash::vk::BufferCopy {
+                    src_offset: at,
+                    dst_offset: at,
+                    size,
+                }),
+            }
+            end = at + size;
+        }
     }
     spans
 }
@@ -1166,6 +1260,7 @@ mod tests {
     impl Drop for WatchedRing {
         fn drop(&mut self) {
             use windows_sys::Win32::System::Memory::{MEM_RELEASE, VirtualFree};
+            let _os = ring_os_lock();
             *VK_RING_DIRTY_HUB.lock() = None;
             // SAFETY: the allocation `new` made; the hub no longer names it.
             unsafe { VirtualFree(self.base as *mut core::ffi::c_void, 0, MEM_RELEASE) };
@@ -1531,6 +1626,371 @@ mod tests {
         );
         VK_RING[0].store(0, Relaxed);
         VK_RING[1].store(0, Relaxed);
+    }
+
+    /// Runs in the helper's drain with the kernel's answer in hand and the hub
+    /// not told yet: tests hold a drain there.
+    #[cfg(windows)]
+    pub(super) fn between_kernel_and_hub() {
+        let mut g = HOLD.0.lock().unwrap_or_else(|e| e.into_inner());
+        if *g == Hold::Asked {
+            *g = Hold::Held;
+            HOLD.1.notify_all();
+            while *g == Hold::Held {
+                g = HOLD.1.wait(g).unwrap_or_else(|e| e.into_inner());
+            }
+        }
+    }
+
+    #[cfg(windows)]
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    enum Hold {
+        No,
+        Asked,
+        Held,
+    }
+
+    #[cfg(windows)]
+    static HOLD: (std::sync::Mutex<Hold>, std::sync::Condvar) =
+        (std::sync::Mutex::new(Hold::No), std::sync::Condvar::new());
+
+    #[cfg(windows)]
+    fn set_hold(h: Hold) {
+        *HOLD.0.lock().unwrap_or_else(|e| e.into_inner()) = h;
+        HOLD.1.notify_all();
+    }
+
+    /// `VICTORY_VK_RING_WW_UNLOCKED`: while a drain has the kernel's answer and
+    /// the hub does not, a take whose own drain is done goes ahead, and one
+    /// that asks the kernel itself waits, and has the page in between.
+    #[cfg(windows)]
+    #[test]
+    fn serial_a_take_waits_only_for_a_drain_that_has_its_pages() {
+        let _serial = SERIAL_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        use std::collections::BTreeSet;
+        let ring = WatchedRing::new(4 << 20);
+        let mut drain = HelperDrain::default();
+        ring.write(3);
+        let need = victory_vk::submit::ring_ww_stamp();
+        assert!(drain.run(true) >= need);
+        ring.write(700);
+        let later = victory_vk::submit::ring_ww_stamp();
+        set_hold(Hold::Asked);
+        std::thread::scope(|s| {
+            let helper = s.spawn(move || drain.run(true));
+            let mut g = HOLD.0.lock().unwrap();
+            while *g != Hold::Held {
+                g = HOLD.1.wait(g).unwrap();
+            }
+            drop(g);
+            let first = WatchedRing::pages(&take_vk_ring_vram_dirty_spans_for(need));
+            assert_eq!(first, BTreeSet::from([3]), "taken beside the drain");
+            let (told, done) = std::sync::mpsc::channel();
+            let own = s.spawn(move || {
+                let got = WatchedRing::pages(&take_vk_ring_vram_dirty_spans_for(later));
+                told.send(()).unwrap();
+                got
+            });
+            let early = done.recv_timeout(std::time::Duration::from_millis(100));
+            set_hold(Hold::No);
+            assert!(early.is_err(), "it waits for the drain that has its page");
+            assert_eq!(own.join().unwrap(), BTreeSet::from([700]));
+            assert!(helper.join().unwrap() >= later);
+        });
+    }
+
+    /// Drains by the helper, by the descriptor sync and by takes, all at once,
+    /// while the title writes: a take behind the helper's drain has every page
+    /// written before the stamp it needs that no take before it had, one that
+    /// drains itself may leave those of the part that the sync just drained to
+    /// the next (`VICTORY_VK_RING_SKIP_DESC_WW`), and the sync misses none.
+    #[cfg(windows)]
+    #[test]
+    fn serial_drains_at_once_lose_no_page() {
+        let _serial = SERIAL_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        use std::collections::BTreeSet;
+        const PAGES: usize = 2048;
+        const OVERLAP: usize = 256;
+        let ring = WatchedRing::new(PAGES * RING_OS_PAGE);
+        let (base, stop) = (ring.base, AtomicBool::new(false));
+        let sync = |got: &mut BTreeSet<usize>| {
+            query_vk_ring_desc_dirty(base, base + OVERLAP * RING_OS_PAGE, false, |f, _, _| {
+                got.insert((f - base) / RING_OS_PAGE);
+            });
+        };
+        // (std's locks are not fair: without it a take may wait for ever.)
+        let pause = std::time::Duration::from_micros(50);
+        /// Ends the threads when a take fails, too.
+        struct Stop<'a>(&'a AtomicBool);
+        impl Drop for Stop<'_> {
+            fn drop(&mut self) {
+                self.0.store(true, Relaxed);
+            }
+        }
+        std::thread::scope(|s| {
+            let ends = Stop(&stop);
+            for _ in 0..2 {
+                s.spawn(|| {
+                    let mut d = HelperDrain::default();
+                    while !stop.load(Relaxed) {
+                        d.run(true);
+                        std::thread::sleep(pause);
+                    }
+                });
+            }
+            let syncs = s.spawn(|| {
+                let mut got = BTreeSet::new();
+                while !stop.load(Relaxed) {
+                    sync(&mut got);
+                    std::thread::sleep(pause);
+                }
+                got
+            });
+            let (mut written, mut owed) = (BTreeSet::new(), BTreeSet::new());
+            let mut seed = 0x7a31_55aa_9e37_79b9u64;
+            for round in 0..400 {
+                let mut want = BTreeSet::new();
+                for _ in 0..12 {
+                    seed ^= seed << 13;
+                    seed ^= seed >> 7;
+                    seed ^= seed << 17;
+                    let p = (seed >> 20) as usize % PAGES;
+                    ring.write(p);
+                    want.insert(p);
+                }
+                let need = victory_vk::submit::ring_ww_stamp();
+                let waits = round % 3 != 0;
+                if waits {
+                    // As a release that waited for its drain.
+                    while VK_RING_DIRTY_HUB.lock().as_ref().unwrap().prefetched_seq < need {
+                        std::thread::yield_now();
+                    }
+                }
+                let got = WatchedRing::pages(&take_vk_ring_vram_dirty_spans_for(need));
+                written.extend(want.iter().filter(|p| **p < OVERLAP));
+                owed = &(&owed | &want) - &got;
+                assert!(
+                    owed.iter().all(|p| !waits && *p < OVERLAP),
+                    "round {round}: not taken: {owed:?}"
+                );
+            }
+            drop(ends);
+            let mut seen = syncs.join().unwrap();
+            sync(&mut seen);
+            assert!(written.is_subset(&seen), "{:?}", &written - &seen);
+        });
+    }
+
+    /// `VICTORY_VK_RING_KICK_ECL`: the drain kicked with a flush's stamp, at
+    /// the start of its title side, is done beside the descriptor sync; the
+    /// flush then goes to the pipe with that stamp, and its release finds the
+    /// drain ready, waits for nothing and has every page.
+    #[cfg(windows)]
+    #[test]
+    fn serial_a_drain_kicked_before_the_sync_is_ready_for_the_release() {
+        let _serial = SERIAL_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        use std::collections::BTreeSet;
+        if !ring_ww_async() {
+            return;
+        }
+        let ring = WatchedRing::new(4 << 20);
+        VK_RING[0].store(ring.base, Relaxed);
+        VK_RING[1].store(4 << 20, Relaxed);
+        let pipe = victory_vk::pipe::PipeQueue::new("test-pipe", 2, || {}).unwrap();
+        for round in 0..20usize {
+            let want: BTreeSet<usize> = (0..9).map(|i| (round * 37 + i * 101) % 1024).collect();
+            want.iter().for_each(|&p| ring.write(p));
+            let stamp = victory_vk::submit::ring_ww_stamp();
+            ring_prefetch_kick(RingPrefetch::Early { stamp });
+            // The descriptor sync, for as long as the drain takes.
+            let t = std::time::Instant::now();
+            while prefetch_lock().done_seq < stamp {
+                assert!(t.elapsed().as_secs() < 5, "round {round}: no drain");
+                std::thread::yield_now();
+            }
+            // A page written since is a later list's.
+            ring.write(1023);
+            let (tell, told) = std::sync::mpsc::channel();
+            let job = Box::new(move || {
+                let need = victory_vk::pipe::job_ring_stamp();
+                let drains = prefetch_lock().req;
+                ring_prefetch_kick(RingPrefetch::Release { want: true, need });
+                assert_eq!(prefetch_lock().req, drains, "no drain asked for again");
+                assert!(ring_prefetch_ready());
+                let (spans, _) = take_vk_ring_vram_dirty_spans_prefetched();
+                tell.send((need, WatchedRing::pages(&spans))).unwrap();
+                Ok(())
+            });
+            pipe.push_stamped(job, victory_vk::pipe::JobKind::Flush, stamp);
+            assert_eq!(pipe.drain(), None);
+            let (need, mut got) = told.recv().unwrap();
+            assert_eq!(need, stamp, "the stamp goes with the flush");
+            got.remove(&1023);
+            assert!(want.iter().all(|p| *p == 1023 || got.contains(p)));
+        }
+        VK_RING[0].store(0, Relaxed);
+        VK_RING[1].store(0, Relaxed);
+    }
+
+    /// The spans as they were made before [`take_spans`], bit by bit.
+    fn spans_by_bit(dirty: &mut [u64], pages: usize) -> Vec<(u64, u64)> {
+        let span = |from: usize, to: usize| (from as u64 * 4096, (to - from) as u64 * 4096);
+        let mut spans = Vec::new();
+        let mut run_start: Option<usize> = None;
+        let mut run_end: usize = 0;
+        for (w, slot) in dirty.iter_mut().enumerate() {
+            let mut bits = *slot;
+            if bits == 0 {
+                if let Some(s) = run_start.take() {
+                    spans.push(span(s, run_end));
+                }
+                continue;
+            }
+            *slot = 0;
+            // Fast path: all 64 pages in this word are dirty.
+            if bits == !0u64 {
+                let p0 = w << 6;
+                let p1 = (p0 + 64).min(pages);
+                match run_start {
+                    Some(_) if run_end == p0 => run_end = p1,
+                    Some(s) => {
+                        spans.push(span(s, run_end));
+                        run_start = Some(p0);
+                        run_end = p1;
+                    }
+                    None => {
+                        run_start = Some(p0);
+                        run_end = p1;
+                    }
+                }
+                continue;
+            }
+            while bits != 0 {
+                let b = bits.trailing_zeros() as usize;
+                bits &= bits - 1;
+                let p = (w << 6) + b;
+                if p >= pages {
+                    break;
+                }
+                match run_start {
+                    Some(_) if run_end == p => run_end = p + 1,
+                    Some(s) => {
+                        spans.push(span(s, run_end));
+                        run_start = Some(p);
+                        run_end = p + 1;
+                    }
+                    None => {
+                        run_start = Some(p);
+                        run_end = p + 1;
+                    }
+                }
+            }
+        }
+        if let Some(s) = run_start {
+            spans.push(span(s, run_end));
+        }
+        spans
+    }
+
+    #[test]
+    fn the_spans_of_dirty_pages_are_their_runs() {
+        let mut seed = 0x1357_9bdf_0246_8aceu64;
+        let mut rnd = || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+        for round in 0..4000 {
+            let words = 1 + rnd() as usize % 9;
+            let pages = words * 64 - [0, 0, rnd() as usize % 64][round % 3];
+            let mut dirty: Vec<u64> = (0..words)
+                .map(|_| match rnd() % 5 {
+                    0 => 0,
+                    1 => u64::MAX,
+                    2 => rnd() & rnd() & rnd(),
+                    3 => u64::MAX << (rnd() % 64),
+                    _ => u64::MAX >> (rnd() % 64),
+                })
+                .collect();
+            let want = spans_by_bit(&mut dirty.clone(), pages);
+            let got = take_spans(&mut dirty, pages);
+            assert_eq!(got.capacity(), got.len(), "allocated once");
+            let got: Vec<_> = got.iter().map(|s| (s.src_offset, s.size)).collect();
+            assert_eq!(got, want, "round {round}");
+            assert!(dirty.iter().all(|w| *w == 0), "taken");
+        }
+    }
+
+    /// Prints what a take costs: the spans of a frame's pages, and the take
+    /// beside a drain with the hub locked over it or not. Asserts nothing about
+    /// time (and wine's `GetWriteWatch` is not Windows').
+    #[cfg(windows)]
+    #[test]
+    fn serial_p99_bench_ring_take() {
+        let _serial = SERIAL_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        const LEN: usize = 174 << 20;
+        let pages = LEN / RING_OS_PAGE;
+        // Every 5th word has runs, as a ring that is written from a few places.
+        let filled: Vec<u64> = (0..pages.div_ceil(64) as u64)
+            .map(|w| if w % 5 == 0 { 0x00ff_f0f3_0fff_ff01 } else { 0 })
+            .collect();
+        let mut dirty = filled.clone();
+        let mut each = |f: &mut dyn FnMut(&mut [u64])| {
+            let mut best = f64::MAX;
+            for _ in 0..400 {
+                dirty.copy_from_slice(&filled);
+                let t = std::time::Instant::now();
+                f(&mut dirty);
+                best = best.min(t.elapsed().as_nanos() as f64 / 1e3);
+            }
+            best
+        };
+        let runs = each(&mut |d| {
+            std::hint::black_box(take_spans(d, pages));
+        });
+        let bits = each(&mut |d| {
+            std::hint::black_box(spans_by_bit(d, pages));
+        });
+        eprintln!("spans of {pages} pages: {bits:.1} us bit by bit, {runs:.1} us by runs");
+        let ring = WatchedRing::new(LEN);
+        for unlocked in [false, true] {
+            let stop = AtomicBool::new(false);
+            ring.write(1);
+            let need = victory_vk::submit::ring_ww_stamp();
+            HelperDrain::default().run(unlocked);
+            let (drain_us, mut took) = std::thread::scope(|s| {
+                let helper = s.spawn(|| {
+                    let (mut d, mut n) = (HelperDrain::default(), 0u32);
+                    let t = std::time::Instant::now();
+                    while !stop.load(Relaxed) {
+                        d.run(unlocked);
+                        n += 1;
+                        // (The next flush's kick; std's locks are not fair.)
+                        std::thread::sleep(std::time::Duration::from_micros(50));
+                    }
+                    t.elapsed().as_micros() as f64 / f64::from(n.max(1))
+                });
+                let took: Vec<f64> = (0..2000)
+                    .map(|i| {
+                        ring.write(i * 17 % pages);
+                        std::thread::sleep(std::time::Duration::from_micros(100));
+                        let t = std::time::Instant::now();
+                        std::hint::black_box(take_vk_ring_vram_dirty_spans_for(need));
+                        t.elapsed().as_nanos() as f64 / 1e3
+                    })
+                    .collect();
+                stop.store(true, Relaxed);
+                (helper.join().unwrap(), took)
+            });
+            took.sort_unstable_by(f64::total_cmp);
+            eprintln!(
+                "a take beside drains, unlocked={unlocked}: mean {:.1} us, p50 {:.1}, p99 {:.1} (a drain and its pause {drain_us:.0} us)",
+                took.iter().sum::<f64>() / took.len() as f64,
+                took[1000],
+                took[1980]
+            );
+        }
     }
 
     #[test]

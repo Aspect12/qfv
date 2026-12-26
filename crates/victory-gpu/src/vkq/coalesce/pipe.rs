@@ -71,6 +71,17 @@ pub(super) fn push(
     how: Push,
     work: impl FnOnce() + Send + 'static,
 ) -> u64 {
+    push_stamped(p, kind, how, 0, work)
+}
+
+/// [`push`] of a flush with its ring stamp (0: stamped as it goes in).
+pub(super) fn push_stamped(
+    p: &PipeQueue,
+    kind: JobKind,
+    how: Push,
+    stamp: u64,
+    work: impl FnOnce() + Send + 'static,
+) -> u64 {
     let job: PipeJob = Box::new(move || {
         work();
         // vk-pipe-submit's priority for its next wait
@@ -79,19 +90,19 @@ pub(super) fn push(
         Ok(())
     });
     let (seq, failed) = if kind.heavy() && how == Push::Try {
-        match p.try_push_flush(job) {
+        match p.try_push_flush_stamped(job, stamp) {
             Ok(failed) => (0, failed),
             // A second per-queue flush of one poll: it waits after
             // all (counted; the worker never waits on a title
             // thread, so this is one job's time at most).
             Err(job) => {
                 refused(true);
-                let r = p.push(job, kind);
+                let r = p.push_stamped(job, kind, stamp);
                 (r.seq, r.failed)
             }
         }
     } else {
-        let r = p.push(job, kind);
+        let r = p.push_stamped(job, kind, stamp);
         (r.seq, r.failed)
     };
     report(failed);
