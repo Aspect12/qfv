@@ -101,8 +101,24 @@ pub struct SamplerDesc {
     pub unnormalized: bool,
 }
 
-/// Shards of the view map (hits take one shard's read lock).
-const SHARDS: usize = 16;
+/// Shards of the view map (hits take one shard's read lock), and of the young
+/// views' bytes.
+const SHARDS: usize = 64;
+const YOUNG_SHARDS: usize = 16;
+
+/// `VICTORY_VK_VIEW_LOCKS` (default on; `=0`: 16 view shards, one lock for the
+/// young views). Recording threads waited 0.9 ms of a 40 ms frame in
+/// [`ViewCache::get_born`] (5600X, dense city, 12-26).
+fn view_locks_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var("VICTORY_VK_VIEW_LOCKS").map_or(true, |v| v.trim() != "0"))
+}
+
+/// A lock on cache lines of its own.
+#[repr(align(128))]
+struct Padded<T>(T);
+
+type YoungShard = Padded<Mutex<victory_mem::fxhash::FxHashMap<(u64, u64), u64>>>;
 
 /// Wave 11 + Wave 32 + Wave 52: 64-way page-aligned sharded reverse index
 /// (`(slot >> 7) & 63`, 128 slots = 1 full 4 KiB OS page per shard) with
@@ -671,7 +687,7 @@ struct ViewShard {
 
 pub struct ViewCache {
     /// Views, sharded by `key.image` hash.
-    shards: Box<[RwLock<ViewShard>]>,
+    shards: Box<[Padded<RwLock<ViewShard>>]>,
     /// Reverse index (image → slots), page-aligned sharded by `(slot >> 7) & 63`.
     index: Box<[PaddedIndex]>,
     /// The images being retired. Shared with the retire closures that lift
@@ -695,7 +711,7 @@ pub struct ViewCache {
     safe: AtomicU64,
     /// vk-w20a: descriptor bytes of young views (serial above `safe`) and
     /// their serials, for writers that see only bytes (slot copies).
-    young: Mutex<victory_mem::fxhash::FxHashMap<(u64, u64), u64>>,
+    young: Box<[YoungShard]>,
 }
 
 // The cache is shared between title threads and the retire queue.
@@ -724,9 +740,18 @@ impl IndexOp {
 
 impl ViewCache {
     pub fn new() -> ViewCache {
+        ViewCache::with_shards(view_locks_on())
+    }
+
+    fn with_shards(many: bool) -> ViewCache {
+        let (shards, young) = if many {
+            (SHARDS, YOUNG_SHARDS)
+        } else {
+            (16, 1)
+        };
         ViewCache {
-            shards: (0..SHARDS)
-                .map(|_| RwLock::new(Default::default()))
+            shards: (0..shards)
+                .map(|_| Padded(RwLock::new(Default::default())))
                 .collect(),
             index: (0..INDEX_SHARDS)
                 .map(|_| PaddedIndex(Mutex::new(Index::default())))
@@ -738,8 +763,23 @@ impl ViewCache {
             dev: OnceLock::new(),
             births: AtomicU64::new(0),
             safe: AtomicU64::new(0),
-            young: Mutex::new(Default::default()),
+            young: (0..young)
+                .map(|_| Padded(Mutex::new(Default::default())))
+                .collect(),
         }
+    }
+
+    /// The young views' shard of the descriptor words `k`.
+    fn young(
+        &self,
+        k: &(u64, u64),
+    ) -> std::sync::MutexGuard<'_, victory_mem::fxhash::FxHashMap<(u64, u64), u64>> {
+        // (Not `FxHasher`, whose low bits the shard's own map uses.)
+        let h = (k.0 ^ k.1.rotate_left(32)).wrapping_mul(0x9e37_79b9_7f4a_7c15) >> 40;
+        self.young[h as usize % self.young.len()]
+            .0
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
     }
 
     /// vk-w20a: the latest birth serial given. A gate reads it *before* it
@@ -757,9 +797,11 @@ impl ViewCache {
         if serial <= prev {
             return;
         }
-        let mut y = self.young.lock().unwrap_or_else(|e| e.into_inner());
-        if !y.is_empty() {
-            y.retain(|_, s| *s > serial);
+        for shard in &self.young {
+            let mut y = shard.0.lock().unwrap_or_else(|e| e.into_inner());
+            if !y.is_empty() {
+                y.retain(|_, s| *s > serial);
+            }
         }
     }
 
@@ -790,11 +832,7 @@ impl ViewCache {
         }
         let k = words16(bytes);
         let safe = self.safe.load(Ordering::Acquire);
-        self.young
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .get(&k)
-            .is_some_and(|&s| s > safe)
+        self.young(&k).get(&k).is_some_and(|&s| s > safe)
     }
 
     /// vk-w20a: a view of `want.image` that is not young and reads as `want`
@@ -836,7 +874,7 @@ impl ViewCache {
     fn shard_for_image(&self, image: vk::Image) -> &RwLock<ViewShard> {
         let mut h = victory_mem::fxhash::FxHasher::default();
         image.hash(&mut h);
-        &self.shards[(h.finish() as usize) % SHARDS]
+        &self.shards[(h.finish() as usize) % self.shards.len()].0
     }
 
     fn shard(&self, key: &ViewDesc) -> &RwLock<ViewShard> {
@@ -909,6 +947,10 @@ impl ViewCache {
             }
         };
         self.dev.get_or_init(|| Arc::new(dev.device.clone()));
+        // Before the view can be found (and retired): its index is taken now.
+        if super::tic_hold::on() {
+            super::tic_hold::born(super::grave::word8(&bytes));
+        }
         let mut s = shard.write().unwrap_or_else(|e| e.into_inner());
         if let Some(e) = s.views.get(key) {
             e.stamp.store(frame, Ordering::Relaxed);
@@ -955,9 +997,6 @@ impl ViewCache {
         // made: a gate that read `serial_now` before this is not one this
         // view may rely on (it reads as young, the safe side).
         let serial = self.births.fetch_add(1, Ordering::SeqCst) + 1;
-        if super::tic_hold::on() {
-            super::tic_hold::born(super::grave::word8(&bytes));
-        }
         s.views.insert(
             *key,
             Entry {
@@ -971,14 +1010,15 @@ impl ViewCache {
         s.by_image.entry(key.image).or_default().push(*key);
         drop(s);
         if w20a_on() {
-            let mut y = self.young.lock().unwrap_or_else(|e| e.into_inner());
+            let k = words16(bytes.as_slice());
+            let mut y = self.young(&k);
             // Bounded if nothing marks views safe (no gate read for long):
             // the oldest half goes (they read as not young after).
-            if y.len() >= YOUNG_CAP {
+            if y.len() >= YOUNG_CAP / self.young.len() {
                 let keep_above = serial.saturating_sub(YOUNG_CAP as u64 / 2);
                 y.retain(|_, s| *s > keep_above);
             }
-            y.insert(words16(bytes.as_slice()), serial);
+            y.insert(k, serial);
         }
         Ok(Born {
             view,
@@ -1222,7 +1262,7 @@ impl ViewCache {
         mut f: impl FnMut(vk::Image, vk::ImageView, &DescBytes, u64, u64),
     ) {
         for shard in self.shards.iter() {
-            let s = shard.read().unwrap_or_else(|e| e.into_inner());
+            let s = shard.0.read().unwrap_or_else(|e| e.into_inner());
             for (k, e) in s.views.iter() {
                 f(k.image, e.view, &e.bytes, e.serial, e.born_ms);
             }
@@ -1231,7 +1271,7 @@ impl ViewCache {
 
     pub fn for_each_view(&self, mut f: impl FnMut(vk::Image, &DescBytes)) {
         for shard in self.shards.iter() {
-            let s = shard.read().unwrap_or_else(|e| e.into_inner());
+            let s = shard.0.read().unwrap_or_else(|e| e.into_inner());
             for (k, e) in s.views.iter() {
                 f(k.image, &e.bytes);
             }
@@ -1358,6 +1398,8 @@ impl ViewCache {
         let mut s = shard.write().unwrap_or_else(|e| e.into_inner());
         let keys = s.by_image.remove(&image).unwrap_or_default();
         let mut out = Vec::with_capacity(keys.len());
+        let hold = super::tic_hold::on();
+        let mut leaving = Vec::new();
         for k in keys {
             if let Some(e) = s.views.remove(&k) {
                 if slot_audit_on() {
@@ -1373,12 +1415,15 @@ impl ViewCache {
                         e.born_ms,
                     );
                 }
-                if super::tic_hold::on() {
-                    super::tic_hold::leaving(e.view, image, Some(super::grave::word8(&e.bytes)));
+                if hold {
+                    leaving.push((e.view, image, super::grave::word8(&e.bytes)));
                 }
                 out.push(e.view);
             }
         }
+        drop(s);
+        // Before the caller can have them destroyed.
+        super::tic_hold::leaving_many(&leaving);
         out
     }
 
@@ -1443,7 +1488,7 @@ impl ViewCache {
         let views = self
             .shards
             .iter()
-            .map(|s| s.read().unwrap_or_else(|e| e.into_inner()).views.len())
+            .map(|s| s.0.read().unwrap_or_else(|e| e.into_inner()).views.len())
             .sum();
         let samplers = self
             .samplers
@@ -1455,7 +1500,7 @@ impl ViewCache {
 
     pub fn destroy(self, dev: &Device) {
         for shard in self.shards.into_vec() {
-            let s = shard.into_inner().unwrap_or_else(|e| e.into_inner());
+            let s = shard.0.into_inner().unwrap_or_else(|e| e.into_inner());
             for e in s.views.into_values() {
                 // SAFETY: the caller waited for the device: no work uses it.
                 unsafe { dev.device.destroy_image_view(e.view, None) };
@@ -1479,7 +1524,10 @@ impl ViewCache {
         pred: impl Fn(&ViewDesc, &Entry) -> bool,
     ) -> Vec<(vk::Image, vk::ImageView)> {
         let mut out = Vec::new();
+        let hold = super::tic_hold::on();
+        let mut leaving = Vec::new();
         for shard in self.shards.iter() {
+            let shard = &shard.0;
             let any = shard
                 .read()
                 .unwrap_or_else(|e| e.into_inner())
@@ -1503,12 +1551,8 @@ impl ViewCache {
                             e.born_ms,
                         );
                     }
-                    if super::tic_hold::on() {
-                        super::tic_hold::leaving(
-                            e.view,
-                            k.image,
-                            Some(super::grave::word8(&e.bytes)),
-                        );
+                    if hold {
+                        leaving.push((e.view, k.image, super::grave::word8(&e.bytes)));
                     }
                     out.push((k.image, e.view));
                     removed_keys.push(*k);
@@ -1528,6 +1572,7 @@ impl ViewCache {
                 }
             }
         }
+        super::tic_hold::leaving_many(&leaving);
         out
     }
 
@@ -2695,12 +2740,10 @@ mod tests {
         };
         for s in 1..=3u64 {
             cache.births.store(s, Ordering::SeqCst);
-            cache
-                .young
-                .lock()
-                .unwrap()
-                .insert(words16(d(s as u8).as_slice()), s);
+            let k = words16(d(s as u8).as_slice());
+            cache.young(&k).insert(k, s);
         }
+        let kept = || -> usize { cache.young.iter().map(|y| y.0.lock().unwrap().len()).sum() };
         assert!(cache.any_young());
         assert!((1..=3).all(|s| cache.young_bytes(d(s).as_slice())));
         assert!(!cache.young_bytes(d(9).as_slice()));
@@ -2711,9 +2754,9 @@ mod tests {
         cache.mark_safe(2);
         assert!(!cache.young_bytes(d(1).as_slice()) && !cache.young_bytes(d(2).as_slice()));
         assert!(cache.young_bytes(d(3).as_slice()));
-        assert_eq!(cache.young.lock().unwrap().len(), 1, "safe entries pruned");
+        assert_eq!(kept(), 1, "safe entries pruned");
         cache.mark_safe(3);
-        assert!(!cache.any_young() && cache.young.lock().unwrap().is_empty());
+        assert!(!cache.any_young() && kept() == 0);
     }
 
     fn sampler(compare: Option<vk::CompareOp>, border_rgba: Option<[u32; 4]>) -> SamplerDesc {
