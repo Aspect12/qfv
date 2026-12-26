@@ -256,8 +256,8 @@ fn text(a: &Snap, b: &Snap, pk: &Peaks, ms: f64, mem: [u64; 4], n: [u64; 4]) -> 
          | release: n={rel_n} ms={rel_ms:.1} max={rel_max:.1} top={}:{:.1} \
          [{} {} {} {} {} {}] mem_top={}:{:.1} ring_ww_max={:.1} ring_sync_max={:.1} tex_hook_max={:.1} \
          pipe_worker_ms={:.1} release_hook_ms={:.1} \
-         | present: handoff_ms={:.1} pres_khr_ms={:.1}/{} gate_ms={:.1} n2_wait_ms={:.1} \
-         acquire_ms={:.1} skipped={} \
+         | present: handoff_ms={:.1} pres_khr_ms={:.1}/{} pres_lock_ms={:.1} gate_ms={:.1} \
+         n2_wait_ms={:.1} acquire_ms={:.1} (lock={:.1}) spare={} skipped={} \
          | other: reclaim_ms={:.1}/{} pipe_on_frame_ms={:.1} evicted={} recreated={} \
          submit_pace_ms={:.1} \
          | draws={} not_ready={} \
@@ -290,9 +290,12 @@ fn text(a: &Snap, b: &Snap, pk: &Peaks, ms: f64, mem: [u64; 4], n: [u64; 4]) -> 
         pm(P::FlipHandoffNs),
         pm(P::PresKhrNs),
         pc(P::PresKhrCalls),
+        pm(P::PresLockNs),
         pm(P::PresentGateNs),
         pm(P::FlipN2WaitNs),
         pm(P::FlipAcquireNs),
+        pm(P::FlipLockNs),
+        pc(P::FlipSpares),
         pc(P::FlipsSkipped),
         pm(P::MemReclaimNs),
         pc(P::MemReclaims),

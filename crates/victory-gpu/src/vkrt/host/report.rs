@@ -273,6 +273,15 @@ impl VkRtManager {
                     MOVES_DROPPED.load(Ordering::Relaxed),
                 )
             },
+            upkeep = %format_args!(
+                "on={} busiest_frame={}blas/{}ktri busy_frames={} put_off=compact:{}/defrag:{}",
+                u8::from(upkeep::on()),
+                upkeep::BUSIEST[0].swap(0, Ordering::Relaxed),
+                upkeep::BUSIEST[1].swap(0, Ordering::Relaxed),
+                upkeep::BUSY_FRAMES.swap(0, Ordering::Relaxed),
+                upkeep::PUT_OFF[0].swap(0, Ordering::Relaxed),
+                upkeep::PUT_OFF[1].swap(0, Ordering::Relaxed),
+            ),
             named_after_evict = c[R_NAMED_AFTER_EVICT],
             rebuilt_after_evict = c[R_REBUILT_AFTER_EVICT],
             evict = %format_args!(

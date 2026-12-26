@@ -891,7 +891,7 @@ impl Backend {
         ui: Option<FlipPlane>,
         opts: FlipOpts,
     ) -> Result<Presented> {
-        use crate::device::present::{Acquired, OverlayCopy, PresentOp};
+        use crate::device::present::{Acquired, OverlayCopy, PresentOp, next};
         let flip_ns = crate::pace::clock_ns();
         let mut g = self.flip.lock().unwrap_or_else(|e| e.into_inner());
         let Some(f) = g.as_mut() else {
@@ -945,6 +945,9 @@ impl Backend {
         // A flip held for its turn (`present_pace`: a cap) needs the run-ahead
         // too, or the hold would hold the title; so does one that is not held
         // itself but comes behind one that is.
+        //
+        // And one whose image is here already (`present::next`): it needs
+        // nothing of the present before it.
         let fg = opts.pace.is_some();
         let paced =
             !fg && self.dev.queues.present.is_some() && crate::present_pace::wanted(flip_ns);
@@ -955,6 +958,7 @@ impl Backend {
         } else if paced
             || crate::present_pace::holding()
             || crate::submit::present_wait_before_khr()
+            || f.sc.has_spare()
         {
             f.sc.present_ahead()
         } else {
@@ -1055,14 +1059,28 @@ impl Backend {
                 f.frames.clear();
                 f.stale = false;
             }
+            if let Some(got) = f.sc.take_spare() {
+                crate::pace::add(crate::pace::P::FlipSpares, 1);
+                break got;
+            }
             let ta = std::time::Instant::now();
             // H26: the swapchain's external synchronisation against the
             // `vk-present` thread's `vkQueuePresentKHR` (a flip may still
             // be in its hand: the run-ahead, or one released behind title
             // work). Around the driver call only.
-            let got = {
+            let mut look = |timeout_ns| {
                 let _sc = self.submit.lock_swapchain();
-                f.sc.acquire_within(&self.dev, ACQUIRE_NS)
+                f.sc.acquire_within(&self.dev, timeout_ns)
+            };
+            let got = if next::sliced() {
+                next::acquire_sliced(
+                    std::time::Duration::from_nanos(ACQUIRE_NS),
+                    look,
+                    || self.submit.presents_unissued() > 0,
+                    |d| self.submit.wait_present_returned(d),
+                )
+            } else {
+                look(ACQUIRE_NS)
             };
             crate::pace::add_since(crate::pace::P::FlipAcquireNs, ta);
             let got = match got {
@@ -1084,6 +1102,15 @@ impl Backend {
                 Acquired::Timeout => return Ok(Presented::Skipped("no swapchain image in time")),
             }
         };
+        // The next flip's image too, while no present is on its way or has
+        // the lock.
+        if !fg
+            && next::spare_on()
+            && self.submit.presents_unissued() == 0
+            && let Some(_sc) = self.submit.try_lock_swapchain()
+        {
+            f.stale |= f.sc.fill_spare(&self.dev);
+        }
         let dst_extent = f.sc.extent;
         // A picture that is not 16:9 (a wide output) keeps its shape in a
         // window of another one, black bars round it (`VICTORY_FIT_BARS`);

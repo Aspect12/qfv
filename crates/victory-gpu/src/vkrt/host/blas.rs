@@ -241,6 +241,17 @@ impl VkRtManager {
             return 0;
         }
         let n_jobs = jobs.len();
+        // New structures and full builds in place, for `upkeep`.
+        let full = jobs.iter().filter(|j| j.update_from.is_none());
+        let (full, triangles) = full.fold((0u64, 0u64), |(n, t), j| {
+            let of = |g: &Geometry| u64::from(g.triangles);
+            (n + 1, t + j.geometry.iter().map(of).sum::<u64>())
+        });
+        self.upkeep.lock().unwrap_or_else(|e| e.into_inner()).built(
+            crate::frame::current(),
+            full,
+            triangles,
+        );
         if victory_vk::list::card_time::on() {
             BLAS_COUNTS.with(|c| {
                 let mut n = c.get();

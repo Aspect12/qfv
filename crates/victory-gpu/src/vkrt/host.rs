@@ -34,6 +34,7 @@ mod slots;
 mod structures;
 mod switches;
 mod tlas;
+mod upkeep;
 
 use geometry::*;
 #[cfg(test)]
@@ -104,6 +105,8 @@ pub(super) struct VkRtManager {
     last_defrag_frame: AtomicU64,
     /// Frame index of the last `unpin_replaced`.
     last_unpin_frame: AtomicU64,
+    /// When compaction and the defrag may copy (`upkeep`).
+    upkeep: Mutex<upkeep::Upkeep>,
 }
 
 static MGR: OnceLock<VkRtManager> = OnceLock::new();
@@ -204,6 +207,7 @@ impl VkRtManager {
             last_compact_frame: AtomicU64::new(0),
             last_defrag_frame: AtomicU64::new(0),
             last_unpin_frame: AtomicU64::new(0),
+            upkeep: Mutex::new(upkeep::Upkeep::default()),
         })
     }
 }

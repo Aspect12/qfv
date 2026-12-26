@@ -49,6 +49,8 @@ use crate::error::{Error, Result};
 const MAX_PUSH: u32 = 256;
 
 mod age;
+#[cfg(test)]
+mod memory_probe;
 mod warm;
 pub use age::{EVICT_S_DEFAULT, EVICT_UNUSED_S_DEFAULT, WaitOnce};
 use age::{EvictAge, FrameClock, evict_times, frames_alone};

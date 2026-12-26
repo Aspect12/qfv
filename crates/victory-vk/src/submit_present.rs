@@ -149,6 +149,20 @@ impl<T> PresentQueue<T> {
         t0.elapsed().as_nanos() as u64
     }
 
+    /// Blocks until a present returns from the driver, for at most `limit`;
+    /// at once if none is announced or pushed.
+    pub(crate) fn wait_returned(&self, limit: Duration) {
+        let g = lock(&self.st);
+        if g.dead || g.pushed - g.issued + g.announced == 0 {
+            return;
+        }
+        let was = g.issued;
+        drop(
+            self.cv
+                .wait_timeout_while(g, limit, |g| g.issued == was && !g.dead),
+        );
+    }
+
     /// Blocks until every pushed present has returned from the driver (or
     /// the worker is gone). No limit: a present still in hand may name the
     /// swapchain the caller is about to re-make. The worker takes no lock

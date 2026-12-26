@@ -61,8 +61,12 @@ impl VkRtManager {
                 // Built static BLASes are compacted, and nearly-empty
                 // slabs' BLASes move to fuller ones; TLASes name the
                 // copies once this recording has run (`moves`).
-                self.drain_compact_batch(cb, keep);
-                self.drain_defrag_batch(cb, keep);
+                // After the title's builds with `upkeep`, which says when.
+                let upkeep = upkeep::on();
+                if !upkeep {
+                    self.drain_compact_batch(cb, keep, None);
+                    self.drain_defrag_batch(cb, keep, None);
+                }
                 // Wave 19A bit 4: the flags of the static BLASes built now.
                 rt::set_static_fast_trace(
                     crate::vkrt::w19a_bits() & crate::vkrt::W19A_STATIC_TRACE != 0,
@@ -126,11 +130,49 @@ impl VkRtManager {
                     b.record(dev, cb);
                     card_stamp(dev, cb, "blas", take_blas_counts());
                 }
+                if upkeep {
+                    self.upkeep(cb, keep);
+                }
                 self.mark_ran(cb, scratch, keep);
             }
             VkRtOp::Copy { dest, src, mode } => self.copy(cb, dest, src, mode),
         }
         done
+    }
+
+    /// The builder's own copies, when this frame has room for them
+    /// ([`upkeep`]). The op's last barrier is recorded: the title's builds
+    /// before it are done when a copy runs, and no copy reads one of them
+    /// ([`rt::Writes::stamp`]).
+    fn upkeep(&self, cb: vk::CommandBuffer, keep: &RtKeep) {
+        use upkeep::Kind;
+        let now = crate::frame::current();
+        let pressure = victory_vk::mem::vram_pressure();
+        let turn = |kind, waiting| {
+            let mut u = self.upkeep.lock().unwrap_or_else(|e| e.into_inner());
+            u.turn(now, kind, waiting, pressure)
+        };
+        let done = |kind| {
+            let mut u = self.upkeep.lock().unwrap_or_else(|e| e.into_inner());
+            u.done(kind);
+        };
+        let waiting = self
+            .compact_queue
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .len();
+        if waiting > 0
+            && let Some(share) = turn(Kind::Compact, waiting)
+            && self.drain_compact_batch(cb, keep, Some(share))
+        {
+            done(Kind::Compact);
+        }
+        if self.defrag_due(now)
+            && let Some(share) = turn(Kind::Defrag, 0)
+            && self.drain_defrag_batch(cb, keep, Some(share))
+        {
+            done(Kind::Defrag);
+        }
     }
 
     /// Builds up to `REBUILD_PER_OP` evicted BLASes an instance named
