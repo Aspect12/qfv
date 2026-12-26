@@ -154,6 +154,7 @@ impl Inner {
         if let Some(info) = self.backed.get_mut(&phys) {
             info.backing = to;
         }
+        self.last_named.moved(from, to);
         self.rev.edit(from, |s| s.page = None);
         self.rev.edit(to, |s| s.page = Some(phys));
         vas.sort_unstable();

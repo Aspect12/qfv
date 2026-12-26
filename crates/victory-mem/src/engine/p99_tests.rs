@@ -2,6 +2,7 @@
 //! microbenchmarks of `begin`'s and `arm`'s parts, `#[ignore]`d. By name in a
 //! release test build: `p99_bench_ --ignored --nocapture --test-threads=1`.
 
+use super::p99::NAME_COVER;
 use super::*;
 use crate::guard::Protect;
 use crate::{Backing, SectionId};
@@ -275,6 +276,74 @@ fn p99_bench_give_back_parked() {
     }
 }
 
+/// `begin_submission`'s parts in a release that names as the drive does:
+/// `lists` lists, each with small buffers and textures, some of them the same
+/// as the lists before, and a few root views that run to the end of a GiBs long
+/// home; title writes to 300 pages. 65,536 pages mapped and backed, 17 releases
+/// a frame. `VICTORY_MEM_NAME_COVER` and `VICTORY_MEM_TAKE_DENSE` off and on.
+/// The first release of a frame renews the stamps (p95).
+#[test]
+#[ignore]
+fn p99_bench_begin_parts() {
+    let pages = 65_536u32;
+    let all = Range::new(BASE, u64::from(pages) * PAGE);
+    for (lists, broad) in [(8u64, 0u64), (8, 12), (24, 12)] {
+        for on in [false, true] {
+            let e = Engine::new(all);
+            e.pages.force_done_rule(16, true);
+            e.set_protector(Box::new(NoOs));
+            let maps: Vec<_> = (0..pages)
+                .map(|p| (BASE + u64::from(p) * PAGE, pg(p)))
+                .collect();
+            e.map_many(&maps);
+            let plan = e.begin_submission(1, &[all]);
+            let b: Vec<_> = plan.back.iter().map(|&p| (p, bk(p.page))).collect();
+            e.backed_many(&b);
+            e.arm(&plan);
+            let mut rng = Rng(0x9e37_79b9_7f4a_7c15);
+            let mut parts: [Vec<f64>; 7] = Default::default();
+            for release in 0..17 * 48u32 {
+                let mut named = Vec::new();
+                for _ in 0..lists {
+                    for _ in 0..120 {
+                        let at = rng.next(4096) * 0x9100;
+                        named.push(Range::new(BASE + at, 256 + rng.next(256 << 10)));
+                    }
+                    for _ in 0..broad {
+                        let at = BASE + rng.next(64) * PAGE;
+                        named.push(Range::new(at, all.end - at));
+                    }
+                }
+                for _ in 0..300 {
+                    let run = PhysRange {
+                        page: pg(rng.next(8192) as u32),
+                        offset: rng.next(16) as u32 * UNIT,
+                        len: UNIT,
+                    };
+                    e.log.record_phys(&[run], Producer::Guard);
+                }
+                NAME_COVER.set(Some(on));
+                crate::page::TAKE_DENSE.set(Some(on));
+                let t0 = std::time::Instant::now();
+                std::hint::black_box(e.begin_submission(2 + release / 17, &named));
+                parts[6].push(t0.elapsed().as_secs_f64() * 1e6);
+                NAME_COVER.set(None);
+                crate::page::TAKE_DENSE.set(None);
+                for (v, ns) in parts.iter_mut().zip(BEGIN_SUB_LAST.get()) {
+                    v.push(ns as f64 / 1e3);
+                }
+            }
+            println!("{lists} lists, {broad} root views each, cover and dense {on}");
+            for (v, name) in parts
+                .into_iter()
+                .zip(BEGIN_SUB_NAMES.iter().chain(&["begin"]))
+            {
+                percentiles(&format!("  {name}"), v);
+            }
+        }
+    }
+}
+
 struct Rng(u64);
 impl Rng {
     fn next(&mut self, n: u64) -> u64 {
@@ -282,6 +351,95 @@ impl Rng {
         self.0 ^= self.0 >> 7;
         self.0 ^= self.0 << 17;
         self.0 % n
+    }
+}
+
+/// Random maps, unmaps, names (wide ones among them), releases, reclaims and
+/// moves of backings: with and without `VICTORY_MEM_NAME_COVER` and
+/// `VICTORY_MEM_TAKE_DENSE`, each release backs the same pages, and every page
+/// is last named in the same frame.
+#[test]
+fn p99_begin_answers_the_same_with_the_cover_and_the_dense_take() {
+    const N: u64 = 512;
+    let all = Range::new(BASE, N * PAGE);
+    for seed in 1..=6u64 {
+        let engines = [false, true].map(|on| {
+            let e = Engine::new(all);
+            e.pages.force_done_rule(4, true);
+            (on, e)
+        });
+        let mut rng = Rng(0x9e37_79b9_7f4a_7c15 ^ (seed << 20));
+        let (mut next, mut moves) = (0u32, 0);
+        for step in 0..600u32 {
+            let frame = 1 + step / 5;
+            let ops: Vec<_> = (0..rng.next(12))
+                .map(|_| (rng.next(3), rng.next(N), rng.next(N + 100) as u32))
+                .collect();
+            // Some reach past the window's end.
+            let named: Vec<Range> = (0..rng.next(20))
+                .map(|k| {
+                    let at = BASE + rng.next(N) * PAGE + rng.next(PAGE);
+                    let most = if k % 5 == 0 { N * PAGE } else { 3 * PAGE };
+                    Range::new(at, 1 + rng.next(most))
+                })
+                .collect();
+            let (reclaim, pick) = (step % 7 == 0, pg(rng.next(N + 100) as u32));
+            let got = engines.each_ref().map(|(on, e)| {
+                NAME_COVER.set(Some(*on));
+                crate::page::TAKE_DENSE.set(Some(*on));
+                for &(what, i, page) in &ops {
+                    let va = BASE + i * PAGE;
+                    if what == 0 {
+                        e.pages.unmap(va);
+                    } else {
+                        e.pages.map(va, pg(page));
+                    }
+                }
+                let plan = e.begin_submission(frame, &named);
+                NAME_COVER.set(None);
+                crate::page::TAKE_DENSE.set(None);
+                // Some in blocks past the dense tables' reach.
+                let back: Vec<_> = (plan.back.iter().zip(next..))
+                    .map(|(&p, k)| {
+                        let from = if k % 9 == 0 { 1 << 17 } else { 1 };
+                        let to = Backing {
+                            block: from + k / 64,
+                            page: k % 64,
+                        };
+                        (p, to)
+                    })
+                    .collect();
+                e.backed_many(&back);
+                let took = if reclaim {
+                    e.pages.clear_backing(&e.pages.cold(frame, 6, 40))
+                } else {
+                    Vec::new()
+                };
+                let moved = e.pages.backing(pick).is_some_and(|from| {
+                    let to = Backing {
+                        block: 1 << 15,
+                        page: step,
+                    };
+                    let done = e.pages.move_backings(&[(pick, from, to)])[0];
+                    if done {
+                        e.pages.end_move(&[from]);
+                    }
+                    done
+                });
+                let mut ages: Vec<_> = (e.pages.backed_snapshot().0.iter())
+                    .map(|&(p, age, ..)| (p, age))
+                    .collect();
+                ages.sort_unstable();
+                let binds = e.pages.take_binds();
+                (plan.back, plan.unmapped_named, took, moved, ages, binds)
+            });
+            next += got[0].0.len() as u32;
+            moves += u32::from(got[0].3);
+            assert_eq!(got[0], got[1], "seed {seed}, step {step}");
+        }
+        assert!(next > 300 && moves > 20, "{next} backed, {moves} moved");
+        let outside = engines.each_ref().map(|(_, e)| e.pages.counters().outside);
+        assert!(outside[0] == outside[1] && outside[0] > 0);
     }
 }
 
