@@ -130,6 +130,9 @@ Common switches:
 | `VICTORY_VK_SPARSE_SPARES=<blocks>` | Blocks of the sparse pool made ahead of need on a thread of their own (4; none from 85 % of the budget); `0`: each in the release that needs it |
 | `VICTORY_VK_ARM_HELP=0` | Only the `vk-arm` helper sets a release's write guards; the submit thread and the copy pool wait for it |
 | `VICTORY_VK_ARM_COALESCE=0` | Set the write guards of new pages 8 at a time in the order they were backed, not a run of up to 64 at once |
+| `VICTORY_VK_PREARM_DSTORAGE=0` | Set the write guards of streamed pages only when a release backs them, not on the DirectStorage worker that filled them. The `dstorage: last` line counts them (`ds_prearm=[...]`: `os` system calls, `skipped` views guarded already, `unbacked_faults` pages the game wrote before the card had them, `cooled` pages left out for that) |
+| `VICTORY_VK_PREARM_NEW_VIEW=0` | Do not guard a new view of such a page when it is mapped |
+| `VICTORY_MEM_PROTECT_CEILING=0` | Do not raise the threads that hold the memory engine's and the page table's locks (`VICTORY_LOCK_CEILING=0` turns off this and every other such raise) |
 | `VICTORY_VK_STAGE_CARVE=0` | A staging piece of its own for each run of bytes a release uploads |
 | `VICTORY_VK_STAGING_SPARE=0` | Make a staging slab only when an upload finds the others full |
 | `VICTORY_VK_STAGING_SPARE_ASIDE=0` | Make the spare staging slab on the submit watcher, from half a slab free, and not while the PC is short of memory |
