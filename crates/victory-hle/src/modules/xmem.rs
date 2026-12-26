@@ -1053,8 +1053,8 @@ struct Section(
     std::sync::OnceLock<usize>,
     CommittedBits,
     /// Pages of the section committed by a title view's mapping (`map`),
-    /// with `VICTORY_MAP_CUTS=1`.
-    Mutex<std::collections::HashSet<usize>>,
+    /// with [`map_cuts`].
+    CommittedBits,
     /// The vk memory engine's id of the section (`engine`; 0: never told it).
     std::sync::atomic::AtomicU32,
     /// Its place in the order sections were made (`trace`: the replay
@@ -1239,19 +1239,34 @@ impl std::ops::DerefMut for Changing {
     }
 }
 
-/// Fewer system calls a change of mapping (`VICTORY_MAP_CUTS=1`; off by
-/// default until measured): a view of section pages already committed is
-/// not committed again (the commit of a section made with `SEC_RESERVE`
-/// is the section's, seen through every view of it). Run 173: in the
-/// world each one-page call took 0.2-5 ms in the kernel, one title thread
-/// busy with nothing else for minutes, and one scatter call of 1,300
-/// pages took 7 s.
+/// Fewer system calls a change of mapping (`VICTORY_MAP_CUTS`, on; `=0`
+/// off): a view of section pages that a view has committed already is not
+/// committed again. Run 173: in the world each one-page call took 0.2-5 ms in
+/// the kernel, one title thread busy with nothing else for minutes, and one
+/// scatter call of 1,300 pages took 7 s. Run 2887 (`drive-heavy`, on): half
+/// the long frames, and none over 100 ms.
+///
+/// **A committed page stays committed** for as long as its bit
+/// (`Section`'s) lives:
+/// - The commit of a section made with `SEC_RESERVE` is the section's, seen
+///   through every view of it, and Windows has no way to take it back: a view's
+///   pages cannot be decommitted (`VirtualFree` refuses), and unmapping a view
+///   leaves the section's pages as they are. A title's `VirtualFree` is that
+///   same call. (`serial_a_section_page_stays_committed_whatever_its_views_do`.)
+/// - The section lives while any slice of it does. The bits are in the same
+///   `Section`, so freed pages (`XMemFreePhysicalPages`) take them along, and a
+///   new allocation has a new section and no bits.
+/// - A bit is set only after the commit of its page succeeded, under
+///   `PHYSICAL`'s lock, which every map holds.
+///
+/// A new view starts read-write whatever another view's protection is, as the
+/// left out commit would have made it.
 fn map_cuts() -> bool {
     match MAP_CUTS.load(Ordering::Relaxed) {
         1 => false,
         2 => true,
         _ => {
-            let on = std::env::var("VICTORY_MAP_CUTS").is_ok_and(|v| v.trim() == "1");
+            let on = std::env::var("VICTORY_MAP_CUTS").map_or(true, |v| v.trim() != "0");
             MAP_CUTS.store(if on { 2 } else { 1 }, Ordering::Relaxed);
             on
         }
@@ -1464,7 +1479,7 @@ pub extern "system" fn XMemAllocatePhysicalPages(
             handle,
             std::sync::OnceLock::new(),
             CommittedBits::new(sec_pages),
-            Mutex::default(),
+            CommittedBits::new(sec_pages),
             Default::default(),
             trace::next_ordinal(),
         ));
@@ -2455,14 +2470,11 @@ fn map_view(physical: &mut Physical, base: usize, len: usize, slice: Slice, fres
         );
         return false;
     }
-    // The section's pages this view shows; with `VICTORY_MAP_CUTS=1` not
-    // committed again once a view has committed them.
+    // The section's pages this view shows, not committed again once a view has
+    // committed them ([`map_cuts`]).
     let shown = slice.index..slice.index + len.div_ceil(PAGE);
     let cut = map_cuts();
-    let committed = cut && {
-        let done = slice.section.3.lock().unwrap_or_else(|e| e.into_inner());
-        shown.clone().all(|p| done.contains(&p))
-    };
+    let committed = cut && slice.section.3.all_set(shown.clone());
     if committed {
         super::dstorage::prof::add(Phase::MapCommitSkipped, std::time::Duration::ZERO, len);
     } else if !timed(Phase::MapCommit, len, || commit(base, len)) {
@@ -2470,8 +2482,7 @@ fn map_view(physical: &mut Physical, base: usize, len: usize, slice: Slice, fres
         unsafe { UnmapViewOfFile2(GetCurrentProcess(), view, MEM_PRESERVE_PLACEHOLDER) };
         return false;
     } else if cut {
-        let mut done = slice.section.3.lock().unwrap_or_else(|e| e.into_inner());
-        done.extend(shown);
+        slice.section.3.set_range(shown);
     }
     victory_mem::committed::note_committed(base as u64, len as u64, PAGE_READWRITE);
     super::dstorage::prof::add(Phase::MapKernel, kernel.elapsed(), len);
@@ -3540,6 +3551,84 @@ mod tests {
         }
         assert_eq!(XMemFreePhysicalPages(4, pages.as_ptr()), 1);
         MAP_CUTS.store(0, Ordering::Relaxed);
+    }
+
+    /// What [`map_cuts`] rests on, of Windows itself: a page of a
+    /// `SEC_RESERVE` section committed through one view is committed in every
+    /// other, before and after that view goes, read-write in a new one whatever
+    /// the protection of the old, and nothing decommits it.
+    #[test]
+    fn serial_a_section_page_stays_committed_whatever_its_views_do() {
+        use windows_sys::Win32::System::Memory::{
+            FILE_MAP_WRITE, MEM_DECOMMIT, MapViewOfFile, PAGE_READONLY, UnmapViewOfFile,
+            VirtualProtect,
+        };
+        // SAFETY: a section, its views and plain queries, all ours; bytes are
+        // touched only where the page was seen committed.
+        unsafe {
+            let section = CreateFileMappingW(
+                INVALID_HANDLE_VALUE,
+                std::ptr::null(),
+                PAGE_READWRITE | SEC_RESERVE,
+                0,
+                (4 * PAGE) as u32,
+                std::ptr::null(),
+            );
+            assert!(!section.is_null());
+            let view = || MapViewOfFile(section, FILE_MAP_WRITE, 0, 0, 0);
+            let at = |v: MEMORY_MAPPED_VIEW_ADDRESS, p: usize| v.Value.wrapping_byte_add(p * PAGE);
+            let state = |p: *mut c_void| query(p).host.State;
+            let (a, b) = (view(), view());
+            assert!(!a.Value.is_null() && !b.Value.is_null());
+            assert_eq!(state(at(b, 1)), MEM_RESERVE);
+            assert!(!VirtualAlloc(at(a, 1), PAGE, MEM_COMMIT, PAGE_READWRITE).is_null());
+            at(a, 1).cast::<u8>().write(7);
+            assert_eq!(state(at(b, 1)), MEM_COMMIT, "through the other view");
+            assert_eq!(state(at(b, 2)), MEM_RESERVE, "that page alone");
+            for v in [a, b] {
+                assert_eq!(VirtualFree(at(v, 1), PAGE, MEM_DECOMMIT), 0, "refused");
+            }
+            let mut old = 0;
+            assert_ne!(VirtualProtect(at(a, 1), PAGE, PAGE_READONLY, &mut old), 0);
+            assert_ne!(UnmapViewOfFile(a), 0);
+            assert_ne!(UnmapViewOfFile(b), 0);
+            // No view at all, then a new one.
+            let c = view();
+            assert_eq!(state(at(c, 1)), MEM_COMMIT);
+            assert_eq!(query(at(c, 1)).host.Protect, PAGE_READWRITE);
+            assert_eq!(at(c, 1).cast::<u8>().read(), 7);
+            at(c, 1).cast::<u8>().write(9);
+            assert_ne!(UnmapViewOfFile(c), 0);
+            CloseHandle(section);
+        }
+    }
+
+    /// Pages freed and allocated again are a new section's: committed anew.
+    #[test]
+    fn a_new_allocation_has_no_committed_pages() {
+        let committed = |p: usize| {
+            let slice = physical().pages.get(&p).cloned().unwrap();
+            slice.section.3.is_set(slice.index)
+        };
+        for _ in 0..2 {
+            let pages = allocate(2);
+            assert!(!committed(pages[0]) && !committed(pages[1]));
+            let at = XMemVirtualAlloc(
+                std::ptr::null_mut(),
+                2 * PAGE,
+                MEM_RESERVE | PAGES_64K,
+                0,
+                PAGE_READWRITE,
+            );
+            assert_eq!(XMemMapPhysicalPages(at, 1, pages.as_ptr()), at);
+            assert!(!committed(pages[1]), "not mapped, not committed");
+            // (Unless another test has the switch elsewhere just now.)
+            if map_cuts() {
+                assert!(committed(pages[0]));
+            }
+            assert_eq!(XMemMapPhysicalPages(at, 1, std::ptr::null()), at);
+            assert_eq!(XMemFreePhysicalPages(2, pages.as_ptr()), 1);
+        }
     }
 
     #[test]
