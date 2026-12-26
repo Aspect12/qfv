@@ -2230,17 +2230,7 @@ impl Engine {
         step(0);
         let (mut done, mut n_ops) = (0, 0);
         for some in ops.fresh.chunks(p99::ARM_CHUNK) {
-            let held = self.lock_protect_pages(some);
-            // A section dropped since has no backing any more, and its guards
-            // are forgotten under these shards: either before now (its pages
-            // are left out here) or after.
-            let mut live: Vec<PhysPage> = some.to_vec();
-            let mut backed = self.pages.backed_pages(some).into_iter();
-            live.retain(|_| backed.next() == Some(true));
-            let now = self.guards.arm_fresh(&live);
-            protector.protect_as(Vp::Arm, &now);
-            drop(held);
-            n_ops += now.len() as u64;
+            n_ops += self.arm_fresh_some(protector.as_ref(), some);
             done += some.len();
             step(done);
         }
@@ -2256,6 +2246,62 @@ impl Engine {
         crate::w28b::add(
             ops.on,
             crate::w28b::C_ARM_OS,
+            os_protects_now().saturating_sub(os0),
+        );
+    }
+
+    /// The guards and protects of the newly backed pages `some`, under their
+    /// own shards. How many ops that was.
+    fn arm_fresh_some(&self, protector: &dyn Protector, some: &[PhysPage]) -> u64 {
+        let held = self.lock_protect_pages(some);
+        // A section dropped since has no backing any more, and its guards
+        // are forgotten under these shards: either before now (its pages
+        // are left out here) or after.
+        let mut live: Vec<PhysPage> = some.to_vec();
+        let mut backed = self.pages.backed_pages(some).into_iter();
+        live.retain(|_| backed.next() == Some(true));
+        let now = self.guards.arm_fresh(&live);
+        protector.protect_as(Vp::Arm, &now);
+        drop(held);
+        now.len() as u64
+    }
+
+    /// A part of [`arm_protect`](Engine::arm_protect): the re-arms `rearm` of
+    /// [`ArmOps::ops`], then the pages `fresh` of [`ArmOps::fresh`]. Any
+    /// thread, and several parts at once: every op of an arm write-guards, a
+    /// page is in one of them, and each part holds only its own pages' shards.
+    pub fn arm_protect_part(
+        &self,
+        ops: &ArmOps,
+        rearm: std::ops::Range<usize>,
+        fresh: std::ops::Range<usize>,
+    ) {
+        let Some(protector) = self.protector.get() else {
+            return;
+        };
+        let t = std::time::Instant::now();
+        let os0 = os_protects_now();
+        if !rearm.is_empty() {
+            protector.protect_as(Vp::Arm, &ops.ops[rearm]);
+        }
+        let n_ops = if fresh.is_empty() {
+            0
+        } else {
+            self.arm_fresh_some(protector.as_ref(), &ops.fresh[fresh])
+        };
+        let ns = t.elapsed().as_nanos() as u64;
+        {
+            use crate::w23b::{A_OPS, A_VP_NS, ARM, add, side};
+            let k = &ARM[side(crate::w23b::on())];
+            add(k, A_VP_NS, ns);
+            add(k, A_OPS, n_ops);
+        }
+        use crate::w28b::{C_ARM_OPS, C_ARM_OS, C_ARM_VP_NS, add};
+        add(ops.on, C_ARM_OPS, n_ops);
+        add(ops.on, C_ARM_VP_NS, ns);
+        add(
+            ops.on,
+            C_ARM_OS,
             os_protects_now().saturating_sub(os0),
         );
     }

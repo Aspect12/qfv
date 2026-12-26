@@ -19,6 +19,7 @@
 //! 0 MiB of card memory; afterwards 950 binds take 6.0 ms against 23.1.
 
 pub(crate) mod arm_async;
+mod arm_work;
 pub mod bar;
 #[cfg(test)]
 mod bar_sparse_probe;

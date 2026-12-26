@@ -17,6 +17,10 @@
 //!   once its own protect is done
 //!   ([`Engine::arm_split_fresh`](super::Engine::arm_split_fresh)). A burst of
 //!   3,600 pages was 30 ms of protects before anything else of the release.
+//! - `VICTORY_VK_ARM_HELP`: who waits for a protect that `vk-arm` has not begun
+//!   does it, [`ARM_CHUNK_SHARED`] new pages at a time. The submitting thread
+//!   slept until `vk-arm` got a processor, and the pool that copies the new
+//!   pages went at the pace of the one thread that guards them.
 //! - `VICTORY_VK_REL_PAR_MIN_KB` (512; `0`: no floor): fewer bytes are hashed
 //!   on the submitting thread. Waking the pool cost more than it saved.
 //!
@@ -47,6 +51,16 @@ pub fn arm_fresh_async_on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     on(&ON, "VICTORY_VK_ARM_FRESH_ASYNC")
 }
+
+/// `VICTORY_VK_ARM_HELP` (default on).
+pub fn arm_help_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    on(&ON, "VICTORY_VK_ARM_HELP")
+}
+
+/// As [`ARM_CHUNK`], for the new pages of an arm that several threads share:
+/// a thread that copies pages waits for no more than this many.
+pub const ARM_CHUNK_SHARED: usize = 8;
 
 /// The most pages one call of the protector gets from an arm on the helper
 /// (under 64, a call holds only its own pages' protect shards).
