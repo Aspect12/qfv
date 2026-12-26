@@ -725,19 +725,32 @@ pub fn set_ring_ready_hook(f: fn() -> bool) {
     let _ = RING_READY_HOOK.set(f);
 }
 
-/// `VICTORY_VK_RING_OVERLAP` (default on; `=0` off): a release whose ring drain
+/// `VICTORY_VK_RING_OVERLAP=1` (default off): a release whose ring drain
 /// is still under way begins its memory half, and sends the ring's DMA between
 /// two steps of it, as soon as the drain is done. It waited for the drain
 /// first, up to 0.6 ms, with nothing done meanwhile. A drain that outlasts the
 /// memory half is the release hook's, as one that outlasted the wait was.
 ///
+/// Off since run 2900: the 1.7 ms a frame that it took off the wait came back as
+/// 1.3 ms in the memory half's `begin` (the ring is taken in there), and the DMA
+/// went out later, so that the batch waited for it in 42 % of the slow frames
+/// and not in 15 %.
+///
 /// Only with the ring's DMA on a queue and timeline of its own: there no value
 /// the memory half's binds take or wait for depends on when the DMA goes. The
 /// rest is as [`ring_early_on`] says of a DMA ahead of the memory half.
 pub fn ring_overlap_on() -> bool {
+    #[cfg(test)]
+    if FORCE_RING_OVERLAP.load(Ordering::Relaxed) {
+        return true;
+    }
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var("VICTORY_VK_RING_OVERLAP").map_or(true, |v| v.trim() != "0"))
+    *ON.get_or_init(|| std::env::var("VICTORY_VK_RING_OVERLAP").is_ok_and(|v| v.trim() == "1"))
 }
+
+/// Tests of the overlap.
+#[cfg(test)]
+static FORCE_RING_OVERLAP: AtomicBool = AtomicBool::new(false);
 
 /// Sets the [`RING_EARLY_HOOK`] (the first call wins).
 pub fn set_ring_early_hook(f: fn(usize) -> RingEarly) {
@@ -3486,11 +3499,11 @@ impl Shared {
     /// Stamps what the batches handed out may touch ([`stamps_after_on`]).
     fn pay_stamps(&self, st: &mut State, mem: &MemRelease) {
         let sent = [st.sent[0], st.sent[1]];
-        for o in st.owed.drain(..) {
+        for mut o in st.owed.drain(..) {
             #[cfg(test)]
             PAID.with_borrow_mut(|p| p.push((o.q, o.v, sent)));
             let lists: Vec<&Recorded> = o.lists.iter().map(Executable::rec).collect();
-            mem.stamp_batch(o.q, o.v, &o.own, &lists, sent);
+            mem.stamp_batch(o.q, o.v, &mut o.own, &lists, sent);
         }
     }
 
@@ -8395,6 +8408,7 @@ mod tests {
         set_ring_early_hook(early_from_test);
         set_ring_ready_hook(ready_from_test);
         FORCE_RING_TRANSFER.store(2, Ordering::Relaxed);
+        FORCE_RING_OVERLAP.store(true, Ordering::Relaxed);
         const LEN: u64 = 1 << 20;
         let host = vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT;
         let from = vk::BufferUsageFlags::TRANSFER_SRC;
@@ -8472,6 +8486,7 @@ mod tests {
         READY.set(None);
         EARLY.set(None);
         FORCE_RING_TRANSFER.store(0, Ordering::Relaxed);
+        FORCE_RING_OVERLAP.store(false, Ordering::Relaxed);
         r.end(dev);
         for b in [&src, &dst, &back] {
             dev.free(b);
@@ -8634,6 +8649,74 @@ mod tests {
         }
         FORCE_STAMPS_AFTER.store(0, Ordering::Relaxed);
         k.vvl_check().unwrap();
+    }
+
+    /// A pump of a graphics and a compute batch that name 250 pages each, all
+    /// over 3 GiB: the submitting thread's time in it with the stamps behind
+    /// each batch and behind both, taking turns. Release build,
+    /// `vk_gpu_p99_bench_stamps_after --ignored --nocapture`.
+    #[test]
+    #[ignore]
+    fn vk_gpu_p99_bench_stamps_after() {
+        use crate::mem::release::tests as rt;
+        let Some(k) = crate::testkit::Kit::for_test() else {
+            return;
+        };
+        let dev = &k.dev;
+        let none = &|_: vk::CommandBuffer| {};
+        let mr = rt::Rig::new(k, 79, rt::RING, false);
+        let mem = MemRelease::new(mr.engine.clone(), mr.staging.clone(), mr.pool.clone());
+        let r = rig_with(k, Some(mem), None);
+        let f = r.slab.take(0).unwrap();
+        for i in 0..500u64 {
+            mr.page_at(i * 90, i as u32, i as u8);
+        }
+        let named = |mut l: Recorded, from: u64| {
+            let pages = (from..500).step_by(2);
+            l.named = pages
+                .map(|i| victory_mem::Range::new(mr.va(i * 90), 64))
+                .collect();
+            l
+        };
+        let mut us = [Vec::new(), Vec::new()];
+        for round in 1..=600u64 {
+            let after = round % 2 == 0;
+            FORCE_STAMPS_AFTER.store(1 + u8::from(after), Ordering::Relaxed);
+            r.s.wait_title_fence(QueueKind::Compute, &f, round).unwrap();
+            let c = r.list_on(dev, QueueKind::Compute, vec![(None, vec![], none)]);
+            let ec =
+                r.s.submit(dev, QueueKind::Compute, vec![named(c, 1)], 0)
+                    .unwrap();
+            let g = r.list(dev, vec![(None, vec![], none)]);
+            let g = r.s.executable(named(g, 0), None);
+            let t = std::time::Instant::now();
+            let (_, sig) =
+                r.s.execute_batches_then_signal(
+                    dev,
+                    QueueKind::Graphics,
+                    vec![(g, round)],
+                    0,
+                    &[(f, round)],
+                )
+                .unwrap();
+            if round > 40 {
+                us[usize::from(after)].push(t.elapsed().as_secs_f64() * 1e6);
+            }
+            assert!(r.h.wait_epoch(ec, 5 * SECOND).unwrap());
+            assert!(r.h.wait_epoch(sig[0], 5 * SECOND).unwrap());
+        }
+        FORCE_STAMPS_AFTER.store(0, Ordering::Relaxed);
+        for (after, mut us) in us.into_iter().enumerate() {
+            us.sort_by(f64::total_cmp);
+            println!(
+                "bench a pump of two batches, stamps after both {}: p50 {:.0} us, p95 {:.0}",
+                after == 1,
+                us[us.len() / 2],
+                us[us.len() * 95 / 100]
+            );
+        }
+        r.end(dev);
+        mr.finish();
     }
 
     fn early_from_test(_: usize) -> RingEarly {

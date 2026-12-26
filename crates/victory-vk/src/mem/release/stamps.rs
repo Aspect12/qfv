@@ -8,12 +8,10 @@
 
 use victory_mem::{PAGE, Range};
 
-use super::{MemRelease, Prepared, coalesce_pool_ranges, lock_pool, stamp_unpinned};
+use super::{MemRelease, Prepared, lock_pool, stamp_unpinned};
 use crate::list::Recorded;
-use crate::mem::sparse::many::NameKind;
+use crate::mem::sparse::many::{Names, Spans, join};
 use crate::mem::sparse::{POOL_BASE, POOL_SIZE};
-
-type Spans = Vec<(u64, u64)>;
 
 /// The pool pages of `[off, off + len)`.
 fn pages(off: u64, len: u64) -> (u64, u64) {
@@ -37,7 +35,7 @@ pub(crate) fn own_spans(p: &Prepared) -> Spans {
     for of in read.chain(p.audit.iter().map(|a| &a.pages)) {
         out.extend(of.iter().map(|&(_, o)| pages(o, PAGE)));
     }
-    coalesce_pool_ranges(&mut out);
+    join(&mut out);
     out
 }
 
@@ -79,17 +77,17 @@ impl MemRelease {
         lists: &[&Recorded],
         sent: [u64; 2],
     ) {
-        let own = p.map(own_spans).unwrap_or_default();
-        self.stamp_batch(q, v, &own, lists, sent);
+        let mut own = p.map(own_spans).unwrap_or_default();
+        self.stamp_batch(q, v, &mut own, lists, sent);
     }
 
     /// [`stamp_given`](Self::stamp_given) with the prelude's part taken before
-    /// ([`own_spans`]).
+    /// ([`own_spans`]). `own` is left empty, or with anything.
     pub(crate) fn stamp_batch(
         &self,
         q: usize,
         v: u64,
-        own: &[(u64, u64)],
+        own: &mut Spans,
         lists: &[&Recorded],
         sent: [u64; 2],
     ) {
@@ -97,28 +95,25 @@ impl MemRelease {
             return;
         }
         std::thread_local! {
-            static SPANS: std::cell::RefCell<[Spans; 3]> = const {
-                std::cell::RefCell::new([const { Vec::new() }; 3])
-            };
+            static NAMES: std::cell::RefCell<Names> = std::cell::RefCell::default();
         }
-        SPANS.with_borrow_mut(|[weak, broad, exact]| {
-            for spans in [&mut *weak, &mut *broad, &mut *exact] {
-                spans.clear();
-            }
-            for l in lists.iter().filter(|_| q <= 1) {
-                title_spans(&l.named_weak, weak);
-                // A list with a broad name (`mem::sparse::strong`): all its
-                // names as broad, and those that are not as they are.
-                match &l.named_exact {
-                    Some(some) => {
-                        title_spans(&l.named, broad);
-                        title_spans(some, exact);
+        NAMES.with_borrow_mut(|names| {
+            names.clear();
+            if q <= 1 {
+                std::mem::swap(&mut names.own, own);
+                for l in lists {
+                    title_spans(&l.named_weak, &mut names.weak);
+                    // A list with a broad name (`mem::sparse::strong`): all its
+                    // names as broad, and those that are not as they are.
+                    match &l.named_exact {
+                        Some(some) => {
+                            title_spans(&l.named, &mut names.broad);
+                            title_spans(some, &mut names.exact);
+                        }
+                        None => title_spans(&l.named, &mut names.exact),
                     }
-                    None => title_spans(&l.named, exact),
                 }
-            }
-            for spans in [&mut *weak, &mut *broad, &mut *exact] {
-                coalesce_pool_ranges(spans);
+                names.finish();
             }
             let unpinned = self.engine.take_unpinned();
             let mut pool = lock_pool(&self.sparse);
@@ -127,14 +122,8 @@ impl MemRelease {
             if q > 1 {
                 return;
             }
-            pool.stamp_spans(NameKind::Exact, q, v, own);
-            // The weak names apart: they don't touch a frozen stamp
-            // (`mem::sparse::hold`). First, so that the strong ones inside
-            // them (most) find their chunks stamped.
-            pool.stamp_spans(NameKind::Weak, q, v, weak);
-            pool.stamp_spans(NameKind::Broad, q, v, broad);
-            pool.stamp_spans(NameKind::Exact, q, v, exact);
-            pool.log_names(q, v, exact);
+            pool.stamp_names(q, v, names);
+            pool.log_names(q, v, &names.exact);
         });
     }
 }

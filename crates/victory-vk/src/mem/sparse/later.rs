@@ -345,7 +345,7 @@ impl SparsePool {
         self.bound.set(off, None);
         if let Some(was) = was {
             let r = self.readers_at(off);
-            self.hold.frozen.entry(off).or_insert(r);
+            self.hold.frozen.or_insert(off, r);
             self.hold.keep(off, was);
         }
         let frame = self.hold.frame;

@@ -80,6 +80,9 @@ use victory_mem::{Backing, Bind, PAGE, Range};
 
 use super::{POOL_BASE, POOL_SIZE, PageMap, SparsePool};
 
+mod frozen;
+pub(super) use frozen::Frozen;
+
 /// Frames after which held binds whose readers are done go out alone.
 const HOLD_FRAMES: u32 = 8;
 /// Frames more that they wait for a release that sends no bind of its own (the
@@ -271,7 +274,7 @@ pub(super) struct Hold {
     srcs: PageMap<usize>,
     /// The readers of a page that the title can no longer reach, by pool
     /// offset. For pages with real backing on the card.
-    pub(super) frozen: BTreeMap<u64, Readers>,
+    pub(super) frozen: Frozen,
     /// The zero binds held, by pool offset.
     held: BTreeMap<u64, Held>,
     /// How many of them are in each [`NEAR`] bytes of the pool: a release asks
@@ -745,7 +748,7 @@ impl SparsePool {
                     if c.pinned {
                         r.all = self.hold.handed;
                     }
-                    self.hold.frozen.entry(off).or_insert(r).gone = true;
+                    self.hold.frozen.or_insert(off, r).gone = true;
                 }
             } else if !self.hold.held.contains_key(&off) {
                 // The backing that the card has there: reachable again.
@@ -784,7 +787,7 @@ impl SparsePool {
             }
             self.queue.before.remove(&off);
             let r = self.live_readers(off);
-            self.hold.frozen.entry(off).or_insert(r);
+            self.hold.frozen.or_insert(off, r);
             self.hold.put(off, was, frame);
             self.hold.fresh.push((off, was));
             stat(0, 1);

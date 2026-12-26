@@ -784,7 +784,7 @@ impl BindQueue {
         &mut self,
         bound: &Bound,
         remapped: &mut Vec<(u64, Backing)>,
-        frozen: &mut std::collections::BTreeMap<u64, hold::Readers>,
+        frozen: &mut hold::Frozen,
     ) -> (u64, bool) {
         let (mut dropped, mut remap) = (0, false);
         for (off, was) in std::mem::take(&mut self.before) {
@@ -1587,14 +1587,12 @@ impl SparsePool {
         if q > 1 || len == 0 || off >= BUFFER_SIZE {
             return;
         }
-        if !self.hold.frozen.is_empty() {
-            let end = off.saturating_add(len).min(BUFFER_SIZE);
-            for (_, r) in self.hold.frozen.range_mut(off / PAGE * PAGE..end) {
-                r.all[q] = r.all[q].max(v);
-                r.exact[q] = r.exact[q].max(v);
-            }
-        }
         let end = off.saturating_add(len).min(BUFFER_SIZE);
+        let pages = (off / PAGE * PAGE, end.next_multiple_of(PAGE));
+        self.hold.frozen.each_in(pages.0, pages.1, |r| {
+            r.all[q] = r.all[q].max(v);
+            r.exact[q] = r.exact[q].max(v);
+        });
         self.exact
             .stamp((off / PAGE) as usize, end.div_ceil(PAGE) as usize, q, v);
         self.stamp_weak(q, v, off, len);
@@ -1620,12 +1618,13 @@ impl SparsePool {
             return;
         }
         let end = off.saturating_add(len).min(BUFFER_SIZE);
-        for (_, r) in self.hold.frozen.range_mut(off / PAGE * PAGE..end) {
+        let pages = (off / PAGE * PAGE, end.next_multiple_of(PAGE));
+        self.hold.frozen.each_in(pages.0, pages.1, |r| {
             r.broad[q] = r.broad[q].max(v);
             if !r.gone {
                 r.all[q] = r.all[q].max(v);
             }
-        }
+        });
         if self.hold.broad.chunk_all.is_empty() {
             self.hold.broad = Stamps::new();
         }
