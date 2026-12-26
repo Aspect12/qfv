@@ -61,9 +61,10 @@ use crate::device::{Buf, Device};
 use crate::error::{Error, Result};
 use crate::list::Recorded;
 use crate::mem::sparse::{BindWhat, SparsePool};
-use crate::mem::staging::{Direction, StagingRing, Ticket};
+use crate::mem::staging::{StagingRing, Ticket};
 use crate::submit::Retire;
 
+mod carve;
 mod scan;
 mod shrink;
 mod slice;
@@ -2375,6 +2376,7 @@ fn epoch_text(e: Option<Option<GpuEpoch>>) -> String {
 struct Sink<'a> {
     dev: &'a Device,
     ring: &'a StagingRing,
+    carve: carve::Carve,
     copies: Vec<CopyOp>,
     tickets: Vec<Ticket>,
     overflow: Vec<Buf>,
@@ -2393,15 +2395,16 @@ impl Sink<'_> {
         if self.err.is_some() || len == 0 {
             return None;
         }
-        if let Ok(s) = self.ring.take(Direction::Up, len, ALIGN) {
-            self.tickets.push(s.ticket);
-            self.copies.push(CopyOp {
-                src: s.buffer,
-                src_offset: s.offset,
+        let took = self.carve.take(self.ring, len, budget, &mut self.tickets);
+        if let Some((ptr, src, src_offset)) = took {
+            let op = CopyOp {
+                src,
+                src_offset,
                 dst_offset: dst,
                 len,
-            });
-            return Some(s.ptr);
+            };
+            self.carve.push(&mut self.copies, op);
+            return Some(ptr);
         }
         let padded = len.next_multiple_of(ALIGN);
         let fits = matches!(self.spill, Some((i, used)) if used + padded <= self.overflow[i].size);
@@ -3081,6 +3084,7 @@ impl MemRelease {
         let mut sink = Sink {
             dev,
             ring: &self.staging,
+            carve: carve::Carve::new(carve::on()),
             copies: Vec::new(),
             tickets: Vec::new(),
             overflow: Vec::new(),

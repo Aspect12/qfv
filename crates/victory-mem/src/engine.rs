@@ -2299,11 +2299,7 @@ impl Engine {
         use crate::w28b::{C_ARM_OPS, C_ARM_OS, C_ARM_VP_NS, add};
         add(ops.on, C_ARM_OPS, n_ops);
         add(ops.on, C_ARM_VP_NS, ns);
-        add(
-            ops.on,
-            C_ARM_OS,
-            os_protects_now().saturating_sub(os0),
-        );
+        add(ops.on, C_ARM_OS, os_protects_now().saturating_sub(os0));
     }
 
     /// The final class's verifier (`VICTORY_VK_FINAL_CHECK=1`; the backend

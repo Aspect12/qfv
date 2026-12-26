@@ -362,6 +362,27 @@ fn trim_idle(
     out
 }
 
+/// `VICTORY_VK_STAGING_SPARE` (on; `=0` off): the watcher's
+/// [`StagingRing::recycle`] makes the up direction's next slab before the ones
+/// it has are full. A take that found them full made it itself: a 64 MiB
+/// `vkAllocateMemory` with the ring's lock held, in the release's memory half.
+fn spare_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("VICTORY_VK_STAGING_SPARE").map_or(true, |v| v.trim() != "0"))
+}
+
+/// Whether `slabs` (some in use) have less than half a slab free in all, and
+/// may grow: the bytes of the slab to make.
+fn wants_spare(slabs: &[Slab], grow: Grow) -> Option<u64> {
+    let free: u64 = slabs
+        .iter()
+        .map(|s| s.buf.size - if s.pending == 0 { 0 } else { s.used })
+        .sum();
+    (!slabs.is_empty() && free < grow.slab / 2)
+        .then(|| grow.next(slabs, grow.slab))
+        .flatten()
+}
+
 struct Piece {
     /// Index into `Inner::slabs`.
     dir: usize,
@@ -895,17 +916,52 @@ impl StagingRing {
         for (d, buf) in trimmed {
             TRIMMED[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             TRIMMED[1].fetch_add(buf.size, std::sync::atomic::Ordering::Relaxed);
-            super::hostmem::staging_slab(d, buf.size, false);
-            crate::vram::sys_freed(buf.memory);
-            super::hostmem::host_buf(buf.size, false);
-            super::hostmem::host_buf_site(buf.buffer, buf.size, None);
-            // SAFETY: ours; no piece of it is pending, so nothing the card
-            // still runs reads or writes it, and no holder has a pointer
-            // into it (`Staged` lives while its piece is pending).
-            unsafe {
-                self.device.destroy_buffer(buf.buffer, None);
-                self.device.free_memory(buf.memory, None);
-            }
+            self.free_slab(d, buf);
+        }
+        if spare_on() && !host_pressure() {
+            self.make_spare();
+        }
+    }
+
+    /// Makes the up direction's next slab if it will be wanted soon
+    /// ([`wants_spare`]), without the lock.
+    fn make_spare(&self) {
+        let d = dir_index(Direction::Up);
+        let grow = self.grow(Direction::Up);
+        let Some(size) = wants_spare(&self.lock().slabs[d], grow) else {
+            return;
+        };
+        // (A failure is the take's to meet and report.)
+        let Ok(buf) = self.make_slab(Direction::Up, size) else {
+            return;
+        };
+        let mut guard = self.lock();
+        // A take may have made one meanwhile: the cap still holds.
+        if wants_spare(&guard.slabs[d], grow).is_some() {
+            guard.slabs[d].push(Slab {
+                buf,
+                used: 0,
+                pending: 0,
+                last: std::time::Instant::now(),
+            });
+        } else {
+            drop(guard);
+            self.free_slab(d, buf);
+        }
+    }
+
+    /// Frees slab `buf` of direction `d` (0 up, 1 down), which holds no piece.
+    fn free_slab(&self, d: usize, buf: Buf) {
+        super::hostmem::staging_slab(d, buf.size, false);
+        crate::vram::sys_freed(buf.memory);
+        super::hostmem::host_buf(buf.size, false);
+        super::hostmem::host_buf_site(buf.buffer, buf.size, None);
+        // SAFETY: ours; no piece of it is pending, so nothing the card
+        // still runs reads or writes it, and no holder has a pointer
+        // into it (`Staged` lives while its piece is pending).
+        unsafe {
+            self.device.destroy_buffer(buf.buffer, None);
+            self.device.free_memory(buf.memory, None);
         }
     }
 
@@ -952,7 +1008,7 @@ mod tests {
 
     use super::{
         Buf, Direction, DownSizes, Grow, Slab, Staged, StagingRing, claim, down_sizes_from,
-        host_pressure, set_host_pressure, take_trim_report, trim_idle,
+        host_pressure, set_host_pressure, take_trim_report, trim_idle, wants_spare,
     };
     use crate::error::Error;
     use crate::testkit::Kit;
@@ -972,6 +1028,53 @@ mod tests {
             address: 0,
             size,
         })
+    }
+
+    /// The next slab is wanted while the ones there have under half a slab
+    /// free, never past the cap, and never for a ring nobody uses.
+    #[test]
+    fn vk_cpu_p99_a_spare_slab_is_wanted_only_when_the_others_fill() {
+        let grow = Grow {
+            slab: 64 * MIB,
+            cap: 192 * MIB,
+            max_n: 3,
+        };
+        let slab = |used: u64, pending: u32| Slab {
+            buf: fake(64 * MIB).unwrap(),
+            used: used * MIB,
+            pending,
+            last: std::time::Instant::now(),
+        };
+        assert_eq!(wants_spare(&[], grow), None);
+        assert_eq!(wants_spare(&[slab(30, 4)], grow), None);
+        assert_eq!(wants_spare(&[slab(40, 4)], grow), Some(64 * MIB));
+        // Full once, but nothing in it now: it starts again at its front.
+        assert_eq!(wants_spare(&[slab(64, 0)], grow), None);
+        assert_eq!(wants_spare(&[slab(60, 1), slab(0, 0)], grow), None);
+        let full = || slab(64, 1);
+        assert_eq!(wants_spare(&[full(), full()], grow), Some(64 * MIB));
+        assert_eq!(wants_spare(&[full(), full(), full()], grow), None);
+    }
+
+    /// `recycle` makes the spare on a ring that fills up, once, and the next
+    /// take uses it.
+    #[test]
+    fn vk_gpu_p99_recycle_makes_the_next_slab_ahead() {
+        let Some(k) = Kit::for_test() else { return };
+        let ring = StagingRing::new(&k.dev, MIB, 2).unwrap();
+        ring.recycle(e(0));
+        assert_eq!(ring.lock().slabs[0].len(), 0, "an unused ring stays empty");
+        let a = ring.take(Direction::Up, 900 << 10, 16).unwrap();
+        ring.recycle(e(0));
+        ring.recycle(e(0));
+        assert_eq!(ring.lock().slabs[0].len(), 2);
+        let b = ring.take(Direction::Up, 900 << 10, 16).unwrap();
+        assert_ne!(a.buffer, b.buffer);
+        ring.recycle(e(0));
+        assert_eq!(ring.lock().slabs[0].len(), 2, "at its cap");
+        ring.cancel(&[a.ticket, b.ticket]);
+        ring.destroy(&k.dev);
+        k.vvl_check().unwrap();
     }
 
     /// 12-17: the down direction's sizes: 16 MiB slabs and a 256 MiB cap by
