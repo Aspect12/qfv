@@ -7,6 +7,10 @@ All notable changes to QFV are documented in this file.
 - **Streaming VRAM budget no longer starves the title (`VICTORY_HOOK_VRAM_BUDGET`):** Unread memory that Windows leaves off the card counted as a shortage even with free VRAM beside it, which cut the streaming pool and kept it cut (pop-in, bare interiors, a mission scene that did not load). Only memory that really does not fit counts now, the cap always lets go once it fits, and it stays under half of the pool for five minutes at most.
 
 ### Frame pacing
+- **Sparse binds no longer hold the card behind copy-backs (`VICTORY_VK_BIND_LANE`):** they have a queue and a timeline of their own, so graphics waits for the bind that it needs and not for the copies queued before it.
+- **Pages that the game gave up are unbound later, and nothing waits for that (`VICTORY_VK_SPARSE_HOLD`):** these binds go out with one that is needed anyway, or alone after 8 frames.
+- **An unmapped page's readers end at the unmap (`VICTORY_VK_SPARSE_UNMAP_STAMP`):** mapping another page there no longer waits for the newest work on the card.
+- The slow-frame line also counts what the card's work waited for by name (`card_waits:`) and gives the longest sparse bind (`bind_land_max=`). The card timeline shows each bind's landing (`[bind]`) and names the wait behind a gap.
 - **The frame-rate limit holds the game's own thread (`VICTORY_PACE_TITLE`):** it used to sleep on the submit thread, and the next frame's lists and fence signals waited behind it.
 - **Memory reclaim no longer scans inside a frame:** the cold-page scan and the WDDM budget query run on a thread of their own (`VICTORY_VK_RECLAIM_ASYNC`), and empty blocks are freed without the pool's lock (`VICTORY_VK_SPARSE_FREE_UNLOCKED`).
 - **No reclaim loop from 95 % of the VRAM budget (`VICTORY_VK_SPARSE_CUSHION_HIGH`):** the sparse pool keeps its 128 MB reserve up to the budget itself, where it used to give it back to the driver and allocate it again.
@@ -20,6 +24,7 @@ All notable changes to QFV are documented in this file.
 - **Shorter guard re-arms:** re-armed hot runs are matched in one pass (`VICTORY_VK_UNKEPT_LINEAR`), and a release that backs new pages holds the protect locks for those pages only (`VICTORY_VK_ARM_SPLIT_BACKED`).
 - The slow-frame log line names the longest part of a release's memory work (`mem_top=`).
 - It also tells an acquire's and a present's wait for the swapchain's lock from the driver call (`acquire_ms=(lock=)`, `pres_lock_ms=`, `spare=`), and the ray-tracing line has the busiest frame's builds (`upkeep=`).
+- **Streamed texture levels no longer hold the graphics queue behind a copy-back (`VICTORY_VK_IMAGE_ITEM_GFX`):** their copies already ran on that queue, but waited for the last copy-back or sparse bind first, and everything after them waited too.
 
 All are on by default; `=0` turns each off. `VICTORY_VK_RECLAIM_SLICE_US` can limit the time a frame gives to taking cold pages (off).
 

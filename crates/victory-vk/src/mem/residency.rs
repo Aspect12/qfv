@@ -241,8 +241,9 @@ impl ItemRunner for SubmitHandle {
         &self,
         record: &mut dyn FnMut(&ash::Device, vk::CommandBuffer),
     ) -> Result<GpuEpoch> {
+        let queue = self.image_item_queue();
         let (ran_q, value, _full) =
-            SubmitHandle::run_item_ex(self, QueueKind::Transfer, GpuEpoch::default(), record)?;
+            SubmitHandle::run_item_ex(self, queue, GpuEpoch::default(), record)?;
         let mut own = GpuEpoch::default();
         own.0[ran_q as usize] = value;
         Ok(own)

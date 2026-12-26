@@ -91,11 +91,11 @@ pub(crate) enum MemMode<'a> {
     /// to the end of the pump.
     Lead(&'a [u64]),
     /// A follower: no memory half. Its first item waits on the lead's
-    /// binds' transfer value and on the lead's prelude (H17a: its own
+    /// binds' value and on the lead's prelude (H17a: its own
     /// prelude signal, or its first item's value as before).
     Follow {
         lead: Option<crate::submit::PrepPoint>,
-        binds: Option<u64>,
+        binds: Option<(u64, crate::list::card_gap::waits::Tag)>,
     },
 }
 

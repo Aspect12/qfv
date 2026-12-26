@@ -349,6 +349,8 @@ fn dump_timeline(b: &mut Books, d: &ash::Device) {
             name,
             detail: detail.join(" "),
             calls: s.calls,
+            waits: Vec::new(),
+            signal: None,
         });
     }
     let mut notes = String::new();
@@ -363,12 +365,17 @@ fn dump_timeline(b: &mut Books, d: &ash::Device) {
                 ahead: Some(sp.ahead),
                 sub: sp.sub.and_then(|(a, z)| Some((ticks(a)?, ticks(z)?))),
                 name: sp.kind.name().to_string(),
-                detail: format!(
-                    "{}:{:.2}",
-                    sp.kind.name(),
-                    (sp.end - sp.start) as f64 * period / 1e6
+                detail: sp.waits.iter().fold(
+                    format!(
+                        "{}:{:.2}",
+                        sp.kind.name(),
+                        (sp.end - sp.start) as f64 * period / 1e6
+                    ),
+                    |d, w| d + &format!(" waits={}@{}", w.tag.name(), w.value),
                 ),
                 calls: 0,
+                waits: sp.waits.clone(),
+                signal: sp.signal,
             });
         }
         for &(k, a, z) in &t.host {

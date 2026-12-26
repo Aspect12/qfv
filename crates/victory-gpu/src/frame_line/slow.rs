@@ -124,6 +124,8 @@ struct Peaks {
     /// `[ring_ww_wait, ring_sync, tex_walk]` (ns).
     hook: [u64; 3],
     sync_max_ns: u64,
+    /// What the batches waited for, unmet when they were handed out.
+    waits: cg::waits::FrameWaits,
     /// The memory half's phase with the longest single time.
     mem: (&'static str, u64),
 }
@@ -140,6 +142,7 @@ pub(crate) fn presented() {
         host: cg::take_frame_host(),
         hook: victory_vk::submit::take_hook_frame_max(),
         sync_max_ns: crate::vkq::TITLE_SIDE_NS[crate::vkq::TS_SYNC_MAX].swap(0, Relaxed),
+        waits: cg::waits::take_frame_waits(),
         mem: victory_vk::mem::release::take_frame_phase_max(),
     };
     let mut guard = STATE.lock().unwrap_or_else(|e| e.into_inner());
@@ -260,6 +263,7 @@ fn text(a: &Snap, b: &Snap, pk: &Peaks, ms: f64, mem: [u64; 4], n: [u64; 4]) -> 
          n2_wait_ms={:.1} acquire_ms={:.1} (lock={:.1}) spare={} skipped={} \
          | other: reclaim_ms={:.1}/{} pipe_on_frame_ms={:.1} evicted={} recreated={} \
          submit_pace_ms={:.1} \
+         | card_waits: {} \
          | draws={} not_ready={} \
          | mem: commit_mb={} avail_mb={} vram_mb={} shared_mb={} \
          | slow={} said={} left_out={} (host phases: name=count/sum_ms/max_ms)",
@@ -303,6 +307,7 @@ fn text(a: &Snap, b: &Snap, pk: &Peaks, ms: f64, mem: [u64; 4], n: [u64; 4]) -> 
         pc(P::PipeEvicted),
         pc(P::PipeRecreated),
         pm(P::SubmitPaceNs),
+        pk.waits.text(),
         b.draws.wrapping_sub(a.draws),
         b.not_ready.wrapping_sub(a.not_ready),
         mem[0],
@@ -363,6 +368,7 @@ mod tests {
             host,
             hook: [1_000_000, 2_000_000, 3_000_000],
             sync_max_ns: 0,
+            waits: Default::default(),
             mem: ("hash", 19_500_000),
         };
         let t = text(

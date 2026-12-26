@@ -34,6 +34,8 @@
 //! entry point is one relaxed atomic load first ([`active`] /
 //! [`stamping`]), and the extension is not enabled otherwise.
 
+pub mod waits;
+
 use ash::vk;
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU8, Ordering::Relaxed};
@@ -90,6 +92,9 @@ pub(crate) enum Kind {
     Clamp,
     /// A `run_item` item (copy-backs, residency, RT, value priming).
     Item,
+    /// The landing of a sparse bind: a timestamp behind it on the binds' own
+    /// queue (`Shared::bind_probe`).
+    Bind,
 }
 
 impl Kind {
@@ -101,6 +106,7 @@ impl Kind {
             Kind::Signal => "[signal]",
             Kind::Clamp => "[clamp]",
             Kind::Item => "[item]",
+            Kind::Bind => "[bind]",
         }
     }
 }
@@ -154,6 +160,10 @@ struct Span {
     /// Items in flight on the queue's timeline when it was recorded.
     ahead: u64,
     sub: Option<Sub>,
+    /// What it waited for ([`note_waits`]).
+    waits: Vec<waits::WaitOn>,
+    /// The timeline value its end is ([`note_signal`]).
+    signal: Option<(waits::Lane, u64)>,
 }
 
 /// A list segment's command buffer, registered at its release.
@@ -410,6 +420,8 @@ fn begin_slow(
         pair,
         ahead,
         sub: None,
+        waits: Vec::new(),
+        signal: None,
     });
     s.by_cb.insert(cb.as_raw(), i);
     Some(Tok(pair))
@@ -434,6 +446,35 @@ pub(crate) fn end(d: &ash::Device, cb: vk::CommandBuffer, tok: Option<Tok>) {
             pair * 2 + 1,
         )
     };
+}
+
+/// The timed command buffer `cb` waits for `w` ([`waits`]).
+pub(crate) fn note_waits(cb: vk::CommandBuffer, w: &[waits::WaitOn]) {
+    use vk::Handle;
+    if !active() {
+        return;
+    }
+    let mut s = state();
+    if let Some(&i) = s.by_cb.get(&cb.as_raw()) {
+        s.spans[i].waits = w.to_vec();
+    }
+}
+
+/// The end of the timed command buffer `cb` is `value` on `lane`.
+pub(crate) fn note_signal(cb: vk::CommandBuffer, lane: waits::Lane, value: u64) {
+    use vk::Handle;
+    if !active() {
+        return;
+    }
+    let mut s = state();
+    if let Some(&i) = s.by_cb.get(&cb.as_raw()) {
+        s.spans[i].signal = Some((lane, value));
+    }
+}
+
+/// Whether the slow-frame line keeps per-frame figures ([`set_frame_host`]).
+pub(crate) fn frame_on() -> bool {
+    FRAME_ON.load(Relaxed)
 }
 
 /// A list segment's command buffer goes to timeline `q` with `ahead` items
@@ -573,6 +614,8 @@ pub(crate) struct Read {
     pub(crate) end: u64,
     pub(crate) ahead: u64,
     pub(crate) sub: Option<Sub>,
+    pub(crate) waits: Vec<waits::WaitOn>,
+    pub(crate) signal: Option<(waits::Lane, u64)>,
 }
 
 /// What the window collected, for the dump.
@@ -621,6 +664,8 @@ pub(crate) fn take() -> Option<Taken> {
             end: t[1][0],
             ahead: sp.ahead,
             sub: sp.sub,
+            waits: sp.waits,
+            signal: sp.signal,
         });
     }
     s.by_cb.clear();
@@ -665,6 +710,9 @@ pub(crate) struct Item {
     pub(crate) detail: String,
     /// Marks in a list segment (0 for a span).
     pub(crate) calls: u32,
+    /// What it waited for, and the timeline value its end is ([`waits`]).
+    pub(crate) waits: Vec<waits::WaitOn>,
+    pub(crate) signal: Option<(waits::Lane, u64)>,
 }
 
 /// Gap classes.
@@ -729,6 +777,7 @@ pub(crate) fn summary(items: &[Item], host: &[(Host, u64, u64)], period_ns: f64,
         Kind::Signal,
         Kind::Clamp,
         Kind::Item,
+        Kind::Bind,
     ] {
         let v: Vec<&Item> = items.iter().filter(|i| i.kind == Some(k)).collect();
         if v.is_empty() {
@@ -763,7 +812,13 @@ pub(crate) fn summary(items: &[Item], host: &[(Host, u64, u64)], period_ns: f64,
         next: String,
         s: Split,
         top: String,
+        blame: String,
     }
+    let ends: waits::Ends = items
+        .iter()
+        .filter_map(|i| Some((i.signal?, i.end)))
+        .collect();
+    let mut by_wait: HashMap<String, (usize, f64)> = HashMap::new();
     let mut gaps: Vec<Gap> = Vec::new();
     let overlap = |a: u64, b: u64, kind_out: &mut HashMap<Host, f64>| -> Option<(Host, f64)> {
         let mut best: Option<(Host, f64)> = None;
@@ -844,7 +899,18 @@ pub(crate) fn summary(items: &[Item], host: &[(Host, u64, u64)], period_ns: f64,
                 e.0 += 1;
                 e.1 += len;
             }
+            let blame = match waits::blame(&it.waits, &ends, g0, g1) {
+                Some((t, true)) => t.name().to_string(),
+                Some((t, false)) => format!("{}?", t.name()),
+                None => "-".to_string(),
+            };
+            if s.waited > 0.0 && it.kind == Some(Kind::Prelude) {
+                let e = by_wait.entry(blame.clone()).or_default();
+                e.0 += 1;
+                e.1 += s.waited;
+            }
             gaps.push(Gap {
+                blame,
                 at: ms(g0 - t0),
                 len,
                 prev: prev_name.clone(),
@@ -941,10 +1007,17 @@ pub(crate) fn summary(items: &[Item], host: &[(Host, u64, u64)], period_ns: f64,
             "vk card gap attribution:   >=1 ms after {p:40} -> {n:40} {c:5}x {m:8.1} ms"
         );
     }
+    let mut bw: Vec<(String, (usize, f64))> = by_wait.into_iter().collect();
+    bw.sort_by(|a, b| b.1.1.total_cmp(&a.1.1));
+    for (n, (c, m)) in &bw {
+        tracing::info!(
+            "vk card gap attribution:   prelude waited for {n:24} {c:5}x {m:8.1} ms (?: its end is not on the timeline; -: no wait of ours was met in the gap)"
+        );
+    }
     gaps.sort_by(|a, b| b.len.total_cmp(&a.len));
     for g in gaps.iter().take(15) {
         tracing::info!(
-            "vk card gap attribution:   gap at {:9.2} ms {:7.2} ms  late {:6.2} call {:5.2} waited {:6.2} ?{:6.2}  {} -> {}  host {}",
+            "vk card gap attribution:   gap at {:9.2} ms {:7.2} ms  late {:6.2} call {:5.2} waited {:6.2} ?{:6.2}  {} -> {}  host {}  for {}",
             g.at,
             g.len,
             g.s.late,
@@ -953,7 +1026,8 @@ pub(crate) fn summary(items: &[Item], host: &[(Host, u64, u64)], period_ns: f64,
             g.s.unknown,
             g.prev,
             g.next,
-            g.top
+            g.top,
+            g.blame
         );
     }
 }
@@ -979,6 +1053,8 @@ mod tests {
             name: kind.map_or("list".into(), |k| k.name().into()),
             detail: String::new(),
             calls: 0,
+            waits: Vec::new(),
+            signal: None,
         }
     }
 

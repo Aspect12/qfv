@@ -1487,6 +1487,12 @@ struct State {
     /// timeline; every value up to it is in Vulkan's hands (or the FIFO).
     ring_tx: u64,
     ring_waited: [u64; 3],
+    /// The last value handed out on the binds' own timeline
+    /// (`Shared::bind_tl`; 0: none, or no such timeline).
+    bind_tx: u64,
+    /// The timeline window's `[bind]` timestamps ([`Shared::bind_probe`]),
+    /// each with the bind value that its pool may be used again after.
+    bind_probes: Vec<(u64, Scratch)>,
     /// Pump hold (`submit_hold`): the deadline of the hold in progress (no
     /// pump has run since it began; the watcher pumps only after it), and
     /// when the oldest flush job whose work it holds was pushed.
@@ -1521,6 +1527,16 @@ impl PrepPoint {
                 v: item0,
                 pre: false,
             },
+        }
+    }
+
+    /// Its timeline, as the wait tags name it.
+    fn lane(self) -> crate::list::card_gap::waits::Lane {
+        use crate::list::card_gap::waits::Lane;
+        if self.pre {
+            Lane::Prelude(self.q as u8)
+        } else {
+            Lane::Title(self.q as u8)
         }
     }
 }
@@ -1750,6 +1766,9 @@ struct Lane {
     /// H33: take `Device::ring_queue` (the ring DMA's own queue,
     /// `Queues::ring`).
     rq: bool,
+    /// Take `Device::bind_queue` (the sparse binds' own queue,
+    /// `Queues::binds`).
+    bq: bool,
     /// The queue's family (command buffers submitted there come from pools
     /// of it: `Shared::scratch_on`).
     family: u32,
@@ -1761,6 +1780,7 @@ struct LaneGuard<'a> {
     _cq: Option<MutexGuard<'a, ()>>,
     _tq: Option<MutexGuard<'a, ()>>,
     _rq: Option<MutexGuard<'a, ()>>,
+    _bq: Option<MutexGuard<'a, ()>>,
 }
 
 impl Scratch {
@@ -1878,7 +1898,12 @@ impl QsubJob {
     fn joins(prev: &QsubJob, next: &QsubJob) -> bool {
         match (prev, next) {
             (QsubJob::Submit { lane: a, .. }, QsubJob::Submit { lane: b, .. }) => {
-                a.queue == b.queue && a.gfx == b.gfx && a.tq == b.tq && a.cq == b.cq && a.rq == b.rq
+                a.queue == b.queue
+                    && a.gfx == b.gfx
+                    && a.tq == b.tq
+                    && a.cq == b.cq
+                    && a.rq == b.rq
+                    && a.bq == b.bq
             }
             _ => false,
         }
@@ -1922,6 +1947,10 @@ struct Shared {
     /// when it has its own queue (`Queues::ring`, [`Shared::ring_lane`]);
     /// `State::ring_tx` is then a value on it, not on the transfer timeline.
     ring_tl: Option<Timeline>,
+    /// The sparse binds' own timeline (`device::queues::bind_lane_on`), when
+    /// they have their own queue (`Queues::binds`). `State::bind_tx` is its last
+    /// value.
+    bind_tl: Option<Timeline>,
     /// Ranked `St` (T2.3 v2; see [`lock`]).
     st: crate::lockrank::Ranked<State>,
     cv: Condvar,
@@ -2327,6 +2356,7 @@ impl Shared {
             tq: shared,
             cq: false,
             rq: false,
+            bq: false,
             family: q.family,
         };
         if q.mode == crate::device::queues::Mode::Legacy {
@@ -2353,6 +2383,7 @@ impl Shared {
                 tq: false,
                 cq: true,
                 rq: false,
+                bq: false,
                 family: q.compute_family,
             };
         }
@@ -2363,6 +2394,7 @@ impl Shared {
                 tq: true,
                 cq: false,
                 rq: false,
+                bq: false,
                 family: q.transfer_family,
             };
         }
@@ -2379,8 +2411,162 @@ impl Shared {
             tq: false,
             cq: false,
             rq: true,
+            bq: false,
             family: self.queues.transfer_family,
         })
+    }
+
+    /// The binds' own queue and timeline (`queues::bind_lane_on`), when the
+    /// submitter keeps the timeline.
+    fn bind_lane(&self) -> Option<(Lane, &Timeline)> {
+        let lane = Lane {
+            queue: self.queues.binds?,
+            gfx: false,
+            tq: false,
+            cq: false,
+            rq: false,
+            bq: true,
+            family: self.queues.family,
+        };
+        Some((lane, self.bind_tl.as_ref()?))
+    }
+
+    /// The semaphore that the sparse binds signal.
+    fn bind_sem(&self) -> vk::Semaphore {
+        self.bind_tl
+            .as_ref()
+            .unwrap_or(&self.tl[crate::submit_core::TRANSFER])
+            .semaphore
+    }
+
+    /// The bind value the card has reached (the transfer timeline's without
+    /// a timeline of their own), read now; the landing times are noted.
+    fn binds_done(&self) -> u64 {
+        let done = match &self.bind_tl {
+            Some(t) => t.completed(&self.dev).unwrap_or(0),
+            None => self.done[crate::submit_core::TRANSFER].load(Ordering::Acquire),
+        };
+        crate::list::card_gap::waits::bind_landed(done);
+        done
+    }
+
+    /// The slot of the next bind flush: its value, what is before it, and
+    /// its readers (`given`: what Vulkan has on each title timeline).
+    fn bind_slot(&self, core: &mut Core, bind_tx: &mut u64, given: [u64; 3]) -> TransferSlot {
+        let readers = [
+            (self.tl[0].semaphore, given[0]),
+            (self.tl[1].semaphore, given[1]),
+        ];
+        let transfer = self.tl[crate::submit_core::TRANSFER].semaphore;
+        match self.bind_lane() {
+            Some((lane, tl)) => {
+                let prev = *bind_tx;
+                *bind_tx += 1;
+                TransferSlot {
+                    queue: lane.queue,
+                    semaphore: tl.semaphore,
+                    value: *bind_tx,
+                    prev,
+                    readers,
+                    done: self.done_now(),
+                    items: Some(transfer),
+                }
+            }
+            None => {
+                let t = core.transfer_value();
+                TransferSlot {
+                    queue: self.queues.transfer,
+                    semaphore: transfer,
+                    value: t.value,
+                    prev: t.prev,
+                    readers,
+                    done: self.done_now(),
+                    items: None,
+                }
+            }
+        }
+    }
+
+    /// While the card timeline's window is open: a timestamp on the binds'
+    /// queue behind bind value `v`, so that its landing is on the timeline.
+    /// It signals the next bind value, which the next bind waits for (no
+    /// batch does).
+    fn bind_probe(
+        &self,
+        bind_tx: &mut u64,
+        probes: &mut Vec<(u64, Scratch)>,
+        v: u64,
+    ) -> Result<()> {
+        use crate::list::card_gap as cg;
+        if !probes.is_empty() {
+            let done = self.binds_done();
+            let mut free = lock(&self.scratch);
+            let (landed, left): (Vec<_>, Vec<_>) = std::mem::take(probes)
+                .into_iter()
+                .partition(|p| p.0 <= done);
+            free.extend(landed.into_iter().map(|p| p.1));
+            *probes = left;
+        }
+        let Some((lane, tl)) = self.bind_lane().filter(|_| cg::active()) else {
+            return Ok(());
+        };
+        debug_assert_eq!(v, *bind_tx, "right behind its bind");
+        let d = &self.dev.device;
+        let mut sc = self.scratch_on(lane.family)?;
+        let cb = sc.next(d)?;
+        let span = cg::begin(
+            d,
+            cb,
+            lane.family,
+            cg::Kind::Bind,
+            crate::submit_core::TRANSFER,
+            0,
+        );
+        cg::end(d, cb, span);
+        end(d, cb)?;
+        cg::note_signal(cb, cg::waits::Lane::Bind, v);
+        *bind_tx += 1;
+        let info = QsubInfo {
+            waits: vec![sem(tl.semaphore, v)],
+            cbs: vec![vk::CommandBufferSubmitInfo::default().command_buffer(cb)],
+            signals: vec![sem(tl.semaphore, *bind_tx)],
+        };
+        self.submit_or_queue(lane, vec![info], "vkQueueSubmit2 (bind probe)", false)?;
+        probes.push((*bind_tx, sc));
+        Ok(())
+    }
+
+    /// Notes what the prelude `pre` waits for (the timeline's window), and
+    /// counts the waits not met yet (the slow-frame line).
+    fn note_batch_waits(
+        &self,
+        pre: vk::CommandBuffer,
+        waits: &[crate::list::card_gap::waits::WaitOn],
+    ) {
+        use crate::list::card_gap as cg;
+        use cg::waits::Lane as L;
+        cg::note_waits(pre, waits);
+        if !cg::frame_on() {
+            return;
+        }
+        for w in waits {
+            let t = match w.lane {
+                L::Title(q) => {
+                    if self.done[usize::from(q)].load(Ordering::Acquire) >= w.value {
+                        continue;
+                    }
+                    Some(&self.tl[usize::from(q)])
+                }
+                L::Prelude(q) => Some(&self.pre_tl[usize::from(q)]),
+                L::Ring => self.ring_tl.as_ref(),
+                L::Bind => self.bind_tl.as_ref(),
+                // Its timeline is the decoder's: counted when it is waited on.
+                L::Decode => None,
+            };
+            if t.is_none_or(|t| t.completed(&self.dev).is_ok_and(|v| v < w.value)) {
+                cg::waits::note_unmet(w);
+            }
+        }
     }
 
     /// Takes `l`'s locks (`gfx_queue` first: the lock order; then the
@@ -2390,7 +2576,14 @@ impl Shared {
         let _cq = l.cq.then(|| lock(&self.dev.compute_queue));
         let _tq = l.tq.then(|| lock(&self.dev.transfer_queue));
         let _rq = l.rq.then(|| lock(&self.dev.ring_queue));
-        LaneGuard { _gq, _cq, _tq, _rq }
+        let _bq = l.bq.then(|| lock(&self.dev.bind_queue));
+        LaneGuard {
+            _gq,
+            _cq,
+            _tq,
+            _rq,
+            _bq,
+        }
     }
 
     /// The locks around a present on the graphics queue: `gfx_queue`, and
@@ -2406,6 +2599,7 @@ impl Shared {
             _cq: None,
             _tq,
             _rq: None,
+            _bq: None,
         }
     }
 
@@ -2834,6 +3028,14 @@ impl Shared {
         }
         crate::list::card_gap::end(d, cb, span);
         end(d, cb)?;
+        {
+            use crate::list::card_gap::{note_signal, waits::Lane as L};
+            match ring_lane {
+                Some(_) => note_signal(cb, L::Ring, ring_prev + 1),
+                // `core.transfer_value()` below: the next one.
+                None => note_signal(cb, L::Title(2), core.reserved(TRANSFER) + 1),
+            }
+        }
         // H33: the ring lane, behind the previous ring DMA only.
         if let (Some(lane), Some(rt)) = (ring_lane, self.ring_tl.as_ref()) {
             let value = ring_prev + 1;
@@ -3139,7 +3341,14 @@ impl Shared {
                     Some(m) if bi == m.lead => MemMode::Lead(&m.lists),
                     Some(m) if bi > m.lead => MemMode::Follow {
                         lead: lead.as_ref().and_then(|l| l.1),
-                        binds: lead.as_ref().and_then(|l| l.0.binds_at),
+                        binds: lead.as_ref().and_then(|l| {
+                            use crate::list::card_gap::waits::Tag;
+                            let v = l.0.binds_at?;
+                            Some(match l.0.binds_sent {
+                                Some((s, what)) if s == v => (v, Tag::bind(what)),
+                                _ => (v, Tag::SparseHeld),
+                            })
+                        }),
                     },
                     _ => MemMode::PerBatch,
                 };
@@ -3207,6 +3416,19 @@ impl Shared {
         }
     }
 
+    /// [`given`] for bind value `v`.
+    fn given_bind(&self, st: &State, v: u64) {
+        if self.bind_tl.is_some() {
+            debug_assert!(
+                v <= st.bind_tx,
+                "a wait on bind value {v}, beyond what Vulkan has there ({})",
+                st.bind_tx
+            );
+        } else {
+            given(st, crate::submit_core::TRANSFER, v);
+        }
+    }
+
     /// The semaphore a [`PrepPoint`] is on (H17a).
     fn point_sem(&self, p: PrepPoint) -> vk::Semaphore {
         if p.pre {
@@ -3240,6 +3462,7 @@ impl Shared {
         Option<(Prepared, Option<PrepPoint>)>,
     )> {
         use crate::list::card_gap as cg;
+        use cg::waits::Lane as L;
         use vk::AccessFlags2 as A;
         use vk::PipelineStageFlags2 as S;
         let t_release = std::time::Instant::now();
@@ -3316,6 +3539,8 @@ impl Shared {
                 lists,
                 sent,
                 ring_tx,
+                bind_tx,
+                bind_probes,
                 ..
             } = &mut *st;
             debug_assert!(
@@ -3323,12 +3548,6 @@ impl Shared {
                 "this batch is not given to Vulkan yet"
             );
             let refs: Vec<&Recorded> = mem_lists.iter().map(|id| lists[id].rec.rec()).collect();
-            let sems = [
-                self.tl[0].semaphore,
-                self.tl[1].semaphore,
-                self.tl[2].semaphore,
-            ];
-            let transfer = self.queues.transfer;
             // H24 Cut 1: the ring's write-watch drain starts now, on the
             // glue's helper, beside the memory half below (only when this
             // release syncs the ring; told either way). H26: unless one
@@ -3347,6 +3566,12 @@ impl Shared {
             // behind every submission `given` counts (FIFO order is the
             // drain's guarantee), and `vkQueueBindSparse` runs there.
             let qbinds = self.qsub_binds();
+            mem.note_lanes(crate::mem::sparse::hold::Lanes {
+                done: self.done_now(),
+                items: given[2],
+                items_done: self.done[2].load(Ordering::Acquire),
+                binds_done: self.binds_done(),
+            });
             let mut reserve = || {
                 // H24: the bind goes to the transfer queue directly, waiting
                 // on `given` and the transfer timeline's previous value:
@@ -3357,16 +3582,7 @@ impl Shared {
                     self.qsub_drain_bind();
                 }
                 // What Vulkan has (never this batch: it waits on the bind).
-                let readers = given;
-                let t = core.transfer_value();
-                TransferSlot {
-                    queue: transfer,
-                    semaphore: sems[2],
-                    value: t.value,
-                    prev: t.prev,
-                    readers: [(sems[0], readers[0]), (sems[1], readers[1])],
-                    done: self.done_now(),
-                }
+                self.bind_slot(core, bind_tx, given)
             };
             // H29: a remap's bind after this release's ring DMA, while the
             // card has work to drain (`bind_after_dma_on`).
@@ -3387,9 +3603,12 @@ impl Shared {
             p.skip_ring_sync = skip_ring;
             p.queue_idx = qi as u8;
             p.ring_transfer = ring_on_copy_lane(dev);
-            if let Some(v) = p.binds_at {
+            if let Some((v, _)) = p.binds_sent {
                 // The bind went to Vulkan inside `before`.
-                sent[2] = v;
+                if self.bind_tl.is_none() {
+                    sent[2] = v;
+                }
+                self.bind_probe(bind_tx, bind_probes, v)?;
             }
             mem.record(d, pre, &p);
             if dump {
@@ -3434,7 +3653,7 @@ impl Shared {
             // H29: the remap binds `before` left queued, now behind the ring
             // DMA on the transfer timeline and ahead of this batch (its waits
             // are built below from `binds_at`).
-            {
+            let deferred = {
                 let given = *sent;
                 let mut reserve = || {
                     // As above: every queued submission first (the ring DMA
@@ -3444,16 +3663,9 @@ impl Shared {
                     if !qbinds {
                         self.qsub_drain_bind();
                     }
-                    let t = core.transfer_value();
-                    TransferSlot {
-                        queue: transfer,
-                        semaphore: sems[2],
-                        value: t.value,
-                        prev: t.prev,
-                        readers: [(sems[0], given[0]), (sems[1], given[1])],
-                        done: self.done_now(),
-                    }
+                    self.bind_slot(core, bind_tx, given)
                 };
+                let before = p.binds_sent;
                 let r = if qbinds {
                     crate::mem::sparse::with_bind_outbox(|| {
                         mem.flush_deferred(dev, &mut p, &mut reserve)
@@ -3464,9 +3676,13 @@ impl Shared {
                 let posted = self.post_binds();
                 r?;
                 posted?;
-            }
-            if let Some(v) = p.binds_at {
-                sent[2] = sent[2].max(v);
+                p.binds_sent != before
+            };
+            if let Some((v, _)) = p.binds_sent.filter(|_| deferred) {
+                if self.bind_tl.is_none() {
+                    sent[2] = sent[2].max(v);
+                }
+                self.bind_probe(bind_tx, bind_probes, v)?;
             }
             SUBMIT_SUB_NS[0].fetch_add(t_hook.elapsed().as_nanos() as u64, Ordering::Relaxed);
             crate::pace::add_since(crate::pace::P::ReleaseHookNs, t_hook);
@@ -3611,21 +3827,33 @@ impl Shared {
         let mut waits = Vec::with_capacity(b.items.len());
         let mut cbs = Vec::with_capacity(b.items.len());
         let mut signals = Vec::with_capacity(b.items.len());
+        // The first item's waits by name (`card_gap::waits`).
+        let mut tags: Vec<cg::waits::WaitOn> = Vec::new();
+        let mut tag = |lane: cg::waits::Lane, value: u64, tag: cg::waits::Tag| {
+            tags.push(cg::waits::WaitOn { lane, value, tag });
+        };
+        // A wait on bind value `v`; `of`: the release that waits for it.
+        let bind_tag = |v: u64, of: Option<&Prepared>| match of.and_then(|p| p.binds_sent) {
+            Some((s, what)) if s == v => cg::waits::Tag::bind(what),
+            _ => cg::waits::Tag::SparseHeld,
+        };
         for (i, p) in b.items.iter().enumerate() {
             let mut w = Vec::new();
             if i == 0 {
                 if let Some(v) = binds_at {
-                    given(st, 2, v);
-                    w.push(sem(self.tl[2].semaphore, v));
+                    self.given_bind(st, v);
+                    w.push(sem(self.bind_sem(), v));
+                    tag(L::Bind, v, bind_tag(v, prepared.as_ref()));
                 }
                 // A follower of a merged pump: behind the lead's binds (its
                 // lists use the pages they bound) and, on another queue,
                 // behind the lead's prelude (its pushes, fills, uploads and
                 // card-base reads), whatever `prep_wait` says.
                 if let MemMode::Follow { lead, binds } = mode {
-                    if let Some(v) = binds {
-                        given(st, 2, v);
-                        w.push(sem(self.tl[2].semaphore, v));
+                    if let Some((v, t)) = binds {
+                        self.given_bind(st, v);
+                        w.push(sem(self.bind_sem(), v));
+                        tag(L::Bind, v, t);
                     }
                     if let Some(pt) = lead
                         && st.prep_need(qi, pt)
@@ -3634,10 +3862,12 @@ impl Shared {
                         PREP_WAIT_DIAG[qi][pt.q].fetch_add(1, Ordering::Relaxed);
                         PRELUDE_SIG_DIAG[1].fetch_add(u64::from(pt.pre), Ordering::Relaxed);
                         w.push(sem(self.point_sem(pt), pt.v));
+                        tag(pt.lane(), pt.v, cg::waits::Tag::queue(pt.q));
                     }
                 }
                 if let Some((s, v)) = decoded_wait {
                     w.push(sem(s, v));
+                    tag(L::Decode, v, cg::waits::Tag::BcpackDecode);
                 }
                 // H18a: behind the last ring DMA on the copy lane (this
                 // release's, or another queue's since this queue last
@@ -3648,6 +3878,11 @@ impl Shared {
                         RING_TX_DIAG[2].fetch_add(1, Ordering::Relaxed);
                     }
                     st.ring_waited[qi] = v;
+                    let ring = match &self.ring_tl {
+                        Some(_) => L::Ring,
+                        None => L::Title(2),
+                    };
+                    tag(ring, v, cg::waits::Tag::RingDma);
                     // H33: on the ring lane's own timeline (every value up to
                     // `ring_tx` was handed in order), else the transfer one.
                     match &self.ring_tl {
@@ -3668,8 +3903,12 @@ impl Shared {
                             PREP_WAIT_DIAG[qi][q].fetch_add(1, Ordering::Relaxed);
                             PRELUDE_SIG_DIAG[1].fetch_add(u64::from(pt.pre), Ordering::Relaxed);
                             w.push(sem(self.point_sem(pt), pt.v));
+                            tag(pt.lane(), pt.v, cg::waits::Tag::queue(q));
                         }
                     }
+                }
+                if let Some((q, v)) = p.wait {
+                    tag(L::Title(q as u8), v, cg::waits::Tag::queue(q));
                 }
             }
             if let Some((q, v)) = p.wait {
@@ -3729,6 +3968,10 @@ impl Shared {
             waits.push(w);
             cbs.push(c);
             signals.push(s);
+        }
+        self.note_batch_waits(pre, &tags);
+        if let Some(v) = pre_v {
+            cg::note_signal(pre, L::Prelude(qi as u8), v);
         }
         // vk-submit-gpu-bubble (12-10): the infos. With `VICTORY_VK_MERGE_INFOS=1`
         // (on by default, see `merge_infos`) a run of items shares one `VkSubmitInfo2` that
@@ -4154,6 +4397,8 @@ fn watch(sh: Arc<Shared>) {
                 continue;
             }
         };
+        // The binds' landing times.
+        let _ = sh.binds_done();
         sh.fire_waiters();
         if let Some(b) = &sh.busy {
             b.harvest(&done.0);
@@ -4361,6 +4606,20 @@ impl Submitter {
         } else {
             None
         };
+        // The sparse binds' own timeline, with their own queue.
+        let bind_tl = if dev.queues.binds.is_some() {
+            match Timeline::new(&dev) {
+                Ok(t) => Some(t),
+                Err(e) => {
+                    for t in tl.into_iter().chain(pre_tl).chain(ring_tl) {
+                        t.destroy(&dev);
+                    }
+                    return Err(e);
+                }
+            }
+        } else {
+            None
+        };
         // H28: the card timeline's clock, when a timeline is asked for.
         crate::list::card_gap::init(&dev);
         let busy = crate::submit_busy::Stamps::new(&dev);
@@ -4370,6 +4629,7 @@ impl Submitter {
             tl,
             pre_tl,
             ring_tl,
+            bind_tl,
             st: crate::lockrank::Ranked::new(crate::lockrank::Rank::St, State::default()),
             cv: Condvar::new(),
             retire: Retire::new(),
@@ -5174,9 +5434,15 @@ impl Submitter {
     pub fn destroy(mut self, dev: &Device) {
         self.stop_watcher();
         let sh = &self.sh;
-        let (handed, pre_sent, ring_tx) = {
-            let st = lock(&sh.st);
-            (st.core.handed(), st.pre_sent, st.ring_tx)
+        let (handed, pre_sent, ring_tx, bind_tx, probes) = {
+            let mut st = lock(&sh.st);
+            (
+                st.core.handed(),
+                st.pre_sent,
+                st.ring_tx,
+                st.bind_tx,
+                std::mem::take(&mut st.bind_probes),
+            )
         };
         for (t, v) in sh.tl.iter().zip(handed) {
             let _ = t.wait(dev, v, 10_000_000_000);
@@ -5188,6 +5454,10 @@ impl Submitter {
         if let Some(t) = &sh.ring_tl {
             let _ = t.wait(dev, ring_tx, 10_000_000_000);
         }
+        if let Some(t) = &sh.bind_tl {
+            let _ = t.wait(dev, bind_tx, 10_000_000_000);
+        }
+        lock(&sh.scratch).extend(probes.into_iter().map(|p| p.1));
         let dead = {
             let mut st = lock(&sh.st);
             st.core.clear();
@@ -5209,7 +5479,8 @@ impl Submitter {
                 unsafe { dev.device.destroy_command_pool(*pool, None) };
             }
         }
-        for t in sh.tl.iter().chain(&sh.pre_tl).chain(&sh.ring_tl) {
+        let own = sh.ring_tl.iter().chain(&sh.bind_tl);
+        for t in sh.tl.iter().chain(&sh.pre_tl).chain(own) {
             // SAFETY: ours; idle.
             unsafe { dev.device.destroy_semaphore(t.semaphore, None) };
         }
@@ -5315,6 +5586,37 @@ impl SubmitHandle {
         self.run_item_on(queue, false, after, record)
     }
 
+    /// The timeline for an item that writes images nothing uses yet
+    /// (`mem::residency`: a streamed texture's new levels) and needs no other
+    /// work done first.
+    ///
+    /// `VICTORY_VK_IMAGE_ITEM_GFX` (on by default; `=0` / `off`: the transfer
+    /// timeline, as before). An image copy cannot run on the copy lane
+    /// ([`Shared::lane`]), so on the transfer timeline it goes to the
+    /// *graphics queue*, and waits there for the transfer value before it
+    /// (L2): often a copy-back that waits for graphics itself, or a bind.
+    /// Every batch behind it on that queue waits too, whatever it needs
+    /// (run 2880: `[item]` up to 13 ms before a prelude submitted long
+    /// before). On the graphics timeline the item runs on the same queue in
+    /// the same order, with nothing to wait for.
+    pub(crate) fn image_item_queue(&self) -> QueueKind {
+        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        let on = *ON.get_or_init(|| {
+            !matches!(
+                std::env::var("VICTORY_VK_IMAGE_ITEM_GFX")
+                    .as_deref()
+                    .map(str::trim),
+                Ok("0") | Ok("off")
+            )
+        });
+        let same = self.sh.queue(crate::submit_core::TRANSFER) == self.sh.queues.graphics;
+        if on && same {
+            QueueKind::Graphics
+        } else {
+            QueueKind::Transfer
+        }
+    }
+
     /// Wave 10D: [`run_item_ex`](Self::run_item_ex) for an item that only
     /// copies buffers made shareable with the copy lane (the sparse pool,
     /// the staging slabs) with TRANSFER / HOST / ALL_COMMANDS stages in its
@@ -5395,6 +5697,23 @@ impl SubmitHandle {
             waits.push(sem(rt.semaphore, st.ring_tx));
             RING_TX_DIAG[5].fetch_add(1, Ordering::Relaxed);
         }
+        // A copy-back copies pool pages that earlier binds put there, and used
+        // to follow them on the transfer timeline (L2). So does an item that
+        // asked for that timeline's work. No other item touches the pool: it
+        // must not wait for a bind, least of all on the graphics queue, where
+        // everything behind it would wait too. No cycle: a bind waits only for
+        // items handed out before it.
+        if let Some(bt) = &sh.bind_tl
+            && (copy_ok || after.0[crate::submit_core::TRANSFER] > 0)
+            && st.bind_tx > 0
+        {
+            waits.push(sem(bt.semaphore, st.bind_tx));
+        }
+        crate::list::card_gap::note_signal(
+            cb,
+            crate::list::card_gap::waits::Lane::Title(qi as u8),
+            value,
+        );
         debug_assert_eq!(lane.queue, sh.lane(qi, copy_ok).queue);
         if fifo {
             // As the ring DMA (`submit_or_queue`): every wait names a value
@@ -5548,6 +5867,7 @@ impl SubmitHandle {
         let _cq = lock(&self.sh.dev.compute_queue);
         let _tq = lock(&self.sh.dev.transfer_queue);
         let _rq = lock(&self.sh.dev.ring_queue);
+        let _bq = lock(&self.sh.dev.bind_queue);
         // SAFETY: the submitter's queues are used under this lock only.
         unsafe { self.sh.dev.device.device_wait_idle() }
             .map_err(|r| Error::vk("vkDeviceWaitIdle (flip)", r))?;
@@ -7821,6 +8141,357 @@ mod tests {
         for b in [&src, &dst, &back_g, &back_c] {
             dev.free(b);
         }
+        mr.finish();
+        k.vvl_check().unwrap();
+    }
+
+    /// `queues::bind_lane_on`: a release that backs new pages runs while the
+    /// copy lane is held (a copy-back there that waits for graphics must not
+    /// hold the next graphics batch through its bind), and its list reads the
+    /// filled pages. A card item waits for the last bind.
+    #[test]
+    fn vk_gpu_a_bind_does_not_wait_for_the_copy_lane() {
+        use crate::mem::release::tests as rt;
+        let Some(k) = crate::testkit::Kit::for_test() else {
+            return;
+        };
+        let dev = &k.dev;
+        let d = &dev.device;
+        if dev.queues.binds.is_none() {
+            eprintln!("note: no bind queue here; nothing to test");
+            return;
+        }
+        let page = victory_mem::PAGE;
+        let mr = rt::Rig::new(k, 98, rt::RING, false);
+        let mem = MemRelease::new(mr.engine.clone(), mr.staging.clone(), mr.pool.clone());
+        let r = rig_with(k, Some(mem), None);
+        let back = dev
+            .buffer_copy_lane(
+                page,
+                vk::BufferUsageFlags::TRANSFER_DST,
+                vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT,
+            )
+            .unwrap();
+        let pool = mr.pool_buffer();
+        let gate = Timeline::new(dev).unwrap();
+        {
+            // As a copy-back whose graphics value is far off.
+            let w = [sem(gate.semaphore, 1)];
+            let info = [vk::SubmitInfo2::default().wait_semaphore_infos(&w)];
+            let _tq = dev.transfer_queue.lock().unwrap();
+            // SAFETY: the copy lane's queue under its lock; the gate lives
+            // until the queue is idle (below).
+            unsafe { d.queue_submit2(dev.queues.transfer, &info, vk::Fence::null()) }.unwrap();
+        }
+        let mut ran = Vec::new();
+        for n in 0..3u32 {
+            mr.page_at(u64::from(n), n, 40 + n as u8);
+            let va = mr.va(u64::from(n));
+            let copy = |cb: vk::CommandBuffer| {
+                let region = [vk::BufferCopy {
+                    src_offset: va - crate::mem::sparse::POOL_BASE,
+                    dst_offset: 0,
+                    size: page,
+                }];
+                // SAFETY: recording; the pool and the test's buffer.
+                unsafe { d.cmd_copy_buffer(cb, pool, back.buffer, &region) };
+                dev.host_read_barrier(cb);
+            };
+            let mut l = r.list(dev, vec![(None, vec![], &copy)]);
+            l.named = vec![victory_mem::Range::new(va, page)];
+            let e = r.s.submit(dev, QueueKind::Graphics, vec![l], 0).unwrap();
+            let ok = r.h.wait_epoch(e, 5 * SECOND).unwrap();
+            // SAFETY: mapped, `page` bytes, written by the list that ended.
+            let got = unsafe { std::slice::from_raw_parts(back.mapped, page as usize) }.to_vec();
+            ran.push((ok, got == rt::pattern(40 + n as u8, page as usize)));
+        }
+        let bind_tx = lock(&r.s.sh.st).bind_tx;
+        // SAFETY: the test's own timeline, at 0 until now.
+        unsafe {
+            d.signal_semaphore(
+                &vk::SemaphoreSignalInfo::default()
+                    .semaphore(gate.semaphore)
+                    .value(1),
+            )
+        }
+        .unwrap();
+        assert_eq!(ran, [(true, true); 3], "with the copy lane held");
+        assert_eq!(bind_tx, 3, "one bind a release, on its own timeline");
+        // An item on the copy lane reads a pool page that a bind put there.
+        let va = mr.va(1);
+        let (_, _, e) =
+            r.h.run_copy_item_ex(QueueKind::Transfer, GpuEpoch::default(), &mut |d, cb| {
+                let region = [vk::BufferCopy {
+                    src_offset: va - crate::mem::sparse::POOL_BASE,
+                    dst_offset: 0,
+                    size: page,
+                }];
+                // SAFETY: as above.
+                unsafe { d.cmd_copy_buffer(cb, pool, back.buffer, &region) };
+                barrier(
+                    d,
+                    cb,
+                    (
+                        vk::PipelineStageFlags2::ALL_TRANSFER,
+                        vk::AccessFlags2::TRANSFER_WRITE,
+                    ),
+                    (vk::PipelineStageFlags2::HOST, vk::AccessFlags2::HOST_READ),
+                );
+            })
+            .unwrap();
+        assert!(r.h.wait_epoch(e, 5 * SECOND).unwrap());
+        // SAFETY: as above.
+        let got = unsafe { std::slice::from_raw_parts(back.mapped, page as usize) };
+        rt::same(got, &rt::pattern(41, page as usize), "the item's copy");
+        r.end(dev);
+        gate.destroy(dev);
+        dev.free(&back);
+        mr.finish();
+        k.vvl_check().unwrap();
+    }
+
+    /// Held binds, frozen stamps and the bind lane together: sections come and
+    /// go and their addresses are mapped again while other lists run on both
+    /// queues. Each list copies its page out and must see that page's bytes,
+    /// not those of the page there before (a batch that ran ahead of its
+    /// bind) nor of another. As D3D12 asks of a title,
+    /// a page is unmapped only once the lists that name it are done.
+    #[test]
+    fn vk_gpu_remapped_pages_keep_their_bytes_while_binds_are_held() {
+        use crate::mem::release::tests as rt;
+        use victory_mem::{PhysPage, Range, SectionId};
+        const SLOTS: usize = 24;
+        const ROUNDS: u32 = 400;
+        let Some(k) = crate::testkit::Kit::for_test() else {
+            return;
+        };
+        let dev = &k.dev;
+        let d = &dev.device;
+        let page = victory_mem::PAGE;
+        let mr = rt::Rig::new(k, 97, rt::RING, false);
+        let on = crate::mem::sparse::hold::sparse_hold_on();
+        lock(&mr.pool).set_hold(on);
+        let mem = MemRelease::new(mr.engine.clone(), mr.staging.clone(), mr.pool.clone());
+        let r = rig_with(k, Some(mem), None);
+        assert!(r.s.set_staging(mr.staging.clone()));
+        let _ = crate::mem::sparse::hold::take_hold_report();
+        let back = dev
+            .buffer_copy_lane(
+                page * SLOTS as u64,
+                vk::BufferUsageFlags::TRANSFER_DST,
+                vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT,
+            )
+            .unwrap();
+        let (pool, out) = (mr.pool_buffer(), back.buffer);
+        // Per address: its page, that page's seed, and the last list there.
+        let mut slots: Vec<Option<(PhysPage, u8, Option<GpuEpoch>)>> = vec![None; SLOTS];
+        let mut x = 0x2F6E_2B1Du32;
+        let mut rnd = |n: u32| {
+            x ^= x << 13;
+            x ^= x >> 17;
+            x ^= x << 5;
+            x % n
+        };
+        let mut next = 0u32;
+        let check = |i: usize, seed: u8, round: u32| {
+            // SAFETY: mapped; the list that wrote the piece has ended.
+            let got = unsafe {
+                std::slice::from_raw_parts(back.mapped.add(i * page as usize), page as usize)
+            };
+            let what = format!("round {round}: address {i}");
+            rt::same(got, &rt::pattern(seed, page as usize), &what);
+        };
+        for round in 0..ROUNDS {
+            // A few addresses change hands.
+            for _ in 0..rnd(4) {
+                let i = rnd(SLOTS as u32) as usize;
+                if let Some((p, seed, e)) = slots[i].take() {
+                    if let Some(e) = e {
+                        assert!(r.h.wait_epoch(e, 5 * SECOND).unwrap(), "round {round}");
+                        check(i, seed, round);
+                    }
+                    if rnd(3) > 0 {
+                        mr.engine.unmap(mr.va(i as u64));
+                    }
+                    if rnd(3) > 0 {
+                        mr.engine.drop_section(p.section);
+                    }
+                }
+                if rnd(4) > 0 {
+                    // One section a page, so that it can go alone.
+                    let p = PhysPage {
+                        section: SectionId(10_000 + next),
+                        page: 0,
+                    };
+                    let seed = (next % 250) as u8;
+                    next += 1;
+                    mr.bytes.put(p, rt::pattern(seed, page as usize));
+                    mr.engine.map(mr.va(i as u64), p);
+                    slots[i] = Some((p, seed, None));
+                } else {
+                    mr.engine.unmap(mr.va(i as u64));
+                }
+            }
+            let i = rnd(SLOTS as u32) as usize;
+            let queue = if rnd(3) == 0 {
+                QueueKind::Compute
+            } else {
+                QueueKind::Graphics
+            };
+            let copy = |cb: vk::CommandBuffer| {
+                let region = [vk::BufferCopy {
+                    src_offset: mr.va(i as u64) - crate::mem::sparse::POOL_BASE,
+                    dst_offset: i as u64 * page,
+                    size: page,
+                }];
+                // SAFETY: recording; the pool and the test's buffer.
+                unsafe { d.cmd_copy_buffer(cb, pool, out, &region) };
+                dev.host_read_barrier(cb);
+            };
+            let Some((_, seed, last)) = slots[i].as_mut() else {
+                // Nothing there: a list that names nothing, over a weak name
+                // of every address.
+                let noop: &dyn Fn(vk::CommandBuffer) = &|_| {};
+                let mut l = r.list_on(dev, queue, vec![(None, vec![], noop)]);
+                l.named_weak = vec![Range::new(mr.va(0), SLOTS as u64 * page)];
+                r.s.submit(dev, queue, vec![l], round).unwrap();
+                continue;
+            };
+            // Two lists never write one piece of the buffer at once.
+            if let Some(e) = last.take() {
+                assert!(r.h.wait_epoch(e, 5 * SECOND).unwrap(), "round {round}");
+                check(i, *seed, round);
+            }
+            let mut l = r.list_on(dev, queue, vec![(None, vec![], &copy)]);
+            l.named = vec![Range::new(mr.va(i as u64), page)];
+            *last = Some(r.s.submit(dev, queue, vec![l], round).unwrap());
+        }
+        for (i, s) in slots.iter().enumerate() {
+            if let Some((_, seed, Some(e))) = s {
+                assert!(r.h.wait_epoch(*e, 5 * SECOND).unwrap());
+                check(i, *seed, ROUNDS);
+            }
+        }
+        eprintln!("{}", crate::mem::sparse::hold::take_hold_report());
+        eprintln!("land {}", crate::list::card_gap::waits::take_land_report());
+        r.end(dev);
+        dev.free(&back);
+        lock(&mr.pool).clear_hold();
+        mr.finish();
+        k.vvl_check().unwrap();
+    }
+
+    /// `image_item_queue`: a streamed level's copy and the graphics batch
+    /// behind it run while a copy-back is stuck on the copy lane.
+    #[test]
+    fn vk_gpu_an_image_item_does_not_chain_graphics_to_a_copy_back() {
+        use crate::mem::residency::ItemRunner;
+        let Some(k) = crate::testkit::Kit::for_test() else {
+            return;
+        };
+        let dev = &k.dev;
+        let d = &dev.device;
+        let r = rig(k);
+        if dev.queues.transfer_is_graphics() || r.h.image_item_queue() != QueueKind::Graphics {
+            eprintln!("note: no copy lane apart, or switched off; nothing to test");
+            r.end(dev);
+            return;
+        }
+        let gate = Timeline::new(dev).unwrap();
+        {
+            let w = [sem(gate.semaphore, 1)];
+            let info = [vk::SubmitInfo2::default().wait_semaphore_infos(&w)];
+            let _tq = dev.transfer_queue.lock().unwrap();
+            // SAFETY: the copy lane's queue under its lock; the gate lives
+            // until the item behind it has run (below).
+            unsafe { d.queue_submit2(dev.queues.transfer, &info, vk::Fence::null()) }.unwrap();
+        }
+        let (q, v, _) =
+            r.h.run_copy_item_ex(QueueKind::Transfer, GpuEpoch::default(), &mut |_, _| {})
+                .unwrap();
+        let item = r.h.run_item_own_lane(&mut |_, _| {}).unwrap();
+        let noop: &dyn Fn(vk::CommandBuffer) = &|_| {};
+        let l = r.list(dev, vec![(None, vec![], noop)]);
+        let e = r.s.submit(dev, QueueKind::Graphics, vec![l], 0).unwrap();
+        // The list's own value: its epoch holds the stuck copy's too.
+        let item_ran = r.h.wait_epoch(item, 5 * SECOND).unwrap();
+        let list_ran =
+            r.h.wait_queue(QueueKind::Graphics, e.0[0], 5 * SECOND)
+                .unwrap();
+        let stuck = r.s.timeline(q).completed(dev).unwrap() < v;
+        // SAFETY: the test's own timeline, at 0 until now.
+        unsafe {
+            d.signal_semaphore(
+                &vk::SemaphoreSignalInfo::default()
+                    .semaphore(gate.semaphore)
+                    .value(1),
+            )
+        }
+        .unwrap();
+        assert!(r.h.wait_epoch(e, 5 * SECOND).unwrap());
+        assert!(r.h.wait_queue(q, v, 5 * SECOND).unwrap());
+        assert!(stuck, "the copy-back was held meanwhile");
+        assert!(item_ran && list_ran, "item {item_ran}, list {list_ran}");
+        r.end(dev);
+        gate.destroy(dev);
+        k.vvl_check().unwrap();
+    }
+
+    /// With the timeline's window open, a bind's landing is on it, and the
+    /// prelude behind it carries the wait's name.
+    #[test]
+    fn vk_gpu_the_card_timeline_shows_a_binds_landing_and_who_waited() {
+        use crate::list::card_gap as cg;
+        use crate::mem::release::tests as rt;
+        use cg::waits::{Lane as L, Tag};
+        let Some(k) = crate::testkit::Kit::for_test() else {
+            return;
+        };
+        let dev = &k.dev;
+        if dev.queues.binds.is_none() {
+            return;
+        }
+        let mr = rt::Rig::new(k, 99, rt::RING, false);
+        let mem = MemRelease::new(mr.engine.clone(), mr.staging.clone(), mr.pool.clone());
+        let r = rig_with(k, Some(mem), None);
+        cg::test_open(dev);
+        for n in 0..2u32 {
+            mr.page_at(u64::from(n), n, 50);
+            let noop: &dyn Fn(vk::CommandBuffer) = &|_| {};
+            let mut l = r.list(dev, vec![(None, vec![], noop)]);
+            l.named = vec![victory_mem::Range::new(mr.va(u64::from(n)), 64)];
+            let e = r.s.submit(dev, QueueKind::Graphics, vec![l], 0).unwrap();
+            assert!(r.h.wait_epoch(e, 5 * SECOND).unwrap());
+        }
+        cg::close();
+        // SAFETY: the binds' queue under its lock (the probes are done then).
+        unsafe {
+            let _bq = dev.bind_queue.lock().unwrap();
+            dev.device
+                .queue_wait_idle(dev.queues.binds.unwrap())
+                .unwrap();
+        }
+        let t = cg::take().expect("a clock");
+        // A probe takes the value after its bind's: binds 1 and 3.
+        for v in [1, 3] {
+            let land = t
+                .spans
+                .iter()
+                .find(|s| s.kind == cg::Kind::Bind && s.signal == Some((L::Bind, v)))
+                .unwrap_or_else(|| panic!("bind {v} has no span"));
+            let pre = t
+                .spans
+                .iter()
+                .find(|s| {
+                    s.waits
+                        .iter()
+                        .any(|w| (w.lane, w.value, w.tag) == (L::Bind, v, Tag::SparseMap))
+                })
+                .unwrap_or_else(|| panic!("no prelude waited for bind {v}"));
+            assert_eq!(pre.kind, cg::Kind::Prelude);
+            assert!(land.end > 0 && pre.start > 0);
+        }
+        r.end(dev);
         mr.finish();
         k.vvl_check().unwrap();
     }
