@@ -180,7 +180,8 @@ pub fn module_float_controls() -> u32 {
 
 static DEVICE_RECONVERGE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
-/// Whether the host's device has `VK_KHR_shader_maximal_reconvergence` on.
+/// Whether the host's device has `VK_KHR_shader_maximal_reconvergence` on, in a driver that can
+/// be asked for it (`victory_vk::device::Device::maximal_reconvergence`).
 pub fn set_reconverge(on: bool) {
     DEVICE_RECONVERGE.store(on, std::sync::atomic::Ordering::Relaxed);
 }
@@ -201,7 +202,11 @@ thread_local! {
 /// undefined, so it may never leave. This mode is the promise that they take part. (To let a helper
 /// lane read its own value instead would end its loop in the first round, and the live lanes would
 /// lose their derivatives in the later ones.) NVIDIA's driver (595) counts them in with or without
-/// it and makes the same code of both.
+/// it and makes the same code of both. AMD's own compiler (LLPC) breaks every program that
+/// declares it, and lets helper lanes leave such a loop without it: each round reads the first of
+/// the lanes still in the loop (`v_readfirstlane` under `exec`) and takes the lanes that match out.
+///
+/// A program whose blocks join in a way the mode forbids goes without it (`super::reconverge`).
 pub fn reconverge() -> bool {
     #[cfg(test)]
     if let Some(on) = TEST_RECONVERGE.get() {

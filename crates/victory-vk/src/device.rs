@@ -604,6 +604,8 @@ pub struct Device {
     /// (`with_idle`).
     pub ring_queue: Mutex<()>,
     pub props: vk::PhysicalDeviceProperties,
+    /// Whose driver it is.
+    pub driver: vk::DriverId,
     pub mem: vk::PhysicalDeviceMemoryProperties,
     pub exts: BTreeSet<String>,
     pub enabled: Vec<String>,
@@ -707,6 +709,22 @@ pub const NVIDIA: u32 = 0x10de;
 fn pipeline_robustness_on(enabled: &[String], feats: &Feats) -> bool {
     feats.prob.pipeline_robustness == vk::TRUE
         && enabled.iter().any(|e| e == "VK_EXT_pipeline_robustness")
+}
+
+/// Whether a driver may be given programs that declare `MaximallyReconvergesKHR`.
+///
+/// Not AMD's own, whose compiler is LLPC (26.11.2 on an RX 9070 XT, 12-26): its pass "Lower CFG
+/// merges" leaves values made in a loop and read after it
+/// where they no longer dominate their reads. A later pass then reads a null pointer inside
+/// `vkCreateGraphicsPipelines` (20 of the title's 24 pixel programs with the mode that were
+/// tried; the other four compile from the same broken code). The same LLPC offline (Radeon GPU
+/// Analyzer 2.15.1) does it for gfx11 and gfx12, valid SPIR-V included, and takes every one
+/// without the mode. RADV has another compiler.
+fn reconvergence_works(driver: vk::DriverId) -> bool {
+    !matches!(
+        driver,
+        vk::DriverId::AMD_PROPRIETARY | vk::DriverId::AMD_OPEN_SOURCE
+    )
 }
 
 /// The view descriptor sizes the resource heap's slots must hold
@@ -1067,11 +1085,13 @@ impl Device {
             vk::api_version_minor(props.api_version),
             vk::api_version_patch(props.api_version),
         );
+        let mut driver = vk::DriverId::default();
         let driver_label = if props.api_version >= vk::API_VERSION_1_2 {
             let mut drv = vk::PhysicalDeviceDriverProperties::default();
             let mut p2 = vk::PhysicalDeviceProperties2::default().push_next(&mut drv);
             // SAFETY: a plain query into a valid chain (core since Vulkan 1.2).
             unsafe { instance.get_physical_device_properties2(pdev, &mut p2) };
+            driver = drv.driver_id;
             let name = drv
                 .driver_name_as_c_str()
                 .map(|s| s.to_string_lossy().into_owned())
@@ -1554,6 +1574,7 @@ impl Device {
             compute_queue: Mutex::new(()),
             ring_queue: Mutex::new(()),
             props,
+            driver,
             mem,
             exts,
             enabled,
@@ -1599,10 +1620,12 @@ impl Device {
             && self.enabled.iter().any(|e| e == "VK_KHR_maintenance8")
     }
 
-    /// `VK_KHR_shader_maximal_reconvergence` is on with its feature: a pixel program may ask for
-    /// its helper lanes to take part in subgroup operations.
+    /// `VK_KHR_shader_maximal_reconvergence` is on with its feature, in a driver whose compiler
+    /// survives it ([`reconvergence_works`]): a pixel program may ask for its helper lanes to take
+    /// part in subgroup operations.
     pub fn maximal_reconvergence(&self) -> bool {
-        self.feats.reconverge.shader_maximal_reconvergence == vk::TRUE
+        reconvergence_works(self.driver)
+            && self.feats.reconverge.shader_maximal_reconvergence == vk::TRUE
             && self
                 .enabled
                 .iter()
@@ -2096,6 +2119,22 @@ mod tests {
             assert_ne!(p, want);
             // SAFETY: `link` chained `g`'s own structures.
             p = unsafe { (*p).p_next }.cast_const();
+        }
+    }
+
+    #[test]
+    fn vk_cpu_amds_own_compiler_is_never_asked_for_maximal_reconvergence() {
+        use vk::DriverId as D;
+        for d in [D::AMD_PROPRIETARY, D::AMD_OPEN_SOURCE] {
+            assert!(!super::reconvergence_works(d), "{d:?}");
+        }
+        for d in [
+            D::NVIDIA_PROPRIETARY,
+            D::MESA_RADV,
+            D::INTEL_PROPRIETARY_WINDOWS,
+            D::default(),
+        ] {
+            assert!(super::reconvergence_works(d), "{d:?}");
         }
     }
 

@@ -14,6 +14,7 @@ mod cfg;
 /// T3.4 P2/P3 switches and their cache key.
 pub mod options;
 pub mod rayquery;
+mod reconverge;
 pub mod resources;
 pub mod stages;
 pub mod textures;
@@ -561,7 +562,7 @@ pub(crate) fn emit_shader(shader: &mut Shader, layout: &SpirvLayout) -> Result<V
     // 1. Stage execution modes, I/O interface variables, and globals (LDS / const tables).
     stages::setup_stage(&mut ctx)?;
     if helpers_wait {
-        ctx.w.extension("SPV_KHR_maximal_reconvergence");
+        ctx.w.extension(reconverge::EXTENSION);
         ctx.w.exec_mode(spv::MODE_MAXIMALLY_RECONVERGES_KHR, &[]);
     }
     // Wave 21A: float controls where the lowering wrote bare FMax/FMin
@@ -670,7 +671,10 @@ pub(crate) fn emit_shader(shader: &mut Shader, layout: &SpirvLayout) -> Result<V
     let wave_size = ctx.shader.wave_size;
     let beside_writes = resources::heap_rows_beside_writes(&ctx);
     let (words, marks) = ctx.w.finish_marked();
-    let words = crate::ssa::optimize(words, &marks, wave_size);
+    let mut words = crate::ssa::optimize(words, &marks, wave_size);
+    if helpers_wait && !reconverge::allowed(&words) {
+        words = reconverge::without(words);
+    }
     Ok(if beside_writes {
         resources::without_read_only_heap(words)
     } else {
