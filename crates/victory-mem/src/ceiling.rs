@@ -113,6 +113,62 @@ pub fn raise() -> Ceiling {
     }
 }
 
+/// `VICTORY_MEM_PROTECT_CEILING` (default on; needs [`on`]): the holders of
+/// the memory engine's locks (the protect shards, the guard table) and of
+/// xmem's (the page table, the view list, a section's commits) are raised,
+/// whichever thread they are. The descriptor sync's take of the title's writes
+/// slept up to 18.8 ms on them (run 2902), and the release waits for the same.
+/// Not every caller raised itself: the title's streaming thread took them in
+/// `ReadFile`, a DirectStorage worker while it committed a page, the reclaim's
+/// thread while it opened guards.
+#[inline]
+pub fn mem_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        std::env::var("VICTORY_MEM_PROTECT_CEILING").map_or(true, |v| v.trim() != "0")
+    })
+}
+
+/// [`raise`] with [`mem_on`].
+#[inline]
+pub fn raise_for_mem() -> Option<Ceiling> {
+    // (A model's threads share one of the system's.)
+    (!cfg!(loom) && mem_on()).then(raise)
+}
+
+/// A lock's guard, its holder raised until the lock is let go (the fields drop
+/// in this order).
+pub struct AtCeiling<G> {
+    guard: G,
+    _up: Option<Ceiling>,
+}
+
+/// What `lock` returns, taken with the thread raised already
+/// ([`raise_for_mem`]).
+#[inline]
+pub fn at_ceiling<G>(lock: impl FnOnce() -> G) -> AtCeiling<G> {
+    let up = raise_for_mem();
+    AtCeiling {
+        guard: lock(),
+        _up: up,
+    }
+}
+
+impl<G: std::ops::Deref> std::ops::Deref for AtCeiling<G> {
+    type Target = G::Target;
+    #[inline]
+    fn deref(&self) -> &G::Target {
+        &self.guard
+    }
+}
+
+impl<G: std::ops::DerefMut> std::ops::DerefMut for AtCeiling<G> {
+    #[inline]
+    fn deref_mut(&mut self) -> &mut G::Target {
+        &mut self.guard
+    }
+}
+
 #[inline]
 fn enter(own: &Cell<Own>) -> bool {
     let mut o = own.get();
@@ -255,6 +311,24 @@ mod tests {
                 }
                 assert_eq!(now(), own);
             }
+        });
+    }
+
+    #[test]
+    fn ceiling_covers_a_lock_until_it_is_let_go() {
+        on_thread(true, || {
+            assert!(os::set_priority(-1));
+            let m = std::sync::Mutex::new(5);
+            let mut g = at_ceiling(|| {
+                assert_eq!(now(), TOP, "raised before the lock is asked for");
+                m.lock().unwrap()
+            });
+            *g += 1;
+            assert_eq!((*g, now()), (6, TOP));
+            // Raised while the guard drops: the lock goes first.
+            drop(g);
+            assert!(m.try_lock().is_ok());
+            assert_eq!(now(), -1);
         });
     }
 

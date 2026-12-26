@@ -66,14 +66,15 @@
 use std::collections::{BTreeMap, HashMap};
 use std::ffi::c_void;
 use std::ptr::NonNull;
-use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU8, AtomicU32, AtomicU64, Ordering};
 use std::sync::{
     Arc, LazyLock, Mutex, MutexGuard, Once, PoisonError, RwLock, RwLockReadGuard, RwLockWriteGuard,
     Weak,
 };
 
 use victory_gpu::title_timeline::{self, Title};
-use victory_mem::ceiling;
+use victory_mem::ceiling::{self, AtCeiling, at_ceiling};
+use victory_mem::engine::prearm::{self, Early, Prearmed, prearm_on};
 use victory_mem::engine::{PageBytes, Protector, Touch};
 use victory_mem::guard::{GuardOp, Protect, UNIT};
 use victory_mem::{Engine, PhysPage, PhysRange, Producer, Range, SectionId};
@@ -149,6 +150,9 @@ pub(crate) fn attach(engine: Arc<Engine>) {
     state.engine.set_protector(Box::new(XProtector(state)));
     state.engine.set_page_bytes(Box::new(XPageBytes));
     install_handler();
+    if prearm_on() {
+        victory_mem::committed::on_title_protection(title_protected);
+    }
     STATE.store(std::ptr::from_ref(state).cast_mut(), Ordering::Release);
 }
 
@@ -224,6 +228,24 @@ struct Shown {
     /// [`stripe`] lock together with the `VirtualProtect` it mirrors, so it
     /// is the OS truth of this address for every unit we ever set.
     prot: AtomicU32,
+    /// Guarded ahead of the page's arm (`victory_mem::engine::prearm`), and no
+    /// store has faulted here since. This and `cool` change under the page's
+    /// protect shard.
+    early: AtomicBool,
+    /// Early guards of the page still to leave out, after a store that did.
+    cool: AtomicU8,
+}
+
+/// The title wrote a page guarded early before the card had it: so many of its
+/// next early guards are left out. A page that it fills by both would cost a
+/// fault and two protects each time.
+const COOL: u8 = 8;
+
+impl Shown {
+    /// No unit is as a fresh view has it.
+    fn read_only(&self) -> bool {
+        self.prot.load(Ordering::Relaxed) == 0xffff
+    }
 }
 
 #[derive(Default)]
@@ -255,14 +277,18 @@ struct Views {
 }
 
 impl Views {
-    fn read(&self) -> RwLockReadGuard<'_, Resolver> {
-        self.resolver.read().unwrap_or_else(PoisonError::into_inner)
+    fn read(&self) -> AtCeiling<RwLockReadGuard<'_, Resolver>> {
+        at_ceiling(|| self.resolver.read().unwrap_or_else(PoisonError::into_inner))
     }
 
-    fn write(&self) -> RwLockWriteGuard<'_, Resolver> {
-        self.resolver
-            .write()
-            .unwrap_or_else(PoisonError::into_inner)
+    /// Its holder at the ceiling, as [`read`](Views::read)'s: a fault, a map
+    /// and an arm wait for it.
+    fn write(&self) -> AtCeiling<RwLockWriteGuard<'_, Resolver>> {
+        at_ceiling(|| {
+            self.resolver
+                .write()
+                .unwrap_or_else(PoisonError::into_inner)
+        })
     }
 
     /// A view of `len` bytes at `base` shows `section`'s pages from `first`.
@@ -286,6 +312,8 @@ impl Views {
                 at: base + k * PAGE,
                 view: base,
                 prot: AtomicU32::new(0),
+                early: AtomicBool::new(false),
+                cool: AtomicU8::new(0),
             });
         }
     }
@@ -330,6 +358,47 @@ impl Views {
     /// and subsequent re-arm `VirtualProtect` TLB shootdowns).
     fn protect_in_range(&self, ops: &[GuardOp], target: Range) {
         self.protect_filtered(ops, Some(target));
+    }
+
+    /// [`Protector::prearm`]: guards the pages of `ops` whole at every view,
+    /// but for one the title wrote after its last early guard ([`COOL`]).
+    /// Needs the shadow: without it the arm sets every guard again, and a store
+    /// before the arm is taken for the title's own fault. The caller holds the
+    /// pages' protect shards.
+    fn prearm(&self, ops: &[GuardOp]) -> Prearmed {
+        let mut did = Prearmed::default();
+        if !shadow::on() {
+            return did;
+        }
+        let mut keep: Vec<GuardOp> = Vec::with_capacity(ops.len());
+        {
+            let r = self.read();
+            for op in ops {
+                let Some(views) = r.shown.get(&op.page) else {
+                    continue;
+                };
+                let mut cooling = false;
+                for v in views {
+                    let left = v.cool.load(Ordering::Relaxed);
+                    if left > 0 {
+                        v.cool.store(left - 1, Ordering::Relaxed);
+                        cooling = true;
+                    }
+                }
+                if cooling {
+                    did.cooled += 1;
+                    continue;
+                }
+                for v in views {
+                    did.skipped += u64::from(v.read_only());
+                    v.early.store(true, Ordering::Relaxed);
+                }
+                keep.push(*op);
+            }
+        }
+        did.pages = keep.len() as u64;
+        self.protect(&keep);
+        did
     }
 
     fn protect_filtered(&self, ops: &[GuardOp], target: Option<Range>) {
@@ -429,6 +498,25 @@ impl Views {
 }
 
 impl Resolver {
+    /// `f(page, address)` for every page a view shows inside `[start, end)`.
+    fn each_shown(&self, start: usize, end: usize, mut f: impl FnMut(PhysPage, usize)) {
+        if start >= end {
+            return;
+        }
+        let from = (self.views.range(..=start).next_back()).map_or(start, |(&base, _)| base);
+        for (&base, view) in self.views.range(from..end) {
+            let lo = start.max(base) - base;
+            let hi = end.min(base + view.len).saturating_sub(base);
+            for k in lo / PAGE..hi.div_ceil(PAGE) {
+                let page = PhysPage {
+                    section: view.section,
+                    page: view.first + k as u32,
+                };
+                f(page, base + k * PAGE);
+            }
+        }
+    }
+
     /// The page `addr` shows, and the offset in it.
     fn resolve(&self, addr: usize) -> Option<(PhysPage, u32)> {
         let (&base, view) = self.views.range(..=addr).next_back()?;
@@ -508,6 +596,38 @@ impl Resolver {
                 })
             });
         }
+    }
+
+    /// Opens what we have closed of `page` at its address `at`, whole, for a
+    /// store at `unit` that the guard table does not know the page of. False:
+    /// `unit` is not ours to open. The caller holds the page's protect shard.
+    fn open_unbacked(&self, page: PhysPage, at: usize, unit: u16) -> bool {
+        let Some(shown) = self.shown_at(page, at) else {
+            return false;
+        };
+        let _l = stripe::lock_one(page);
+        let open = shadow::units_at(shown.prot.load(Ordering::Relaxed), Protect::Open);
+        if open & unit != 0 {
+            return false;
+        }
+        let early = prearm_on() && shown.early.swap(false, Ordering::Relaxed);
+        // Nobody tracks the page, so each unit left closed is one more fault
+        // for nothing.
+        let units = if prearm_on() { !open } else { unit };
+        each_run(units, |first, n| {
+            apply(&Seg {
+                at: at + first * UNIT as usize,
+                len: n * UNIT as usize,
+                view: shown.view,
+                prot: PAGE_READWRITE,
+                shadow: Some((&shown.prot, ((((1u32 << n) - 1) << first) & 0xffff) as u16)),
+            })
+        });
+        if early {
+            shown.cool.store(COOL, Ordering::Relaxed);
+            prearm::note_unbacked_fault();
+        }
+        true
     }
 
     /// The shown entry of `page` at address `at`, if `page` shows there.
@@ -766,7 +886,7 @@ impl PageBytes for XPageBytes {
         // per unique section instead of doing 5,000+ HashMap/Arc/bury ops!
         let mut unique_secs: Vec<(u32, Option<(Arc<Section>, usize)>)> = Vec::with_capacity(8);
         {
-            let known = sections();
+            let known = at_ceiling(sections);
             let mut last_id = u32::MAX;
             for p in pages {
                 let sid = p.section.0;
@@ -907,6 +1027,118 @@ impl Protector for XProtector {
     fn protect_in_range(&self, ops: &[GuardOp], target: Range) {
         self.0.views.protect_in_range(ops, target);
     }
+
+    fn prearm(&self, ops: &[GuardOp]) -> Prearmed {
+        self.0.views.prearm(ops)
+    }
+
+    fn pages_shown(&self, range: Range, out: &mut Vec<PhysPage>) {
+        let (start, end) = (range.start as usize, range.end as usize);
+        if end <= super::VIEWS_LO.load(Ordering::Acquire)
+            || start >= super::VIEWS_HI.load(Ordering::Acquire)
+        {
+            return;
+        }
+        let r = self.0.views.read();
+        r.each_shown(start, end, |page, _| out.push(page));
+    }
+}
+
+/// The title committed or protected `[at, at + len)` itself
+/// (`victory_mem::committed`): where a view of ours there is writable although
+/// its shadow says it is guarded, the shadow is put right, or the next arm
+/// would leave the guard out. (A guard set by us in between is left: the page
+/// is asked, not the title's word taken.)
+fn title_protected(at: u64, len: u64) {
+    let Some(s) = state() else {
+        return;
+    };
+    let (start, end) = (at as usize, at.saturating_add(len) as usize);
+    if end <= super::VIEWS_LO.load(Ordering::Acquire)
+        || start >= super::VIEWS_HI.load(Ordering::Acquire)
+    {
+        return;
+    }
+    let r = s.views.read();
+    r.each_shown(start, end, |page, at| {
+        let Some(shown) = r.shown_at(page, at) else {
+            return;
+        };
+        if shown.prot.load(Ordering::Relaxed) == 0 {
+            return;
+        }
+        let _l = stripe::lock_one(page);
+        let closed = !shadow::units_at(shown.prot.load(Ordering::Relaxed), Protect::Open);
+        let mut writable = 0u16;
+        for u in 0..16 {
+            if closed & (1 << u) != 0 && allowed(at + u * UNIT as usize, true) {
+                writable |= 1 << u;
+            }
+        }
+        shadow::note(&shown.prot, writable, PAGE_READWRITE);
+    });
+}
+
+/// Whether [`prearm_written`] may do something.
+pub(super) fn prearms() -> bool {
+    prearm_on() && state().is_some()
+}
+
+/// DirectStorage has written these pages through views of ours, on whose
+/// worker this runs: those that nobody guards are guarded now, ahead of the
+/// release that gives them to the card (`Engine::prearm`). No lock of xmem's
+/// may be held for long meanwhile, and none is.
+pub(super) fn prearm_written(mut pages: Vec<PhysPage>) {
+    let Some(s) = state() else {
+        return;
+    };
+    pages.sort_unstable();
+    pages.dedup();
+    s.engine.prearm(&pages, Early::Written);
+}
+
+/// The page of `slice`, for [`prearm_written`].
+pub(super) fn page_of(slice: &Slice) -> PhysPage {
+    PhysPage {
+        section: id_of(&slice.section),
+        page: slice.index as u32,
+    }
+}
+
+/// `VICTORY_VK_PREARM_NEW_VIEW` (default on): a new view of a page guarded
+/// early at another is guarded with it. The title fills a page through one
+/// view and has the card read it through another (`map_alias`), which would
+/// else cost the release the same call. The view was mapped a moment ago and
+/// nobody has used it: no processor has it cached.
+fn prearm_new_view_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        std::env::var("VICTORY_VK_PREARM_NEW_VIEW").map_or(true, |v| v.trim() != "0")
+    })
+}
+
+/// Whether the page at `at` (64 KiB aligned) is read-only only because it was
+/// guarded early: for the title it is what a fresh view is
+/// (`super::map_changes_nothing`).
+pub(super) fn left_prearmed(at: usize) -> bool {
+    if !prearm_on() {
+        return false;
+    }
+    let Some(s) = state() else {
+        return false;
+    };
+    let page = {
+        let r = s.views.read();
+        let Some((page, _)) = r.resolve(at) else {
+            return false;
+        };
+        if !(r.shown_at(page, at)).is_some_and(|v| v.early.load(Ordering::Relaxed) && v.read_only())
+        {
+            return false;
+        }
+        page
+    };
+    s.engine.guards.unguarded_many(&[page])[0]
 }
 
 // ---- the feed (called by xmem, under `PHYSICAL`) ---------------------------
@@ -984,6 +1216,24 @@ pub(super) fn mapped(base: usize, len: usize, slice: &Slice, fresh: bool) {
     if !exact {
         for k in 0..n_pages {
             guard_new_view(s, page_at(k), base + k * PAGE);
+        }
+    }
+    if prearm_on() && prearm_new_view_on() {
+        let early: Vec<PhysPage> = {
+            let r = s.views.read();
+            (0..n_pages)
+                .map(page_at)
+                .filter(|p| {
+                    (r.shown.get(p)).is_some_and(|views| {
+                        views.len() > 1
+                            && (views.iter())
+                                .any(|v| v.early.load(Ordering::Relaxed) && v.read_only())
+                    })
+                })
+                .collect()
+        };
+        if !early.is_empty() {
+            s.engine.prearm(&early, Early::NewView);
         }
     }
     // One mark a call, by address: the textures over these addresses
@@ -1584,6 +1834,16 @@ mod fault_sites {
 }
 
 impl State {
+    /// Whether this address of a page open in the table is closed by a shadow
+    /// alone ([`Resolver::open_unbacked`]).
+    fn nobodys(&self, page: PhysPage, addr: usize) -> bool {
+        let views = self.views.read();
+        let unit = 1u16 << ((addr % PAGE) / UNIT as usize);
+        (views.shown_at(page, addr & !(PAGE - 1))).is_some_and(|v| {
+            shadow::units_at(v.prot.load(Ordering::Relaxed), Protect::Open) & unit == 0
+        })
+    }
+
     /// The engine says a fault at `addr` is not its own. It still is a stale
     /// one if the access is allowed now (another thread opened the unit
     /// since), or if this view's protection is stricter than the engine's
@@ -1614,6 +1874,10 @@ impl State {
             let Some((now, armed)) = now else {
                 return;
             };
+            // Open in the table and nobody's: by its shadow, below.
+            if prearm_on() && now == Protect::Open && self.nobodys(page, addr) {
+                return;
+            }
             ours = true;
             // W41-2: a unit the card claimed since `on_touch`: the retry
             // faults into the engine and fetches it.
@@ -1646,35 +1910,32 @@ impl State {
             // only (`shadow::fault_view`), or the page was let go with
             // nothing armed in the table. Ours to open; a protection the
             // title set itself is in no shadow and goes on as before.
+            let mut retry = false;
             self.engine.with_protection_units(page, |now, _| {
-                if now.is_some() {
-                    return; // tracked again meanwhile: the retry faults into it
+                // Tracked again meanwhile: the retry faults into it. (It was
+                // passed on as the title's own fault, and ended the title.)
+                if now.is_some_and(|(to, _)| to != Protect::Open) {
+                    retry = true;
+                    return;
                 }
                 let views = self.views.read();
                 let Some((p, offset)) = views.resolve(addr) else {
                     return;
                 };
                 if p != page {
+                    // The retry faults on what shows there now.
+                    retry = true;
                     return;
                 }
                 let unit = 1u16 << (offset / UNIT);
-                let Some(shown) = views.shown_at(page, addr - offset as usize) else {
-                    return;
-                };
-                let _l = stripe::lock_one(page);
-                if shadow::units_at(shown.prot.load(Ordering::Relaxed), Protect::Open) & unit != 0 {
-                    return; // not ours
+                if views.open_unbacked(page, addr - offset as usize, unit) {
+                    ours = true;
+                    SETTLED_SHADOW.fetch_add(1, Ordering::Relaxed);
                 }
-                ours = true;
-                apply(&Seg {
-                    at: addr & !(UNIT as usize - 1),
-                    len: UNIT as usize,
-                    view: shown.view,
-                    prot: PAGE_READWRITE,
-                    shadow: Some((&shown.prot, unit)),
-                });
-                SETTLED_SHADOW.fetch_add(1, Ordering::Relaxed);
             });
+            // Or another thread's fault opened it since the look above, whose
+            // view opens whole: allowed now, so the thread just retries.
+            ours = ours || retry || allowed(addr, write);
         }
         ours
     }
@@ -2691,6 +2952,363 @@ pub(super) mod tests {
             XMemMapPhysicalPages(c as *mut c_void, 3, std::ptr::null()),
             c as *mut c_void
         );
+        release_views(&pages, &[a]);
+    }
+
+    // ---- guards ahead of the arm (`VICTORY_VK_PREARM_DSTORAGE`) ----
+
+    /// What DirectStorage does with a plain destination (`into_destination`).
+    /// Whether it was one window.
+    fn stream(at: usize, len: usize, v: u8) -> bool {
+        match address_target(at, len).expect("in views") {
+            AddressTarget::Contiguous(mut window, written) => {
+                window.bytes().fill(v);
+                drop(window);
+                written.notify();
+                true
+            }
+            AddressTarget::Scattered(to, written) => {
+                assert!(to.write(&vec![v; len]));
+                written.notify();
+                false
+            }
+        }
+    }
+
+    /// Names, backs and arms `ps` (at `a`) as a release does; the OS calls
+    /// that took.
+    fn release_backs(engine: &Engine, a: usize, ps: &[PhysPage]) -> u64 {
+        let plan = engine.begin_submission(1, &[Range::new(a as u64, (ps.len() * PAGE) as u64)]);
+        assert_eq!(plan.back.len(), ps.len());
+        for (i, &p) in plan.back.iter().enumerate() {
+            engine.backed(
+                p,
+                Backing {
+                    block: 0,
+                    page: i as u32,
+                },
+            );
+        }
+        let _ = victory_mem::engine::take_os_protects();
+        let _ = victory_mem::engine::take_os_skips();
+        let ops = engine.arm_split_fresh(&plan, true).expect("new pages");
+        engine.arm_protect(&ops);
+        engine.take_binds();
+        victory_mem::engine::take_os_protects()
+    }
+
+    fn all_units(a: usize, n: usize, prot: u32) -> bool {
+        (0..n * 16).all(|u| os_prot(a + u * UNIT as usize) == prot)
+    }
+
+    fn byte(at: usize) -> u8 {
+        // SAFETY: a mapped view of ours, readable.
+        unsafe { (at as *const u8).read_volatile() }
+    }
+
+    fn prearms_here() -> bool {
+        shadow::on() && prearm_on()
+    }
+
+    /// A stream into title addresses (one window, then pages in another order)
+    /// and one into physical pages guard the pages, and the release that backs
+    /// them makes no OS call. A store after that is recorded, keeps its byte
+    /// and is pushed.
+    #[test]
+    fn serial_prearm_a_streamed_page_costs_the_release_no_call() {
+        let _serial = serial_guard();
+        if !prearms_here() {
+            return;
+        }
+        // 0: one window; 1: scattered; 2: page numbers.
+        for how in 0..3 {
+            let (pages, a) = {
+                let (mut pages, at) = pages_and_views(4, 1);
+                if how == 1 {
+                    pages.reverse();
+                    assert_eq!(XMemMapPhysicalPages(at[0], 4, pages.as_ptr()), at[0]);
+                }
+                (pages, at[0] as usize)
+            };
+            let engine = rest_off(Engine::new(Range::new(a as u64, (4 * PAGE) as u64)));
+            attach(engine.clone());
+            let ps: Vec<PhysPage> = pages.iter().map(|&p| page_id(p)).collect();
+            let _ = prearm::take_prearm_counts();
+            match how {
+                0 => assert!(stream(a, 4 * PAGE, 7)),
+                1 => assert!(!stream(a, 4 * PAGE, 7)),
+                _ => {
+                    assert!(write_physical(&pages, 0, &vec![7; 4 * PAGE]));
+                    pages_written(&pages, 0, 4 * PAGE);
+                }
+            }
+            let c = prearm::take_prearm_counts();
+            assert_eq!(c.pages, 4, "{how}");
+            assert_eq!(c.os, if how == 1 { 4 } else { 1 }, "{how}: a call a view");
+            assert!(all_units(a, 4, PAGE_READONLY));
+            assert!(ps.iter().all(|&p| engine.guards.tracked(p).is_none()));
+            // The same bytes again: nothing to set.
+            stream(a, 4 * PAGE, 7);
+            let c = prearm::take_prearm_counts();
+            assert_eq!((c.pages, c.os, c.skipped), (4, 0, 4));
+
+            assert_eq!(release_backs(&engine, a, &ps), 0, "{how}: guarded already");
+            assert!(victory_mem::engine::take_os_skips() > 0);
+            assert!(all_units(a, 4, PAGE_READONLY));
+
+            let faults = engine.guards.counters().write_faults;
+            store(a + PAGE + 3 * UNIT as usize, 9);
+            assert_eq!(engine.guards.counters().write_faults, faults + 1);
+            assert_eq!(os_prot(a + PAGE + 3 * UNIT as usize), PAGE_READWRITE);
+            assert_eq!(byte(a + PAGE + 3 * UNIT as usize + 8), 9);
+            assert_eq!(byte(a + PAGE), 7);
+            let plan = engine.begin_submission(2, &[]);
+            let pushed = |r: &PhysRange| {
+                r.page == ps[1] && r.offset <= 3 * UNIT && r.offset + r.len >= 4 * UNIT
+            };
+            assert!(plan.push.runs.iter().any(pushed));
+            let _ = through_page_bytes(&ps);
+            release(&pages, a);
+        }
+    }
+
+    /// The title writes a page between its stream and the release: one fault
+    /// opens all of it, its bytes stay, and the release guards it again. The
+    /// next streams leave the page open for a while.
+    #[test]
+    fn serial_prearm_a_store_before_the_card_opens_the_page_whole() {
+        let _serial = serial_guard();
+        if !prearms_here() {
+            return;
+        }
+        let (pages, a, engine) = attached(2);
+        let ps: Vec<PhysPage> = pages.iter().map(|&p| page_id(p)).collect();
+        stream(a, 2 * PAGE, 1);
+        let _ = prearm::take_prearm_counts();
+        let settled = settled_by_shadow();
+        for u in 0..16 {
+            store(a + u * UNIT as usize, 0x40 + u as u8);
+        }
+        assert_eq!(settled_by_shadow(), settled + 1, "one fault a page");
+        assert_eq!(prearm::take_prearm_counts().unbacked_faults, 1);
+        assert_eq!(engine.guards.counters().write_faults, 0, "nobody's page");
+        assert_eq!(engine.guards.tracked(ps[0]), None);
+        assert!(all_units(a, 1, PAGE_READWRITE));
+        assert!(all_units(a + PAGE, 1, PAGE_READONLY), "the other page");
+
+        // Streams that follow leave it out, and take it again in the end.
+        for _ in 0..COOL {
+            stream(a, UNIT as usize, 2);
+            assert!(all_units(a, 1, PAGE_READWRITE));
+        }
+        assert_eq!(prearm::take_prearm_counts().cooled, u64::from(COOL));
+        stream(a, UNIT as usize, 2);
+        assert!(all_units(a, 1, PAGE_READONLY));
+        store(a + UNIT as usize, 0x41);
+
+        assert_eq!(release_backs(&engine, a, &ps), 1, "guarded again");
+        assert!(all_units(a, 2, PAGE_READONLY));
+        for u in 1..16 {
+            assert_eq!(byte(a + u * UNIT as usize + 8), 0x40 + u as u8);
+        }
+        store(a, 5);
+        assert_eq!(engine.guards.counters().write_faults, 1, "the card's now");
+        release(&pages, a);
+    }
+
+    /// The kernel does not fault, it fails: a read into a page guarded early
+    /// succeeds once announced, at a view outside the engine's window too, and
+    /// a stream that ends meanwhile leaves the page open.
+    #[test]
+    fn serial_prearm_kernel_reads_land() {
+        use std::os::windows::io::AsRawHandle;
+        use windows_sys::Win32::Storage::FileSystem::ReadFile;
+        let _serial = serial_guard();
+        if !prearms_here() {
+            return;
+        }
+        let (pages, at) = pages_and_views(1, 2);
+        let (a, b) = (at[0] as usize, at[1] as usize);
+        let engine = rest_off(Engine::new(Range::new(a as u64, PAGE as u64)));
+        attach(engine.clone());
+        let (_dir, file) = file_of(PAGE, 0x33);
+        for to in [a, b] {
+            stream(a, PAGE, 1);
+            assert!(all_units(to, 1, PAGE_READONLY), "guarded at both views");
+            let w = engine.kernel_will_write(Range::new(to as u64, PAGE as u64));
+            stream(a, UNIT as usize, 1);
+            use std::io::Seek;
+            (&file).rewind().unwrap();
+            let mut n = 0;
+            // SAFETY: a view of ours, as long as the read.
+            let ok = unsafe {
+                ReadFile(
+                    file.as_raw_handle(),
+                    to as *mut u8,
+                    PAGE as u32,
+                    &mut n,
+                    std::ptr::null_mut(),
+                )
+            };
+            assert_ne!(ok, 0, "{}", std::io::Error::last_os_error());
+            engine.kernel_wrote(w);
+            assert_eq!((n as usize, byte(a + 100)), (PAGE, 0x33));
+        }
+        release_views(&pages, &[a, b]);
+    }
+
+    /// The title opens a page guarded early with its own `VirtualProtect`: the
+    /// shadow follows, or the arm would leave the guard out and the title's
+    /// stores would never reach the card.
+    #[test]
+    fn serial_prearm_the_titles_own_protection_is_seen() {
+        let _serial = serial_guard();
+        if !prearms_here() || !victory_mem::committed::enabled() {
+            return;
+        }
+        let (pages, a, engine) = attached(1);
+        let p = page_id(pages[0]);
+        stream(a, PAGE, 1);
+        let mut old = 0;
+        let ok = crate::modules::memory::VirtualProtect(
+            a as *const c_void,
+            2 * UNIT as usize,
+            PAGE_READWRITE,
+            &mut old,
+        );
+        assert_ne!(ok, 0);
+        assert_eq!(release_backs(&engine, a, &[p]), 1);
+        assert!(all_units(a, 1, PAGE_READONLY));
+        store(a, 2);
+        assert_eq!(engine.guards.counters().write_faults, 1);
+        release(&pages, a);
+    }
+
+    /// A page guarded early is, for the title, what it mapped: the same map
+    /// again changes nothing, and a second view starts guarded as well, so that
+    /// the release has no call to make for either.
+    #[test]
+    fn serial_prearm_follows_new_views() {
+        let _serial = serial_guard();
+        if !prearms_here() || !prearm_new_view_on() {
+            return;
+        }
+        let (pages, a, engine) = attached(2);
+        let ps: Vec<PhysPage> = pages.iter().map(|&p| page_id(p)).collect();
+        stream(a, 2 * PAGE, 1);
+        assert_eq!(
+            XMemMapPhysicalPages(a as *mut c_void, 2, pages.as_ptr()),
+            a as *mut c_void
+        );
+        if remap_opt() {
+            assert!(all_units(a, 2, PAGE_READONLY), "not mapped again");
+        }
+        let b = XMemVirtualAlloc(
+            std::ptr::null_mut(),
+            2 * PAGE,
+            MEM_RESERVE | PAGES_64K,
+            0,
+            PAGE_READWRITE,
+        ) as usize;
+        stream(a, 2 * PAGE, 1);
+        let _ = prearm::take_prearm_counts();
+        assert_eq!(
+            XMemMapPhysicalPages(b as *mut c_void, 2, pages.as_ptr()),
+            b as *mut c_void
+        );
+        let c = prearm::take_prearm_counts();
+        assert_eq!((c.new_view, c.os), (2, 1));
+        assert!(all_units(b, 2, PAGE_READONLY));
+        assert_eq!(release_backs(&engine, a, &ps), 0);
+        store(b, 3);
+        assert_eq!(engine.guards.counters().write_faults, 1);
+        assert_eq!(byte(a + 8), 3);
+        release_views(&pages, &[a, b]);
+    }
+
+    /// Streams, title stores from two threads, remaps and releases on the same
+    /// pages at once: no store is lost, no fault is taken for the title's own
+    /// (which would end the process), nothing waits for ever.
+    #[test]
+    fn serial_prearm_stores_streams_and_remaps_at_once() {
+        const N: usize = 8;
+        let _serial = serial_guard();
+        if !prearms_here() {
+            return;
+        }
+        let (pages, a, engine) = attached(N);
+        let ps: Vec<PhysPage> = pages.iter().map(|&p| page_id(p)).collect();
+        // A second reservation, whose views come and go.
+        let b = XMemVirtualAlloc(
+            std::ptr::null_mut(),
+            N * PAGE,
+            MEM_RESERVE | PAGES_64K,
+            0,
+            PAGE_READWRITE,
+        ) as usize;
+        let until = std::time::Instant::now() + std::time::Duration::from_secs(3);
+        let go = || std::time::Instant::now() < until;
+        std::thread::scope(|s| {
+            s.spawn(|| {
+                while go() {
+                    // The first unit of each page is the streams'.
+                    for k in 0..N {
+                        stream(a + k * PAGE, UNIT as usize, 1);
+                        for v in 0..COOL {
+                            stream(a + k * PAGE, 16, v);
+                        }
+                    }
+                }
+            });
+            // Two threads that fault on the same pages, each in units of its own.
+            for t in 1..3usize {
+                s.spawn(move || {
+                    let mut i = 0u8;
+                    while go() {
+                        i = i.wrapping_add(1);
+                        for k in 0..N {
+                            let at = a + k * PAGE + t * UNIT as usize;
+                            store(at, i);
+                            assert_eq!(byte(at + 8), i);
+                        }
+                    }
+                });
+            }
+            s.spawn(|| {
+                while go() {
+                    let to = b as *mut c_void;
+                    assert_eq!(XMemMapPhysicalPages(to, N, pages.as_ptr()), to);
+                    store(b + 5 * UNIT as usize, 1);
+                    assert_eq!(XMemMapPhysicalPages(to, N, std::ptr::null()), to);
+                }
+            });
+            s.spawn(|| {
+                let mut round = 0;
+                while go() {
+                    round += 1;
+                    for (k, &p) in ps.iter().enumerate() {
+                        let named = Range::new((a + k * PAGE) as u64, 4);
+                        let plan = engine.begin_submission(round, &[named]);
+                        for &p in &plan.back {
+                            engine.backed(
+                                p,
+                                Backing {
+                                    block: 0,
+                                    page: k as u32,
+                                },
+                            );
+                        }
+                        match engine.arm_split_fresh(&plan, true) {
+                            Some(ops) => engine.arm_protect(&ops),
+                            None => engine.arm(&plan),
+                        }
+                        engine.take_binds();
+                        // Given up, as a reclaim does: nobody's again.
+                        engine.reclaim_pages(round + 100, 1, &[p]);
+                    }
+                }
+            });
+        });
         release_views(&pages, &[a]);
     }
 

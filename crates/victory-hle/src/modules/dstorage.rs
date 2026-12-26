@@ -2062,7 +2062,7 @@ impl Lanes {
                 late::taken()
             );
             tracing::info!(
-                "dstorage: last {:.1} s reqs={} mb={:.0} {}{}{}{}{}",
+                "dstorage: last {:.1} s reqs={} mb={:.0} {}{}{}{}{}{}",
                 info_elapsed.as_secs_f64(),
                 self.info.0,
                 self.info.1 as f64 / 1e6,
@@ -2070,7 +2070,8 @@ impl Lanes {
                 inflate,
                 batch,
                 gpu,
-                bound
+                bound,
+                prof::prearm_line()
             );
             // Wave 27B's line, over the same 10 s.
             static W27B_FRAMES: AtomicU64 = AtomicU64::new(0);

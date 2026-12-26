@@ -66,6 +66,7 @@
 
 use crate::fxhash::{SwitchHashMap as HashMap, SwitchHashSet as HashSet};
 
+use crate::ceiling::{AtCeiling, at_ceiling};
 use crate::sync::{Mutex, MutexGuard, PoisonError};
 
 use crate::final_class::FinalUnits;
@@ -1658,8 +1659,10 @@ impl GuardTable {
     }
 
     /// A panic elsewhere must not turn every later fault into a panic.
-    fn lock(&self) -> MutexGuard<'_, Inner> {
-        self.inner.lock().unwrap_or_else(PoisonError::into_inner)
+    /// The table's one lock, its holder at the ceiling: every fault, arm,
+    /// claim and CPU watch take goes through it.
+    fn lock(&self) -> AtCeiling<MutexGuard<'_, Inner>> {
+        at_ceiling(|| self.inner.lock().unwrap_or_else(PoisonError::into_inner))
     }
 
     // ---- fault path (title threads) ---------------------------------------
@@ -2934,6 +2937,36 @@ impl GuardTable {
         pages
             .iter()
             .map(|p| inner.pages.get(p).map_or(0, |g| g.part))
+            .collect()
+    }
+
+    /// Whether each of `pages` is nobody's here: not tracked, or tracked open
+    /// with no watch over it and not the card's ([`crate::engine::prearm`]).
+    pub fn unguarded_many(&self, pages: &[PhysPage]) -> Vec<bool> {
+        let inner = self.lock();
+        pages
+            .iter()
+            .map(|p| {
+                (inner.pages.get(p))
+                    .is_none_or(|g| g.protect == Protect::Open && g.watched == 0 && !g.card)
+            })
+            .collect()
+    }
+
+    /// The units of each of `pages` that are open as far as the table goes (of
+    /// a page it does not track, all): closed at a view, they only wait for a
+    /// fault to open them there.
+    pub fn open_units_many(&self, pages: &[PhysPage]) -> Vec<u16> {
+        let inner = self.lock();
+        pages
+            .iter()
+            .map(|p| {
+                inner.pages.get(p).map_or(ALL, |g| match g.protect {
+                    Protect::Open => ALL,
+                    Protect::WriteGuard => !(g.armed | g.part),
+                    Protect::NoAccess => 0,
+                })
+            })
             .collect()
     }
 

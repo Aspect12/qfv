@@ -110,6 +110,7 @@ mod own_write;
 pub mod p99;
 #[cfg(all(test, not(loom)))]
 mod p99_tests;
+pub mod prearm;
 mod tex_bypass;
 
 pub use census::BackedCensus;
@@ -129,6 +130,7 @@ use std::time::Duration;
 pub use tex_bypass::TexBypassCounters;
 pub(crate) use tex_bypass::covered;
 
+use crate::ceiling::{AtCeiling, at_ceiling};
 pub use crate::guard::{CopyBackExec, Touch};
 use crate::guard::{GuardOp, GuardTable, Hit, UNIT};
 use crate::log::{Producer, TEXTURE_GAP, WriteLog};
@@ -371,6 +373,23 @@ pub trait Protector: Send + Sync {
         let _ = target;
         self.protect(ops);
     }
+
+    /// Write-guards pages the guard table does not track, ahead of their arm
+    /// ([`Engine::prearm`], `ops` one whole page each). The protector may
+    /// leave some open.
+    fn prearm(&self, ops: &[GuardOp]) -> prearm::Prearmed {
+        self.protect(ops);
+        prearm::Prearmed {
+            pages: ops.len() as u64,
+            ..Default::default()
+        }
+    }
+
+    /// Appends the pages that title addresses `range` show, inside the page
+    /// table's window or not (called with none of the engine's locks held).
+    fn pages_shown(&self, range: Range, out: &mut Vec<PhysPage>) {
+        let _ = (range, out);
+    }
 }
 
 /// Who asked for a protection change (the per-source counters of
@@ -403,10 +422,12 @@ pub enum Vp {
     /// CPU watches and texture-source guards following the title's
     /// `map`/`unmap` of the pages under them (counted as `watch` before).
     Remap,
+    /// Pages guarded ahead of their arm ([`prearm`]).
+    Prearm,
 }
 
 /// Number of [`Vp`] sources.
-pub const VP_SOURCES: usize = 12;
+pub const VP_SOURCES: usize = 13;
 /// Names of the [`Vp`] sources, in order.
 pub const VP_NAMES: [&str; VP_SOURCES] = [
     "arm",
@@ -421,6 +442,7 @@ pub const VP_NAMES: [&str; VP_SOURCES] = [
     "kernel",
     "reclaim",
     "remap",
+    "prearm",
 ];
 
 /// OS protection calls the protector made (one per `VirtualProtect`),
@@ -595,6 +617,7 @@ pub fn rearm_batch_totals() -> [u64; RB_N] {
 pub(crate) trait ProtectAs {
     fn protect_as(&self, src: Vp, ops: &[GuardOp]);
     fn protect_in_range_as(&self, src: Vp, ops: &[GuardOp], target: Range);
+    fn prearm_as(&self, ops: &[GuardOp]) -> prearm::Prearmed;
 }
 
 impl<P: Protector + ?Sized> ProtectAs for P {
@@ -627,6 +650,18 @@ impl<P: Protector + ?Sized> ProtectAs for P {
         let was = OS_SOURCE.with(|c| c.replace(src as u8));
         self.protect_in_range(ops, target);
         OS_SOURCE.with(|c| c.set(was));
+    }
+
+    fn prearm_as(&self, ops: &[GuardOp]) -> prearm::Prearmed {
+        use std::sync::atomic::Ordering::Relaxed;
+        let was = OS_SOURCE.with(|c| c.replace(Vp::Prearm as u8));
+        let did = self.prearm(ops);
+        OS_SOURCE.with(|c| c.set(was));
+        let c = &VP_COUNTS[Vp::Prearm as usize];
+        c[0].fetch_add(1, Relaxed);
+        c[1].fetch_add(did.pages, Relaxed);
+        c[2].fetch_add(did.pages * 16, Relaxed);
+        did
     }
 }
 
@@ -702,6 +737,8 @@ pub struct KernelWrite {
     range: Range,
     /// The units this write pinned: `(page, units)`.
     pins: Vec<(PhysPage, u16)>,
+    /// The pages it keeps from an early guard ([`prearm`]).
+    held: Vec<PhysPage>,
     /// Who writes (`final_class::with_source` at the announce, or
     /// [`set_source`](KernelWrite::set_source) after).
     source: crate::final_class::Source,
@@ -912,6 +949,10 @@ pub struct Engine {
     rearm_opt: std::sync::atomic::AtomicU8,
     /// What protecting a run of pages costs, for [`arm_parts`].
     run_cost: arm_parts::RunCost,
+    /// Pages under kernel writes, and whether a page was ever guarded ahead of
+    /// its arm ([`prearm`]).
+    kernel_holds: prearm::KernelHolds,
+    prearmed: std::sync::atomic::AtomicBool,
     /// H32: `VICTORY_VK_TEX_REARM_BUSY_MAX` (`u8::MAX`: the env's).
     rearm_busy_max: std::sync::atomic::AtomicU8,
 }
@@ -1091,14 +1132,14 @@ impl Engine {
     }
 
     #[inline]
-    fn lock_protect_page(&self, page: PhysPage) -> MutexGuard<'_, ()> {
-        locked(&self.protect[Self::protect_shard(page)])
+    fn lock_protect_page(&self, page: PhysPage) -> AtCeiling<MutexGuard<'_, ()>> {
+        at_ceiling(|| locked(&self.protect[Self::protect_shard(page)]))
     }
 
     fn lock_protect_pages(
         &self,
         pages: &[PhysPage],
-    ) -> [Option<MutexGuard<'_, ()>>; PROTECT_SHARDS] {
+    ) -> AtCeiling<[Option<MutexGuard<'_, ()>>; PROTECT_SHARDS]> {
         let mask = if pages.len() >= PROTECT_SHARDS {
             u64::MAX
         } else {
@@ -1108,12 +1149,14 @@ impl Engine {
             }
             m
         };
-        std::array::from_fn(|i| {
-            if (mask >> i) & 1 != 0 {
-                Some(locked(&self.protect[i]))
-            } else {
-                None
-            }
+        at_ceiling(|| {
+            std::array::from_fn(|i| {
+                if (mask >> i) & 1 != 0 {
+                    Some(locked(&self.protect[i]))
+                } else {
+                    None
+                }
+            })
         })
     }
 
@@ -1123,7 +1166,7 @@ impl Engine {
     fn lock_protect_some(
         &self,
         pages: &[PhysPage],
-    ) -> Option<([Option<MutexGuard<'_, ()>>; PROTECT_SHARDS], u64)> {
+    ) -> Option<(AtCeiling<[Option<MutexGuard<'_, ()>>; PROTECT_SHARDS]>, u64)> {
         let mut mask = 0u64;
         for &p in pages {
             mask |= 1u64 << Self::protect_shard(p);
@@ -1131,18 +1174,20 @@ impl Engine {
         if mask.count_ones() as usize > PROTECT_SOME_MAX {
             return None;
         }
-        let g = std::array::from_fn(|i| {
-            if (mask >> i) & 1 != 0 {
-                Some(locked(&self.protect[i]))
-            } else {
-                None
-            }
+        let g = at_ceiling(|| {
+            std::array::from_fn(|i| {
+                if (mask >> i) & 1 != 0 {
+                    Some(locked(&self.protect[i]))
+                } else {
+                    None
+                }
+            })
         });
         Some((g, mask))
     }
 
-    fn lock_protect_all(&self) -> [MutexGuard<'_, ()>; PROTECT_SHARDS] {
-        std::array::from_fn(|i| locked(&self.protect[i]))
+    fn lock_protect_all(&self) -> AtCeiling<[MutexGuard<'_, ()>; PROTECT_SHARDS]> {
+        at_ceiling(|| std::array::from_fn(|i| locked(&self.protect[i])))
     }
 
     /// H32: the mask of `pages`' protect shards, every shard when they are
@@ -1167,7 +1212,8 @@ impl Engine {
     fn try_lock_protect_mask(
         &self,
         mask: u64,
-    ) -> Option<[Option<MutexGuard<'_, ()>>; PROTECT_SHARDS]> {
+    ) -> Option<AtCeiling<[Option<MutexGuard<'_, ()>>; PROTECT_SHARDS]>> {
+        let _up = crate::ceiling::raise_for_mem();
         let mut out: [Option<MutexGuard<'_, ()>>; PROTECT_SHARDS] = std::array::from_fn(|_| None);
         for (i, slot) in out.iter_mut().enumerate() {
             if (mask >> i) & 1 == 0 {
@@ -1179,13 +1225,13 @@ impl Engine {
                 Err(std::sync::TryLockError::WouldBlock) => return None,
             });
         }
-        Some(out)
+        Some(at_ceiling(|| out))
     }
 
     /// A test holds protect shard of `page` (H32: a busy shard for the
     /// batched re-arm).
     #[cfg(test)]
-    pub(crate) fn hold_protect_of(&self, page: PhysPage) -> MutexGuard<'_, ()> {
+    pub(crate) fn hold_protect_of(&self, page: PhysPage) -> AtCeiling<MutexGuard<'_, ()>> {
         self.lock_protect_page(page)
     }
 
@@ -1226,6 +1272,8 @@ impl Engine {
             unpin_log: Mutex::new(Vec::new()),
             rearm_opt: std::sync::atomic::AtomicU8::new(0),
             run_cost: Default::default(),
+            kernel_holds: Default::default(),
+            prearmed: Default::default(),
             rearm_busy_max: std::sync::atomic::AtomicU8::new(u8::MAX),
         }
     }
@@ -3875,10 +3923,14 @@ impl Engine {
     /// **Locks.** Title threads, no backend lock: `on_touch`'s for a page to
     /// fetch, then `protect` and the guard table.
     pub fn kernel_will_write(&self, range: Range) -> KernelWrite {
-        let mut pins = Vec::new();
+        // The title's streaming thread, below its job threads, takes locks
+        // here that the submit path wants.
+        let _up = crate::ceiling::raise_for_mem();
+        let (mut pins, mut held) = (Vec::new(), Vec::new());
         if let Some(protector) = self.protector.get()
             && !range.is_empty()
         {
+            held = self.hold_for_kernel(protector.as_ref(), range);
             let runs = self.class_b_runs(&[range]);
             if !runs.is_empty() {
                 for r in &runs {
@@ -3912,6 +3964,7 @@ impl Engine {
         KernelWrite {
             range,
             pins,
+            held,
             source: crate::final_class::current_source(),
         }
     }
@@ -3924,6 +3977,8 @@ impl Engine {
     /// a backed page's bytes are pushed. A range with no home (a heap buffer)
     /// records nothing.
     pub fn kernel_wrote(&self, w: KernelWrite) {
+        let _up = crate::ceiling::raise_for_mem();
+        self.end_kernel_hold(&w.held);
         if !w.pins.is_empty() {
             let pages: Vec<PhysPage> = w.pins.iter().map(|&(p, _)| p).collect();
             if let Some((_p, _mask)) = self.lock_protect_some(&pages) {

@@ -14,6 +14,16 @@
 //! (with the pages' protect shards held) waits for up to 64 calls. So
 //! [`RunCost`] keeps how many calls the last runs took, and while that is more
 //! than one for every two pages a part is no longer than it was before.
+//!
+//! **Why the views stay a page each** (4.9 pages a call in a drive, run 2903).
+//! `XMemMapPhysicalPages` makes one view of a run of pages already. The scatter
+//! form and the card's page mappings could map a run as one only if its
+//! placeholders were joined first (`MEM_COALESCE_PLACEHOLDERS`), and the title
+//! changes such pages one by one later: each change would then unmap the whole
+//! view and map the rest again, with every page of it gone for a moment and its
+//! guards to set anew. The calls are made ahead of the release instead
+//! ([`prearm`](super::prearm)). Nor can a view be mapped read-only at once: it
+//! could never be made writable after.
 
 use std::ops::Range;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
@@ -41,13 +51,13 @@ impl RunCost {
     }
 
     /// Runs are cheaper than their pages one by one.
-    fn joins(&self) -> bool {
+    pub(super) fn joins(&self) -> bool {
         let v = self.0.load(Relaxed);
         2 * (v & 0xffff_ffff) <= v >> 32
     }
 }
 
-fn follows(a: PhysPage, b: PhysPage) -> bool {
+pub(super) fn follows(a: PhysPage, b: PhysPage) -> bool {
     a.section == b.section && a.page.checked_add(1) == Some(b.page)
 }
 
@@ -59,7 +69,12 @@ fn op_follows(a: &GuardOp, b: &GuardOp) -> bool {
 
 /// Cuts `v` into parts of `least`, each a run longer if a run goes on there,
 /// up to `most`. The end of each part.
-fn cut<T>(v: &[T], least: usize, most: usize, follows: impl Fn(&T, &T) -> bool) -> Vec<usize> {
+pub(super) fn cut<T>(
+    v: &[T],
+    least: usize,
+    most: usize,
+    follows: impl Fn(&T, &T) -> bool,
+) -> Vec<usize> {
     let mut ends = Vec::with_capacity(v.len().div_ceil(least));
     let mut at = 0;
     while at < v.len() {

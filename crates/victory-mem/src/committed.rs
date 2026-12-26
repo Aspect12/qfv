@@ -204,6 +204,21 @@ pub fn note_committed(at: u64, len: u64, protect: u32) {
         k.runtime.remove(s, e);
         k.verified.remove(s, e);
     }
+    drop(k);
+    if let Some(f) = TITLE_PROTECTION.get() {
+        f(at, len);
+    }
+}
+
+/// [`on_title_protection`]'s.
+static TITLE_PROTECTION: std::sync::OnceLock<fn(u64, u64)> = std::sync::OnceLock::new();
+
+/// `f(at, len)` runs after the title committed or protected `[at, at + len)`
+/// itself, with no lock of this module held (once per process: a second is
+/// ignored). xmem looks there whether the protections it remembers still are
+/// what it set.
+pub fn on_title_protection(f: fn(u64, u64)) {
+    let _ = TITLE_PROTECTION.set(f);
 }
 
 /// Whether all of `[at, at + len)` is known committed and readable (empty:

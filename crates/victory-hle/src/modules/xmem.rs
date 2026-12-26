@@ -14,7 +14,8 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, LazyLock, Mutex, MutexGuard};
 
 use victory_gpu::title_timeline::{self, Title};
-use victory_mem::ceiling::{self, Ceiling};
+use victory_mem::PhysPage;
+use victory_mem::ceiling::{self, AtCeiling, Ceiling, at_ceiling};
 use windows_sys::Win32::Foundation::{
     CloseHandle, ERROR_COMMITMENT_LIMIT, HANDLE, INVALID_HANDLE_VALUE,
 };
@@ -1101,7 +1102,9 @@ impl Section {
             self.2.set_range(pages);
             return true;
         }
-        let _g = self.2.lock.lock().unwrap_or_else(|e| e.into_inner());
+        // (A DirectStorage worker commits under it, and the release that reads
+        // the next page waits.)
+        let _g = at_ceiling(|| self.2.lock.lock().unwrap_or_else(|e| e.into_inner()));
         if !self.2.all_set(pages.clone()) {
             if !commit(first, last - first) {
                 return false;
@@ -1221,7 +1224,7 @@ static PHYSICAL: LazyLock<Mutex<Physical>> = LazyLock::new(|| {
 /// side's remapping lock, held until dropped. Counted for the DirectStorage
 /// summary: the wait for each (`map_lock_wait`, `remap_wait`).
 struct Changing {
-    physical: MutexGuard<'static, Physical>,
+    physical: AtCeiling<MutexGuard<'static, Physical>>,
     _remapping: victory_gpu::Remapping,
     /// The title changes mappings on a thread below its job threads, which
     /// the frame's threads then wait for (last: the locks go first).
@@ -1397,6 +1400,12 @@ fn committed_read_write(at: usize, len: usize) -> bool {
         && info.BaseAddress as usize + info.RegionSize >= at + len
 }
 
+/// Whether the page shown at `at` is what a fresh view of it would be, as far
+/// as the title can tell: read-write, or guarded ahead of its arm.
+fn as_a_fresh_view(at: usize) -> bool {
+    committed_read_write(at, PAGE) || engine::left_prearmed(at)
+}
+
 /// Whether a view shows `slice`'s pages over all of `[at, at + len)` now.
 fn shows(physical: &Physical, at: usize, len: usize, slice: &Slice) -> bool {
     physical
@@ -1443,12 +1452,15 @@ fn map_changes_nothing(physical: &Physical, base: usize, n: usize, pages: *const
         physical
             .pages
             .get(p)
-            .is_some_and(|s| shows(physical, at, PAGE, s) && committed_read_write(at, PAGE))
+            .is_some_and(|s| shows(physical, at, PAGE, s) && as_a_fresh_view(at))
     })
 }
 
-fn physical() -> MutexGuard<'static, Physical> {
-    match PHYSICAL.try_lock() {
+/// The page table, its holder at the ceiling (`VICTORY_MEM_PROTECT_CEILING`):
+/// the title's mapping calls, DirectStorage's workers and the card's page
+/// mappings all take it.
+fn physical() -> AtCeiling<MutexGuard<'static, Physical>> {
+    at_ceiling(|| match PHYSICAL.try_lock() {
         Ok(physical) => physical,
         Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
         Err(std::sync::TryLockError::WouldBlock) => {
@@ -1458,7 +1470,7 @@ fn physical() -> MutexGuard<'static, Physical> {
             super::dstorage::prof::lock_wait(super::dstorage::prof::Phase::PhysicalLock, since);
             physical
         }
-    }
+    })
 }
 
 /// `count` is in and out (pages wanted, pages given); all or nothing here.
@@ -1890,13 +1902,28 @@ fn merge_spans(mut pieces: Vec<(usize, usize, usize)>) -> Vec<(usize, usize, usi
 /// (`victory_gpu::title_memory_written`). Call when the bytes are there, and without the page table's lock ([`shown_at`]
 /// takes and leaves it).
 pub(crate) fn pages_written(pages: &[usize], offset: usize, len: usize) {
-    let _up = ceiling::raise();
+    let up = ceiling::raise();
     // The ring's arena holds copies of its pages (`ring`): the bytes there.
     ring::storage_written(pages, offset, len);
     // The vk backend's memory engine, when there is one.
     engine::written(pages, offset, len);
     for (at, bytes) in shown_at(pages, offset, len) {
         victory_gpu::title_memory_written(at, bytes);
+    }
+    drop(up);
+    if engine::prearms() {
+        let runs = runs(pages, offset, len).unwrap_or_default();
+        engine::prearm_written(
+            runs.iter()
+                .flat_map(|(first, n)| {
+                    let page = engine::page_of(first);
+                    (0..*n as u32).map(move |k| PhysPage {
+                        page: page.page + k,
+                        ..page
+                    })
+                })
+                .collect(),
+        );
     }
 }
 
@@ -2003,9 +2030,24 @@ impl Written {
     /// side at every title address that shows the bytes (runs merged
     /// across requests). Takes the page table's lock itself: call without
     /// it.
+    ///
+    /// Then the pages are guarded ahead of the release that gives them to the
+    /// card (`engine::prearm_written`), before the title hears that they are
+    /// there: at the thread's own priority, but for the locks.
     pub(crate) fn notify(mut self) {
         let after = std::mem::take(&mut self.after);
+        let pages: Vec<PhysPage> = if engine::prearms() {
+            self.pages
+                .values()
+                .map(|(s, _)| engine::page_of(s))
+                .collect()
+        } else {
+            Vec::new()
+        };
         self.notify_pages();
+        if !pages.is_empty() {
+            engine::prearm_written(pages);
+        }
         for f in after {
             f();
         }
@@ -2450,9 +2492,8 @@ fn alias_changes_nothing(physical: &Physical, to: usize, from: usize, len: usize
         return false;
     }
     (0..len).step_by(PAGE).all(|k| {
-        slice_shown(physical, from + k).is_some_and(|s| {
-            shows(physical, to + k, PAGE, &s) && committed_read_write(to + k, PAGE)
-        })
+        slice_shown(physical, from + k)
+            .is_some_and(|s| shows(physical, to + k, PAGE, &s) && as_a_fresh_view(to + k))
     })
 }
 

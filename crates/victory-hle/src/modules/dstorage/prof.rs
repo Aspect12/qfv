@@ -266,6 +266,21 @@ pub(crate) fn plain_in_view(bytes: usize) {
     KINDS10[3].fetch_add(bytes as u64, Relaxed);
 }
 
+/// Pages guarded ahead of the release that gives them to the card, since the
+/// last call (`victory_mem::engine::prearm::PrearmCounts`); empty with
+/// `VICTORY_VK_PREARM_DSTORAGE=0`.
+pub(crate) fn prearm_line() -> String {
+    use victory_mem::engine::prearm::{prearm_on, take_prearm_counts};
+    if !prearm_on() {
+        return String::new();
+    }
+    let c = take_prearm_counts();
+    format!(
+        " ds_prearm=[pages={} os={} skipped={} unbacked_faults={} new_view={} left={} cooled={} kernel_opened={}]",
+        c.pages, c.os, c.skipped, c.unbacked_faults, c.new_view, c.left, c.cooled, c.kernel_opened
+    )
+}
+
 /// The 10 s info line's figures (always on), since the last one: by
 /// destination, MB (to a title address, of which in views of physical
 /// pages; through one page window; through a buffer); then workers (time
