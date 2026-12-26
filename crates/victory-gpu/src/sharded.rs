@@ -59,6 +59,11 @@ impl<const N: usize> ShardedSet<N> {
         self.0[part()].0[i].fetch_add(n, Relaxed);
     }
 
+    /// Counter `i`'s sum so far (never taken).
+    pub(crate) fn sum(&self, i: usize) -> u64 {
+        self.0.iter().map(|p| p.0[i].load(Relaxed)).sum()
+    }
+
     /// Each counter's sum since the last take.
     pub(crate) fn take(&self) -> [u64; N] {
         let mut sums = [0u64; N];

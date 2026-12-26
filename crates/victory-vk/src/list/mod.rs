@@ -47,6 +47,7 @@ pub mod rgb9e5;
 pub mod rr_guides;
 pub mod rv_ring;
 mod stage_track;
+mod tally;
 #[cfg(test)]
 mod test_shaders;
 pub mod twin_copy;
@@ -66,7 +67,7 @@ use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 /// else), the times queued values were kept past a texture-only barrier or
 /// op, the barriers whose source is `ALL_COMMANDS` (real drains, alias
 /// discards included) and the queued value writes dropped as overwritten.
-static DRAIN_COUNTERS: [AtomicU64; DC_LEN] = [const { AtomicU64::new(0) }; DC_LEN];
+static DRAIN_COUNTERS: tally::Tally<DC_LEN> = tally::Tally::new();
 
 /// Why an open render pass was ended (the `end_pass` drain counter split
 /// by cause, `PASS_COUNTERS[why]`).
@@ -118,7 +119,7 @@ const PC_LEN: usize = 17;
 /// Pass ends by [`PassEnd`], then passes begun, passes ended with no draw
 /// or clear in them, command buffers ended, and those with nothing
 /// recorded (10 s, beside [`DRAIN_COUNTERS`]).
-static PASS_COUNTERS: [AtomicU64; PC_LEN] = [const { AtomicU64::new(0) }; PC_LEN];
+static PASS_COUNTERS: tally::Tally<PC_LEN> = tally::Tally::new();
 const DC_NARROWED: usize = 5;
 const DC_COALESCED: usize = 6;
 const DC_DROPPED: usize = 7;
@@ -532,7 +533,7 @@ impl Recorder {
 
 /// [`Recorder::console_sync`]'s calls: cache flags only (nothing
 /// recorded), switched off, a barrier, a barrier that ended an open pass.
-static SYNC_COUNTS: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+static SYNC_COUNTS: tally::Tally<4> = tally::Tally::new();
 
 /// Every 10 s: [`SYNC_COUNTS`] (and zeroes them).
 fn report_sync_counts() {
@@ -549,7 +550,7 @@ fn report_sync_counts() {
             .compare_exchange(prev, now_ms, Ordering::Relaxed, Ordering::Relaxed)
             .is_ok()
     {
-        let c: [u64; 4] = std::array::from_fn(|i| SYNC_COUNTS[i].swap(0, Ordering::Relaxed));
+        let c = SYNC_COUNTS.take();
         tracing::info!(
             cache_only = c[0],
             off = c[1],
@@ -575,10 +576,8 @@ fn report_drain_counters() {
             .compare_exchange(prev, now_ms, Ordering::Relaxed, Ordering::Relaxed)
             .is_ok()
     {
-        let c: [u64; DC_LEN] =
-            std::array::from_fn(|i| DRAIN_COUNTERS[i].swap(0, Ordering::Relaxed));
-        let pc: [u64; PC_LEN] =
-            std::array::from_fn(|i| PASS_COUNTERS[i].swap(0, Ordering::Relaxed));
+        let c = DRAIN_COUNTERS.take();
+        let pc = PASS_COUNTERS.take();
         let why: Vec<String> = PASS_END_NAMES
             .iter()
             .zip(&pc)
@@ -3810,8 +3809,8 @@ impl Recorder {
     pub fn note_named_as(&mut self, r: victory_mem::Range, site: &'static str) {
         if crate::vram::named_sites_on() {
             crate::vram::note_named_site(r.start, r.end.saturating_sub(r.start), site);
-        crate::mem::sparse::strong::kinds::note(r, site);
         }
+        crate::mem::sparse::strong::kinds::note(r, site);
         self.note_named(r);
     }
 
@@ -3859,8 +3858,8 @@ impl Recorder {
         if crate::mem::copyback::verify_on() {
             crate::mem::copyback::note_write_site(r, site);
         }
-        crate::mem::sparse::strong::kinds::note(r, site);
         watch_write(r, site);
+        crate::mem::sparse::strong::kinds::note(r, site);
         self.note_gpu_write(r);
     }
 
@@ -7610,6 +7609,9 @@ mod tests {
     // AMD blocker 2: the title's D24S8 on D32S8 images (`DEPTH24F`, the twin
     // programs and the twins' buffer route on a D32S8 plane).
     mod d32s8_tests;
+
+    // The counters every recording thread adds to.
+    mod tally_tests;
 
     // Wave 19A: whole-target clears as the next pass's load op.
     mod fast_clear_tests;
