@@ -73,6 +73,53 @@ fn p99_bench_names_and_take() {
     }
 }
 
+/// As [`p99_bench_names_and_take`], with one release in 17 of the frame
+/// before (a list the other queue held over the frame's end): what the names
+/// and the takes of a whole frame cost, staggered and not.
+#[test]
+#[ignore]
+fn p99_bench_take_with_queues_a_frame_apart() {
+    for (stagger, late) in [(false, false), (false, true), (true, false), (true, true)] {
+        let pages = 65_536u32;
+        let t = crate::page::PageTable::new(Range::new(BASE, u64::from(pages) * PAGE));
+        t.force_done_rule(16, stagger);
+        for p in 0..pages {
+            t.map(BASE + u64::from(p) * PAGE, pg(p));
+        }
+        let all = Range::new(BASE, u64::from(pages) * PAGE);
+        t.name(all);
+        let back = t.take_newly_named(0).back;
+        let e: Vec<_> = back.iter().map(|&p| (p, bk(p.page))).collect();
+        t.set_backings_many(&e, |_, _, _| {});
+        t.take_binds();
+        let mut us = Vec::new();
+        let mut stamped = 0u64;
+        for frame in 1..=320u32 {
+            let t0 = std::time::Instant::now();
+            for k in 0..17 {
+                let f = if late && k == 2 { frame - 1 } else { frame };
+                t.start_frame(f);
+                t.name(all);
+                let n = t.take_newly_named(f).stamped;
+                if frame > 32 {
+                    stamped += u64::from(n);
+                }
+            }
+            if frame > 32 {
+                us.push(t0.elapsed().as_secs_f64() * 1e6);
+            }
+        }
+        let mean = us.iter().sum::<f64>() / us.len() as f64;
+        percentiles(
+            &format!(
+                "stagger={stagger} late={late}: mean {mean:.0} us, {} looked up a frame",
+                stamped / us.len() as u64
+            ),
+            us,
+        );
+    }
+}
+
 /// `take_unkept` with `kept` hot runs, half of them re-armed by the arm.
 #[test]
 #[ignore]
@@ -271,6 +318,39 @@ fn p99_staggered_done_bits_back_every_named_page_and_keep_stamps_fresh() {
         let n = t.take_newly_named(frame).stamped;
         assert!(n <= N / STRIDE + 64, "{n} pages looked up in one frame");
     }
+}
+
+/// Releases of two queues a frame or a few apart: a release of an earlier
+/// frame looks nothing up again, and the pages stay fresh; a frame far back
+/// (the count started again) still clears every bit.
+#[test]
+fn p99_a_release_of_an_earlier_frame_clears_no_done_bits() {
+    const STRIDE: u32 = 16;
+    const N: u32 = 64 * 64;
+    let window = Range::new(BASE, u64::from(N) * PAGE);
+    let t = crate::page::PageTable::new(window);
+    t.force_done_rule(STRIDE, true);
+    for p in 0..N {
+        t.map(BASE + u64::from(p) * PAGE, pg(p));
+    }
+    let take = |frame: u32| {
+        t.start_frame(frame);
+        t.name(window);
+        t.take_newly_named(frame)
+    };
+    let e: Vec<_> = take(1).back.iter().map(|&p| (p, bk(p.page))).collect();
+    assert_eq!(e.len() as u32, N);
+    t.set_backings_many(&e, |_, _, ok| assert!(ok));
+    assert_eq!(take(1).stamped, N);
+    for frame in 2..200u32 {
+        let mut looked = 0;
+        for f in [frame, frame - 1, frame, frame.saturating_sub(5), frame] {
+            looked += take(f).stamped;
+        }
+        assert_eq!(looked, N / STRIDE, "frame {frame}");
+        assert!(t.cold(frame, STRIDE + 5, usize::MAX).is_empty());
+    }
+    assert_eq!(take(3).stamped, N, "the frame count started again");
 }
 
 type Os = std::sync::Arc<Mutex<std::collections::HashMap<(PhysPage, u32), Protect>>>;
