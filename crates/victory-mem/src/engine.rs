@@ -123,6 +123,7 @@ use std::sync::OnceLock;
 use std::sync::atomic::AtomicU64 as StdAtomicU64;
 use std::time::Duration;
 pub use tex_bypass::TexBypassCounters;
+pub(crate) use tex_bypass::covered;
 
 pub use crate::guard::{CopyBackExec, Touch};
 use crate::guard::{GuardOp, GuardTable, Hit, UNIT};
@@ -3983,6 +3984,26 @@ impl Engine {
         let card = self.card_owned_pages(walk);
         self.pages
             .shrink_scan(now, rule, |p| card.contains(p), walk)
+    }
+
+    /// [`PageTable::compact_plan`] with the card's pages left where they are.
+    ///
+    /// [`PageTable::compact_plan`]: crate::page::PageTable::compact_plan
+    pub fn compact_plan(
+        &self,
+        rule: crate::page::compact::CompactRule,
+        walk: Walk,
+    ) -> crate::page::compact::CompactPlan {
+        let card = self.card_owned_pages(walk);
+        self.pages.compact_plan(rule, |p| card.contains(p), walk)
+    }
+
+    /// Whether `phys` may get another backing now: it has one in `blocks` (what
+    /// this returns) and is the CPU's. Only the submitting thread claims pages
+    /// for the card, so what it reads here stays so until it submits.
+    pub fn movable(&self, phys: PhysPage, blocks: impl Fn(u32) -> bool) -> Option<Backing> {
+        let b = self.pages.backing(phys)?;
+        (blocks(b.block) && !crate::copy::card_owned(self.owners.owner(phys))).then_some(b)
     }
 
     /// H29 (the budget's reclaim in chunks): of `candidates` (a list

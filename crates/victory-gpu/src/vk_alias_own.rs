@@ -833,17 +833,34 @@ pub(crate) fn exclude_hdr_format(dxgi: u32) -> bool {
     hdr_index(dxgi).is_some_and(|i| exclude_hdr_mask() & (1 << i) != 0)
 }
 
-/// Whether tight-VRAM cards pool float HDR formats (`dxgi=10`, `dxgi=26`) with
-/// a zero-clear on every takeover (`VICTORY_VK_ALIAS_HDR_ZERO_CLEAR`, default
-/// on for tight VRAM when `VICTORY_VK_ALIAS_EXCLUDE_HDR` is unset; `=0` off).
+/// Whether float HDR formats (`dxgi=10`, `dxgi=26`) are pooled, with a
+/// zero-clear on every takeover (`VICTORY_VK_ALIAS_HDR_ZERO_CLEAR`; unset: on
+/// cards of up to 17 GiB; `=0` off; `=1` on). `VICTORY_VK_ALIAS_EXCLUDE_HDR`
+/// still says which formats stay off the pool, where it is set.
+///
+/// They are kept off it for what their old bytes did to the picture
+/// ([`exclude_hdr_format`]). The clear takes those away. What is left of the
+/// difference: a texel that a pass reads and nothing wrote since the takeover
+/// is black here, and what the image held last off the pool. Look at water,
+/// opaque ray-traced reflections and roofs. Each takeover costs a clear, and
+/// the title's own discard is no claim for these ([`title_claim_on`]).
+///
+/// 16 GB cards since 12-25. The saving is less than the figure on the pool's
+/// log line (910 MB for 123 targets): that one adds up every target made since
+/// the start, and a pooled one still needs the tiles no other target has.
 pub(crate) fn hdr_zero_clear_on() -> bool {
-    static ENV: std::sync::OnceLock<Option<bool>> = std::sync::OnceLock::new();
-    let env = *ENV.get_or_init(|| match std::env::var("VICTORY_VK_ALIAS_HDR_ZERO_CLEAR") {
-        Ok(v) if v.trim() == "1" || v.trim().eq_ignore_ascii_case("on") => Some(true),
-        Ok(v) if v.trim() == "0" || v.trim().eq_ignore_ascii_case("off") => Some(false),
-        _ => None,
-    });
-    env.unwrap_or_else(victory_vk::mem::tight_vram)
+    static ENV: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
+    let env = ENV.get_or_init(|| std::env::var("VICTORY_VK_ALIAS_HDR_ZERO_CLEAR").ok());
+    let small = victory_vk::mem::tight_vram() || victory_vk::mem::mid_vram();
+    hdr_zero_clear_for(env.as_deref(), small)
+}
+
+fn hdr_zero_clear_for(env: Option<&str>, small_card: bool) -> bool {
+    match env.map(|v| v.trim().to_ascii_lowercase()).as_deref() {
+        Some("1" | "on") => true,
+        Some("0" | "off") => false,
+        _ => small_card,
+    }
 }
 
 /// Whether pooled float HDR format `dxgi` (`10` = R16G16B16A16_FLOAT, `26` =
@@ -2102,6 +2119,16 @@ mod tests {
         // RGBA8, RGB10A2, R32_FLOAT, D32, R16_FLOAT: not multi-channel float colour.
         for f in [28, 24, 41, 40, 54] {
             assert!(!hdr_float(f), "{f}");
+        }
+    }
+
+    #[test]
+    fn vk_cpu_alias_hdr_zero_clear_follows_the_card_unless_told() {
+        for small in [true, false] {
+            assert_eq!(hdr_zero_clear_for(None, small), small);
+            assert_eq!(hdr_zero_clear_for(Some("junk"), small), small);
+            assert!(hdr_zero_clear_for(Some("1"), small));
+            assert!(!hdr_zero_clear_for(Some(" off "), small));
         }
     }
 

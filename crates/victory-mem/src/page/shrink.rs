@@ -19,7 +19,12 @@ pub struct ShrinkRule {
     /// pages go too. A page that comes back goes to a fuller block, so the
     /// block is empty once its last pages go cold (0: only whole blocks).
     pub thin: u32,
-    /// Most pages to take of such blocks (they free nothing at once).
+    /// Pages not named for more than this many frames go from any block, after
+    /// the thin ones' (`None`: they stay). They empty no block: the pages of
+    /// thin blocks move into the holes ([`compact`](super::compact)).
+    pub deep: Option<u32>,
+    /// Most pages to take of blocks that are not cold whole (they free
+    /// nothing at once).
     pub thin_limit: usize,
     /// Whether pages the last reclaims took and that came back soon count as
     /// in use.
@@ -69,7 +74,7 @@ impl PageTable {
             }
         }
         let mut blocks: Vec<Block> = Vec::new();
-        let mut cold: Vec<(u32, PhysPage)> = Vec::new();
+        let mut cold: Vec<(u32, PhysPage, u32)> = Vec::new();
         self.visit_backed(walk, |inner, phys, info| {
             let at = info.backing.block as usize;
             if at >= blocks.len() {
@@ -95,7 +100,7 @@ impl PageTable {
                 b.card = true;
             } else if age > rule.frames && age < 0x8000_0000 && !recalled() {
                 b.cold += 1;
-                cold.push((at as u32, *phys));
+                cold.push((at as u32, *phys, age));
             }
         });
         let quarter = blocks.iter().map(|b| b.pages).max().unwrap_or(0) / 4;
@@ -120,9 +125,11 @@ impl PageTable {
             let b = blocks[at as usize];
             (b.used(), b.pages, at)
         };
-        cold.retain(|&(at, _)| key(at).0 <= rule.thin);
-        cold.sort_unstable_by_key(|&(at, phys)| (key(at), phys));
-        let whole = cold.partition_point(|&(at, _)| key(at).0 == 0);
+        cold.retain(|&(at, _, age)| {
+            key(at).0 <= rule.thin || rule.deep.is_some_and(|deep| age > deep)
+        });
+        cold.sort_unstable_by_key(|&(at, phys, _)| (key(at), phys));
+        let whole = cold.partition_point(|&(at, _, _)| key(at).0 == 0);
         // The last block taken is taken whole.
         let mut end = rule.limit.min(whole);
         while end > 0 && end < whole && cold[end].0 == cold[end - 1].0 {
@@ -135,7 +142,7 @@ impl PageTable {
                 .min(cold.len() - whole);
         }
         cold.truncate(end);
-        (cold.into_iter().map(|(_, phys)| phys).collect(), seen)
+        (cold.into_iter().map(|c| c.1).collect(), seen)
     }
 }
 
@@ -182,6 +189,7 @@ mod tests {
         frames: 30,
         limit: 100,
         thin: 0,
+        deep: None,
         thin_limit: 0,
         spare_recalled: true,
     };
@@ -244,6 +252,30 @@ mod tests {
         );
         let one = ShrinkRule { thin: 1, ..rule };
         assert_eq!(t.shrink_scan(100, one, |_| false, Walk::Whole).0, want[..7]);
+    }
+
+    #[test]
+    fn a_shrink_takes_long_cold_pages_out_of_full_blocks_last() {
+        let t = table(12);
+        // Block 0 has three pages in use, block 1 one, block 2 none; page 3
+        // was named 40 frames ago, 5 to 7 not since frame 10.
+        for i in [0, 1, 2, 4] {
+            name(&t, i, 95);
+        }
+        name(&t, 3, 60);
+        let deep = |deep| ShrinkRule {
+            deep: Some(deep),
+            thin_limit: 100,
+            ..RULE
+        };
+        let got = |r| t.shrink_scan(100, r, |_| false, Walk::Whole).0;
+        assert_eq!(got(deep(60)), [8, 9, 10, 11, 5, 6, 7].map(p));
+        assert_eq!(got(deep(35)), [8, 9, 10, 11, 5, 6, 7, 3].map(p));
+        let one = ShrinkRule {
+            thin_limit: 1,
+            ..deep(35)
+        };
+        assert_eq!(got(one), [8, 9, 10, 11, 5].map(p));
     }
 
     #[test]

@@ -78,6 +78,8 @@ pub fn mode() -> Mode {
 
 /// Default ring and chunk sizes.
 pub const RING_DEFAULT: u64 = 64 << 20;
+/// On 16 GB cards (`mem::mid_vram`) and on tight-VRAM ones.
+pub const RING_DEFAULT_MID: u64 = 16 << 20;
 pub const RING_DEFAULT_TIGHT: u64 = 4 << 20;
 pub const CHUNK_DEFAULT: u64 = 64 << 10;
 
@@ -239,11 +241,7 @@ impl GlobalRing {
     /// if that allocation fails, in host-visible memory), zero-filled (a
     /// write-only fill of the mapping).
     pub fn new(dev: &crate::device::Device) -> Result<GlobalRing, String> {
-        let default_ring = if crate::mem::tight_vram() {
-            RING_DEFAULT_TIGHT
-        } else {
-            RING_DEFAULT
-        };
+        let default_ring = crate::mem::by_vram(RING_DEFAULT_TIGHT, RING_DEFAULT_MID, RING_DEFAULT);
         let (ring, chunk) = sizes_with_default(
             std::env::var("VICTORY_VK_RV_RING_MB").ok().as_deref(),
             std::env::var("VICTORY_VK_RV_RING_CHUNK_KB").ok().as_deref(),

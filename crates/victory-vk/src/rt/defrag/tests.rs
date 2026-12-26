@@ -175,7 +175,9 @@ fn mesh(dev: &Device, n: u32) -> (Buf, [Geometry; 1]) {
 fn vk_gpu_defrag_gives_back_the_holes_a_cutscene_leaves() {
     let Some(k) = Kit::for_test() else { return };
     let dev = &k.dev;
-    if !supported(dev) || !accel_slab_enabled() || crate::mem::tight_vram() {
+    // (`VICTORY_VK_MID_VRAM=0` runs it on a 16 GB card.)
+    let small = crate::mem::by_vram(true, true, false);
+    if !supported(dev) || !accel_slab_enabled() || small {
         eprintln!("SKIPPED: no ray query, no slabs, or small slabs on this card");
         return;
     }

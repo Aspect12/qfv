@@ -80,6 +80,7 @@ use crate::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use crate::sync::{Mutex, MutexGuard, PoisonError};
 use crate::{PAGE, PhysPage, PhysRange, Range, SectionId};
 
+pub mod compact;
 pub mod shrink;
 
 /// Marker: the all-zero bit pattern is a valid value of the type (so a zeroed

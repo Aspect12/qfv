@@ -155,11 +155,11 @@ impl ClampPool {
     pub fn new(dev: &crate::device::Device) -> Result<ClampPool, String> {
         // The wide chunks: 32, or 8 (a list's table; 4 K lists are rarely
         // all wide, and the title has some tens in flight).
-        let (default_ring, default_table, wide_bytes) = if crate::mem::tight_vram() {
-            (4, 1, 8 * WIDE_CHUNK)
-        } else {
-            (32, 8, 32 * WIDE_CHUNK)
-        };
+        let (default_ring, default_table, wide_bytes) = crate::mem::by_vram(
+            (4, 1, 8 * WIDE_CHUNK),
+            (16, 8, 32 * WIDE_CHUNK),
+            (32, 8, 32 * WIDE_CHUNK),
+        );
         let (ring_bytes, table_bytes) = sizes_with_defaults(
             std::env::var("VICTORY_VK_CLAMP_POOL_MB").ok().as_deref(),
             std::env::var("VICTORY_VK_CLAMP_TABLE_MB").ok().as_deref(),
