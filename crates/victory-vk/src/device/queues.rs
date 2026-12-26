@@ -166,6 +166,38 @@ pub struct Queues {
     /// its own, so the DMA never queues behind the copy lane's sparse binds.
     /// Same family as [`Queues::transfer`]. Guarded by `Device::ring_queue`.
     pub ring: Option<vk::Queue>,
+    /// The sparse pool's binds alone ([`bind_lane_on`]): a queue of
+    /// [`Queues::family`] on a timeline of its own. `None`: they go to
+    /// [`Queues::transfer`]. Guarded by `Device::bind_queue`.
+    pub binds: Option<vk::Queue>,
+}
+
+/// `VICTORY_VK_BIND_LANE` (on by default; `=0` / `off` off; read once, at
+/// device creation): the sparse pool's `vkQueueBindSparse` calls get a queue
+/// and a timeline of their own ([`Queues::binds`]), as H33 gave the ring's
+/// DMA.
+///
+/// **Why.** On the copy lane a bind waits for the operation before it on the
+/// transfer timeline (L2), and that is often a copy-back, which itself waits
+/// for the graphics value that wrote its page. The next graphics batch waits
+/// for the bind: graphics → copy-back → bind → graphics, a full drain of the
+/// card, even when the bind only backs new pages and needs no wait at all.
+///
+/// **What changes.** A bind waits for the previous bind, and, when it moves a
+/// page, for that page's readers: the graphics and compute values stamped on
+/// it, and the transfer value of a copy-back that copied it. Every batch and
+/// every card item that waited for the bind's transfer value waits for its
+/// value on the bind timeline instead.
+pub fn bind_lane_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        !matches!(
+            std::env::var("VICTORY_VK_BIND_LANE")
+                .as_deref()
+                .map(str::trim),
+            Ok("0") | Ok("off")
+        )
+    })
 }
 
 /// H33 `VICTORY_VK_RING_LANE` (on by default; `=0` / `off` off; read once,
@@ -231,6 +263,9 @@ pub struct Plan {
     /// H33: the ring DMA's own queue ([`Queues::ring`]), queue 1 of the copy
     /// family, when asked for and the family has it.
     pub ring: Option<(u32, u32)>,
+    /// The sparse binds' own queue ([`Queues::binds`]), when asked for and
+    /// the family has one to spare ([`Plan::with_bind_lane`]).
+    pub binds: Option<(u32, u32)>,
     pub count: u32,
 }
 
@@ -299,6 +334,7 @@ impl Plan {
                 background,
                 present,
                 ring: None,
+                binds: None,
                 count: count.min(3),
             });
         }
@@ -378,8 +414,26 @@ impl Plan {
             background,
             present,
             ring,
+            binds: None,
             count: if compute == (family, 0) { 1 } else { 2 },
         })
+    }
+
+    /// This plan with a queue of the graphics family for the sparse binds
+    /// alone ([`bind_lane_on`]), when that family has one to spare. Not in
+    /// the legacy mode, nor when the copy lane is the graphics queue.
+    pub fn with_bind_lane(mut self, families: &[vk::QueueFamilyProperties]) -> Plan {
+        let avail = families[self.family as usize].queue_count as usize;
+        if self.mode == Mode::Legacy || self.transfer == self.graphics {
+            return self;
+        }
+        if let Some((f, prio)) = self.create.iter_mut().find(|c| c.0 == self.family)
+            && prio.len() < avail
+        {
+            self.binds = Some((*f, prio.len() as u32));
+            prio.push(1.0);
+        }
+        self
     }
 }
 
@@ -433,13 +487,18 @@ impl Queues {
         };
         // The present queue is its own (always, since the Stage 0 cleanup,
         // runs 2072..2089). H33: the ring lane unless switched off.
-        Plan::with_ring(
+        let plan = Plan::with_ring(
             &families,
             kind == vk::PhysicalDeviceType::CPU,
             mode,
             true,
             ring_lane_on(),
-        )
+        )?;
+        Ok(if bind_lane_on() {
+            plan.with_bind_lane(&families)
+        } else {
+            plan
+        })
     }
 
     /// Finds a dedicated compute-only queue family (COMPUTE without GRAPHICS,
@@ -471,6 +530,7 @@ impl Queues {
             background_family: plan.background.map_or(plan.family, |b| b.0),
             present: plan.present.map(q),
             ring: plan.ring.map(q),
+            binds: plan.binds.map(q),
         }
     }
 
@@ -539,6 +599,27 @@ mod tests {
             fam(F::TRANSFER | F::SPARSE_BINDING, 2),
             fam(F::COMPUTE | F::TRANSFER | F::SPARSE_BINDING, 8),
         ]
+    }
+
+    #[test]
+    fn vk_cpu_bind_lane_takes_a_spare_graphics_family_queue() {
+        let f = nvidia();
+        let base = Plan::with_ring(&f, false, Mode::AsyncCompute, true, true).unwrap();
+        let p = base.clone().with_bind_lane(&f);
+        let (bf, bi) = p.binds.expect("16 queues: one to spare");
+        assert_eq!(bf, p.family);
+        assert_ne!((bf, bi), p.graphics);
+        assert_ne!(Some((bf, bi)), p.present);
+        assert_eq!(p.create[0].1.len(), base.create[0].1.len() + 1);
+        assert_eq!(p.create[0].1.len() as u32, bi + 1, "the queue is made");
+        // No queue to spare, or no copy lane apart from graphics: none.
+        let mut few = nvidia();
+        few[0].queue_count = base.create[0].1.len() as u32;
+        assert_eq!(base.clone().with_bind_lane(&few), base);
+        for m in [Mode::Legacy, Mode::SingleAll] {
+            let l = Plan::with_ring(&f, false, m, true, true).unwrap();
+            assert_eq!(l.clone().with_bind_lane(&f), l);
+        }
     }
 
     #[test]

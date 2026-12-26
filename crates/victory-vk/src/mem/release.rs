@@ -60,7 +60,7 @@ use victory_mem::{Backing, GpuEpoch, PAGE, PhysPage, PhysRange, Range, TextureId
 use crate::device::{Buf, Device};
 use crate::error::{Error, Result};
 use crate::list::Recorded;
-use crate::mem::sparse::SparsePool;
+use crate::mem::sparse::{BindWhat, SparsePool};
 use crate::mem::staging::{Direction, StagingRing, Ticket};
 use crate::submit::Retire;
 
@@ -145,6 +145,11 @@ pub struct TransferSlot {
     /// H30: graphics and compute values the card is known to have reached
     /// (0: unknown). A narrowed remap wait at or below one is dropped.
     pub done: [u64; 2],
+    /// The transfer timeline, when the binds have a queue and a timeline of
+    /// their own (`device::queues::bind_lane_on`): a remap waits there for
+    /// the copy-backs of its pages. `None`: the binds are on the transfer
+    /// timeline and `prev` covers them.
+    pub items: Option<vk::Semaphore>,
 }
 
 /// One release's memory numbers, for the frame log.
@@ -310,6 +315,9 @@ pub struct Prepared {
     /// The transfer timeline value the release's sparse binds signal
     /// (`None`: no binds this release).
     pub binds_at: Option<u64>,
+    /// The value of the bind that this release sent, whether or not its
+    /// batch waits for it (held binds sent alone: `mem::sparse::hold`).
+    pub binds_sent: Option<(u64, BindWhat)>,
     /// H29: `before` left this release's remap binds queued in the pool;
     /// [`MemRelease::flush_deferred`] sends them and sets `binds_at`.
     bind_deferred: bool,
@@ -632,6 +640,8 @@ fn reclaim_cold(
                 BIND_AFTER_DMA[1].swap(0, Ordering::Relaxed),
             ),
             h30_sparse = %crate::mem::sparse::take_h30_report(),
+            bind_land = %crate::list::card_gap::waits::take_land_report(),
+            sparse_hold = %crate::mem::sparse::hold::take_hold_report(),
             w35 = %format_args!(
                 "{} held_mb={} idle_ticks={} idle_busy={}",
                 crate::desc::tic_hold::w35_report(),
@@ -1153,10 +1163,10 @@ fn stamp_unpinned(pool: &mut SparsePool, ranges: &[Range], sent: [u64; 2]) {
         coalesce_pool_ranges(&mut buf);
         for &(s, e) in buf.iter() {
             if sent[0] > 0 {
-                pool.stamp(0, sent[0], s, e - s);
+                pool.stamp_weak(0, sent[0], s, e - s);
             }
             if sent[1] > 0 {
-                pool.stamp(1, sent[1], s, e - s);
+                pool.stamp_weak(1, sent[1], s, e - s);
             }
         }
     });
@@ -2366,6 +2376,9 @@ impl MemRelease {
         staging: Arc<StagingRing>,
         sparse: Arc<Mutex<SparsePool>>,
     ) -> MemRelease {
+        if crate::mem::sparse::hold::unmap_stamp_on() {
+            engine.pages.set_map_log(true);
+        }
         // H30: unpinned ranges are logged from the start (before the title's
         // first descriptor), so a narrowed remap wait never misses one.
         if crate::mem::sparse::sparse_narrow_wait_on() {
@@ -2405,6 +2418,7 @@ impl MemRelease {
         let unpinned = self.engine.take_unpinned();
         let mut pool = lock_pool(&self.sparse);
         stamp_unpinned(&mut pool, &unpinned, sent);
+        pool.note_handed(sent);
         if q > 1 {
             return;
         }
@@ -2432,23 +2446,32 @@ impl MemRelease {
         }
         NAMED_SCRATCH.with(|cell| {
             let mut buf = cell.borrow_mut();
-            buf.clear();
             let hi_limit = crate::mem::sparse::POOL_BASE + crate::mem::sparse::POOL_SIZE;
-            for l in lists {
-                for &r in l.named.iter().chain(l.named_weak.iter()) {
-                    #[allow(clippy::unnecessary_min_or_max)]
-                    let s = r.start.max(crate::mem::sparse::POOL_BASE);
-                    let e = r.end.min(hi_limit);
-                    if s < e {
-                        let p0 = ((s - crate::mem::sparse::POOL_BASE) / PAGE) * PAGE;
-                        let p1 = (e - crate::mem::sparse::POOL_BASE).div_ceil(PAGE) * PAGE;
-                        buf.push((p0, p1));
+            // The weak names apart: they don't touch a frozen stamp
+            // (`mem::sparse::hold`). First, so that the strong ones inside
+            // them (most) find their chunks stamped.
+            for weak in [true, false] {
+                buf.clear();
+                for l in lists {
+                    for &r in if weak { &l.named_weak } else { &l.named } {
+                        #[allow(clippy::unnecessary_min_or_max)]
+                        let s = r.start.max(crate::mem::sparse::POOL_BASE);
+                        let e = r.end.min(hi_limit);
+                        if s < e {
+                            let p0 = ((s - crate::mem::sparse::POOL_BASE) / PAGE) * PAGE;
+                            let p1 = (e - crate::mem::sparse::POOL_BASE).div_ceil(PAGE) * PAGE;
+                            buf.push((p0, p1));
+                        }
                     }
                 }
-            }
-            coalesce_pool_ranges(&mut buf);
-            for &(s, e) in buf.iter() {
-                pool.stamp(q, v, s, e - s);
+                coalesce_pool_ranges(&mut buf);
+                for &(s, e) in buf.iter() {
+                    if weak {
+                        pool.stamp_weak(q, v, s, e - s);
+                    } else {
+                        pool.stamp(q, v, s, e - s);
+                    }
+                }
             }
         });
     }
@@ -2466,19 +2489,29 @@ impl MemRelease {
         &self.engine
     }
 
-    /// Sends the queued binds, if any, in one flush on a slot from `reserve`;
-    /// the slot's value, if one was reserved.
+    /// What the card has reached, before a release (the submitter, under its
+    /// lock): which held binds may go, and which freed backings are free.
+    pub fn note_lanes(&self, l: crate::mem::sparse::hold::Lanes) {
+        lock_pool(&self.sparse).note_lanes(l);
+    }
+
+    /// Sends the queued binds, if any, in one flush on a slot from `reserve`:
+    /// the value this release's batch waits for (`named`: what its lists
+    /// name strongly) and the value sent, if one was reserved.
     fn flush_binds(
         &self,
         dev: &Device,
+        named: &[Range],
         reserve: &mut dyn FnMut() -> TransferSlot,
-    ) -> Result<Option<u64>> {
+    ) -> Result<(Option<u64>, Option<(u64, BindWhat)>)> {
         let mut pool = lock_pool(&self.sparse);
         // Binds that leave their page as the batch found it go first
         // (`VICTORY_VK_SPARSE_PRUNE`): a batch left empty is not sent.
         pool.prune();
+        // Held binds sent alone and not landed, at a page named now.
+        let flight = Some(pool.flight_wait(named)).filter(|&v| v > 0);
         if !pool.pending() {
-            return Ok(None);
+            return Ok((flight, None));
         }
         // H35a: `reserve` is told whether this batch remaps (it waits for
         // the card's readers then); see [`reserving_bind_remap`].
@@ -2504,7 +2537,9 @@ impl MemRelease {
                 .unwrap_or_else(PoisonError::into_inner),
         );
         let w = pool.remap_waits(readers, slot.done, pinned, &|_, was| src.of(was));
+        let alone = pool.alone();
         let call = pool.prepare_flush(&slot, w.full.is_none().then_some(w.wait));
+        let what = call.what();
         if crate::mem::sparse::bind_outbox_on() {
             // `VICTORY_VK_QSUB_BINDS`: the submitter moves it into the
             // `vk-qsub` FIFO, behind every submission `reserve` counted.
@@ -2512,7 +2547,8 @@ impl MemRelease {
         } else {
             call.call(dev)?;
         }
-        Ok(Some(slot.value))
+        let at = if alone { flight } else { Some(slot.value) };
+        Ok((at, Some((slot.value, what))))
     }
 
     /// H29: the remap binds `before_opts` left queued (`p`'s), sent now in
@@ -2530,7 +2566,11 @@ impl MemRelease {
         }
         let t_flush = std::time::Instant::now();
         p.bind_deferred = false;
-        p.binds_at = self.flush_binds(dev, reserve)?;
+        // Not named by `p`'s lists: a deferred batch is a remap of its own,
+        // and `before` asked about the pages in flight.
+        let (at, sent) = self.flush_binds(dev, &[], reserve)?;
+        p.binds_at = p.binds_at.max(at);
+        p.binds_sent = sent;
         BIND_AFTER_DMA[1].fetch_add(1, Ordering::Relaxed);
         rel_sub(11, t_flush.elapsed().as_nanos() as u64);
         Ok(())
@@ -2594,7 +2634,10 @@ impl MemRelease {
         // The budget's reclaim, before the binds are taken so its zero binds
         // go out in this release and its backings are freed at its epoch.
         let t_reclaim = std::time::Instant::now();
-        let pool_free = lock_pool(&self.sparse).bytes().1;
+        let pool_free = {
+            let pool = lock_pool(&self.sparse);
+            pool.bytes().1 + pool.owed_bytes()
+        };
         let reclaimed = reclaim_cold(engine, dev, frame, pool_free);
         crate::pace::add_since(crate::pace::P::MemReclaimNs, t_reclaim);
         // Roadmap B3: pushed pages only textures read leave the pool instead
@@ -2680,6 +2723,26 @@ impl MemRelease {
             .flat_map(|l| l.gpu_writes.iter().copied())
             .collect();
         let (binds, claims) = engine.take_binds_resolving(&writes);
+        // The slot changes behind those binds (`mem::sparse::hold`), and the
+        // pins of the pages they zero. The pins are read before the unpin log
+        // is taken, as in `flush_binds`: a page that is not pinned here had
+        // its unpin logged, and is stamped below before it may be held.
+        let changes: Vec<crate::mem::sparse::hold::Change> = engine
+            .pages
+            .take_map_log()
+            .into_iter()
+            .map(|(va, mapped)| crate::mem::sparse::hold::Change {
+                va,
+                mapped,
+                pinned: !mapped && engine.pages.pinned(va),
+            })
+            .collect();
+        let zero_pinned: victory_mem::fxhash::FxHashSet<u64> = binds
+            .iter()
+            .filter(|b| b.to.is_none() && engine.pages.pinned(b.va))
+            .map(|b| b.va)
+            .collect();
+        let unpinned = engine.take_unpinned();
         rel_sub(1, t_binds.elapsed().as_nanos() as u64);
         if super::copyback::verify_on() {
             armed.wait();
@@ -2702,7 +2765,15 @@ impl MemRelease {
         // is left out.
         let (fills, pushes) = {
             let mut pool = lock_pool(&self.sparse);
-            pool.bind(&binds);
+            let handed = pool.handed();
+            stamp_unpinned(&mut pool, &unpinned, handed);
+            pool.bind_release(
+                &binds,
+                &changes,
+                &named,
+                &|va| zero_pinned.contains(&va),
+                frame,
+            );
             let fills: Vec<(PhysPage, u64)> = backed
                 .iter()
                 .filter_map(|&(p, b)| pool.target(b).map(|o| (p, o)))
@@ -3110,7 +3181,7 @@ impl MemRelease {
             // The binds are queued in the pool: send them (the next release
             // would, but a copy-back before it must not pick an address the
             // card has not been told about).
-            let _ = self.flush_binds(dev, reserve);
+            let _ = self.flush_binds(dev, &named, reserve);
             sink.abort();
             return Err(e);
         }
@@ -3123,11 +3194,12 @@ impl MemRelease {
             let pool = lock_pool(&self.sparse);
             pool.pending() && pool.remap_judged()
         };
-        let binds_at = if bind_deferred {
+        let (binds_at, binds_sent) = if bind_deferred {
             BIND_AFTER_DMA[0].fetch_add(1, Ordering::Relaxed);
-            None
+            let v = lock_pool(&self.sparse).flight_wait(&named);
+            (Some(v).filter(|&v| v > 0), None)
         } else {
-            match self.flush_binds(dev, reserve) {
+            match self.flush_binds(dev, &named, reserve) {
                 Ok(at) => at,
                 Err(e) => {
                     sink.abort();
@@ -3232,6 +3304,7 @@ impl MemRelease {
         Ok(Prepared {
             base,
             binds_at,
+            binds_sent,
             bind_deferred,
             dirty_textures: plan.dirty_textures,
             counters,
@@ -3482,10 +3555,12 @@ impl MemRelease {
             self.staging.commit(&tickets, commit_at);
         }
         let t3 = std::time::Instant::now();
-        if !p.free.is_empty() {
+        // Not the backings that a held bind leaves on the card for now; some
+        // of an earlier release may be free with this one.
+        let backings = lock_pool(&self.sparse).settle_free(p.free);
+        if !backings.is_empty() {
             let sparse = self.sparse.clone();
             let device = p.device.clone();
-            let backings = p.free;
             retire.after(
                 commit_at,
                 Box::new(move || {
@@ -3836,6 +3911,8 @@ pub(crate) mod tests {
             }
             let staging = Arc::new(StagingRing::new(&k.dev, ring.0, ring.1).expect("ring"));
             let pool = shared_pool(k);
+            // The hold's own tests turn it on.
+            lock_pool(&pool).set_hold(false);
             let rel = MemRelease::new(engine.clone(), staging.clone(), pool.clone());
             Rig {
                 k,
@@ -3910,6 +3987,7 @@ pub(crate) mod tests {
                     prev,
                     readers: [(self.g.semaphore, 0), (self.c.semaphore, 0)],
                     done: [0, 0],
+                    items: None,
                 }
             }
         }
@@ -5017,6 +5095,94 @@ pub(crate) mod tests {
         }
         assert_eq!(reclaim_chunk(&e, 104, 30, 2 * trigger, trigger, 3), None);
         assert!(lock_chunk_cache().pages.is_empty());
+    }
+
+    /// `mem::sparse::hold` through the release: a dropped section's zero bind
+    /// is held (its release sends no bind and waits for none), the backing is
+    /// not handed out while an address shows it, the bind goes alone once its
+    /// readers are done and it is old enough, and only its landing frees the
+    /// backing.
+    #[test]
+    fn vk_gpu_a_dropped_sections_zero_bind_is_held_and_its_backing_owed() {
+        use crate::mem::sparse::hold::{Lanes, sparse_hold_on};
+        let Some(k) = Kit::for_test() else { return };
+        if !sparse_hold_on() {
+            return;
+        }
+        let rig = Rig::new(k, 31, RING, false);
+        lock_pool(&rig.pool).set_hold(true);
+        let p0 = rig.page_at(0, 0, 9);
+        let list = recorded(&[Range::new(rig.va(0), 0x40)], &[]);
+        rig.release(&[&list]);
+        let b = rig.engine.pages.backing(p0).expect("backed");
+        // Named by graphics value 3, and read through a descriptor by work up
+        // to 5: known only from the log of its unpin.
+        rig.rel.stamp_given(0, 3, None, &[&list], [3, 0]);
+        let view = Range::new(rig.va(0), 0x40);
+        rig.engine.pin(view);
+        rig.rel.stamp_given(0, 5, None, &[], [5, 0]);
+        rig.engine.unpin(view);
+        rig.engine.drop_section(rig.section());
+        let none = recorded(&[], &[]);
+        let sent = rig.reserves();
+        let prep = rig.before(&[&none]);
+        assert_eq!((prep.binds_at, prep.binds_sent), (None, None));
+        assert_eq!(rig.reserves(), sent, "no transfer value taken");
+        rig.submit(&prep);
+        let e = rig.after(prep, &[&none]);
+        rig.retire_through(e);
+        let free = |b: Backing| {
+            let mut pool = lock_pool(&rig.pool);
+            let n = (pool.bytes().1 / PAGE) as u32;
+            let probe: Vec<PhysPage> = (0..n).map(|i| rig.phys(1000 + i)).collect();
+            let got: Vec<Backing> = pool
+                .back(&k.dev, &probe)
+                .unwrap()
+                .into_iter()
+                .map(|(_, b)| b)
+                .collect();
+            pool.reclaim(&got);
+            got.contains(&b)
+        };
+        assert!(!free(b), "an address shows it still");
+        same(
+            &rig.pool_read(rig.va(0), 64),
+            &pattern(9, 64),
+            "the old bytes until the bind lands",
+        );
+        // Its reader is not done: held, however old.
+        let lanes = |done: u64, binds_done: u64| {
+            rig.rel.note_lanes(Lanes {
+                done: [done, 0],
+                binds_done,
+                ..Lanes::default()
+            })
+        };
+        let landed = rig.last_bind_value();
+        lanes(4, landed);
+        for _ in 0..12 {
+            rig.release(&[&none]);
+        }
+        assert_eq!(rig.reserves(), sent);
+        // Done: it goes, and the batch does not wait for it.
+        lanes(5, landed);
+        let prep = rig.before(&[&none]);
+        assert_eq!(rig.reserves(), sent + 1);
+        assert_eq!(prep.binds_at, None, "nobody waits");
+        let (v, what) = prep.binds_sent.expect("sent alone");
+        assert_eq!(what, crate::mem::sparse::BindWhat::Held);
+        rig.submit(&prep);
+        let e = rig.after(prep, &[&none]);
+        rig.retire_through(e);
+        assert!(!free(b), "not known to have landed");
+        assert!(rig.t.wait(&k.dev, v, SECOND).unwrap());
+        same(&rig.pool_read(rig.va(0), 64), &[0; 64], "the zero page");
+        lanes(5, v);
+        let e = rig.release(&[&none]).epoch;
+        rig.retire_through(e);
+        assert!(free(b), "landed: free");
+        lock_pool(&rig.pool).set_hold(false);
+        rig.finish();
     }
 
     /// H30: `stamp_given` stamps a push to a page no list of the batch names

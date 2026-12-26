@@ -667,31 +667,37 @@ impl victory_mem::guard::CopyBackExec for CopyBack {
             let mut ups: Vec<Op> = Vec::with_capacity(pushes.len());
             let mut fetches: Vec<Op> = Vec::with_capacity(downs.len());
             {
-                let pool = self.sparse.lock().unwrap_or_else(PoisonError::into_inner);
+                let mut pool = self.sparse.lock().unwrap_or_else(PoisonError::into_inner);
                 for (i, (run, s)) in pushes.iter().enumerate() {
                     if !copied[i] {
                         continue;
                     }
                     match up_backings[i].and_then(|b| pool.target(b)) {
-                        Some(at) => ups.push(Op {
-                            src: s.buffer,
-                            src_offset: s.offset,
-                            dst: self.pool,
-                            dst_offset: at + u64::from(run.offset),
-                            len: u64::from(run.len),
-                        }),
+                        Some(at) => {
+                            pool.note_copied(at);
+                            ups.push(Op {
+                                src: s.buffer,
+                                src_offset: s.offset,
+                                dst: self.pool,
+                                dst_offset: at + u64::from(run.offset),
+                                len: u64::from(run.len),
+                            });
+                        }
                         None => missing = true,
                     }
                 }
                 for (i, s) in downs.iter().enumerate() {
                     match fetch_backings[i].and_then(|b| pool.target(b)) {
-                        Some(at) => fetches.push(Op {
-                            src: self.pool,
-                            src_offset: at,
-                            dst: s.buffer,
-                            dst_offset: s.offset,
-                            len: PAGE,
-                        }),
+                        Some(at) => {
+                            pool.note_copied(at);
+                            fetches.push(Op {
+                                src: self.pool,
+                                src_offset: at,
+                                dst: s.buffer,
+                                dst_offset: s.offset,
+                                len: PAGE,
+                            });
+                        }
                         None => missing = true,
                     }
                 }

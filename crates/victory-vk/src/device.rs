@@ -603,6 +603,9 @@ pub struct Device {
     /// queue, `queues::ring_lane_on`). Taken last when more than one is held
     /// (`with_idle`).
     pub ring_queue: Mutex<()>,
+    /// Leaf lock around `queues.binds` (the sparse pool's own bind queue,
+    /// `queues::bind_lane_on`). Taken after every other queue lock.
+    pub bind_queue: Mutex<()>,
     pub props: vk::PhysicalDeviceProperties,
     pub mem: vk::PhysicalDeviceMemoryProperties,
     pub exts: BTreeSet<String>,
@@ -1329,6 +1332,7 @@ impl Device {
             background = ?plan.background,
             present = ?plan.present,
             ring = ?plan.ring,
+            binds = ?plan.binds,
             "vk: queue layout (VICTORY_VK_QUEUE_MODE)"
         );
         eprintln!(
@@ -1553,6 +1557,7 @@ impl Device {
             transfer_queue: Mutex::new(()),
             compute_queue: Mutex::new(()),
             ring_queue: Mutex::new(()),
+            bind_queue: Mutex::new(()),
             props,
             mem,
             exts,

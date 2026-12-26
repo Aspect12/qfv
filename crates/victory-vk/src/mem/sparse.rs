@@ -27,9 +27,12 @@
 //!   backing, or the zero page in place of one) is a remap: a submission in
 //!   flight may read the old bytes there, so the batch waits for the
 //!   readers (graphics → bind → graphics: 0.14 ms round trip, Q2). Fresh
-//!   binds (an address on the zero page or never bound) never wait.
+//!   binds (an address on the zero page or never bound) never wait. Which
+//!   remaps wait, for what, and which are put off: [`hold`].
 //! - Sparse buffers take device-local memory only (Q2): cold pages give
 //!   back their backing and become CPU memory again; they don't spill.
+
+pub mod hold;
 
 use std::collections::HashMap;
 use std::time::{Duration, Instant};
@@ -163,6 +166,8 @@ pub struct SparsePool {
     /// H30: the pages the pruned batch remaps (pool offset, the backing it
     /// moves off), as [`SparsePool::prune`] judged them.
     remapped: Vec<(u64, Backing)>,
+    /// Zero binds kept back, and the readers of unmapped pages ([`hold`]).
+    hold: hold::Hold,
 }
 
 /// H30 (`VICTORY_VK_SPARSE_NARROW_WAIT`, on by default; `=0` / `off` the old
@@ -717,11 +722,19 @@ impl BindQueue {
     /// dropped and whether a page that had real backing changed (a remap).
     /// H30: each such page (its offset and the backing it moves off) is
     /// added to `remapped`.
-    fn prune(&mut self, bound: &Bound, remapped: &mut Vec<(u64, Backing)>) -> (u64, bool) {
+    /// A page left as it was can be reached again: its frozen readers
+    /// (`frozen`, [`hold`]) go.
+    fn prune(
+        &mut self,
+        bound: &Bound,
+        remapped: &mut Vec<(u64, Backing)>,
+        frozen: &mut std::collections::BTreeMap<u64, [u64; 2]>,
+    ) -> (u64, bool) {
         let (mut dropped, mut remap) = (0, false);
         for (off, was) in std::mem::take(&mut self.before) {
             if bound.at.get(&off).copied() == was {
                 self.cut(off);
+                frozen.remove(&off);
                 dropped += 1;
             } else if let Some(w) = was {
                 remap = true;
@@ -894,11 +907,43 @@ pub struct BindCall {
     queue: vk::Queue,
     buffer: vk::Buffer,
     binds: Vec<vk::SparseMemoryBind>,
-    wait: [vk::Semaphore; 3],
-    wait_values: [u64; 3],
+    wait: [vk::Semaphore; 4],
+    wait_values: [u64; 4],
     n: usize,
     signal: vk::Semaphore,
     value: u64,
+    /// On the binds' own queue ([`crate::device::queues::bind_lane_on`]), not
+    /// the copy lane.
+    own_queue: bool,
+    /// What the bind is, for the wait tags.
+    what: BindWhat,
+}
+
+/// What a bind flush was, as the gap attribution names it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum BindWhat {
+    /// Fresh pages only.
+    Map,
+    /// Moves pages off their backing, whose readers are done.
+    Remap,
+    /// A remap that waits for the readers of its pages.
+    RemapWaits,
+    /// A remap that waits for all work handed out.
+    RemapFull,
+    /// Held zero binds alone: no batch waits for it.
+    Held,
+}
+
+impl BindWhat {
+    pub fn name(self) -> &'static str {
+        match self {
+            BindWhat::Map => "sparse_map",
+            BindWhat::Remap => "sparse_remap",
+            BindWhat::RemapWaits => "sparse_remap_waits",
+            BindWhat::RemapFull => "sparse_remap_full",
+            BindWhat::Held => "sparse_held",
+        }
+    }
 }
 
 // SAFETY: plain Vulkan handles and values (no `p_next`); the buffer and the
@@ -912,7 +957,11 @@ impl BindCall {
         self.value
     }
 
-    /// Makes the call on the transfer queue (under `transfer_queue`).
+    pub fn what(&self) -> BindWhat {
+        self.what
+    }
+
+    /// Makes the call on its queue (under `bind_queue` or `transfer_queue`).
     pub fn call(self, dev: &Device) -> Result<()> {
         let bb = [vk::SparseBufferMemoryBindInfo::default()
             .buffer(self.buffer)
@@ -932,12 +981,17 @@ impl BindCall {
         }
         let info = [info.push_next(&mut timeline)];
         let t_lock = Instant::now();
-        let _tq = dev.transfer_queue.lock().unwrap_or_else(|e| e.into_inner());
+        let queue_lock = if self.own_queue {
+            &dev.bind_queue
+        } else {
+            &dev.transfer_queue
+        };
+        let _tq = queue_lock.lock().unwrap_or_else(|e| e.into_inner());
         let t_call = Instant::now();
         flush_stat(5, (t_call - t_lock).as_nanos() as u64);
         // SAFETY: our buffer and the memory the binds name (all alive
-        // until `destroy`, and past this value); `transfer_queue`
-        // serializes the transfer queue across SparsePool, Submitter, and
+        // until `destroy`, and past this value); `bind_queue` serializes the
+        // binds' own queue, `transfer_queue` the transfer queue across SparsePool, Submitter, and
         // `tex::make_image_aliased`.
         let r = unsafe {
             dev.device
@@ -946,6 +1000,7 @@ impl BindCall {
         flush_stat(6, t_call.elapsed().as_nanos() as u64);
         // H28: on the card timeline's host intervals (window only).
         crate::list::card_gap::host(crate::list::card_gap::Host::BindSparse, t_call);
+        crate::list::card_gap::waits::bind_sent(self.value, self.what);
         r.map_err(|r| Error::vk("vkQueueBindSparse", r))
     }
 }
@@ -1131,6 +1186,7 @@ impl SparsePool {
             remap: false,
             stamps: Stamps::new(),
             remapped: Vec::new(),
+            hold: hold::Hold::new(hold::sparse_hold_on()),
         };
         // From here `pool` owns the handles: an error path destroys it.
         if pretouch_wanted(
@@ -1307,7 +1363,12 @@ impl SparsePool {
             if sparse_prune_on() {
                 // The remap is judged at the flush, by what the batch
                 // changes (`prune`).
-                let was = self.bound.at.get(&off).copied();
+                // A held bind of the page is replaced: the card still shows
+                // what it was held over.
+                let was = self
+                    .hold
+                    .take(off)
+                    .or_else(|| self.bound.at.get(&off).copied());
                 self.queue.note_before(off, was);
                 self.bound.set(off, b.to);
             } else if self.bound.set(off, b.to) {
@@ -1371,7 +1432,9 @@ impl SparsePool {
         if !sparse_prune_on() {
             return;
         }
-        let (dropped, remap) = self.queue.prune(&self.bound, &mut self.remapped);
+        let (dropped, remap) =
+            self.queue
+                .prune(&self.bound, &mut self.remapped, &mut self.hold.frozen);
         self.remap = remap;
         flush_stat(3, dropped);
     }
@@ -1381,6 +1444,21 @@ impl SparsePool {
     /// Vulkan. Stamps only grow; the transfer queue (`q == 2`) needs none
     /// (a bind waits for its previous value).
     pub fn stamp(&mut self, q: usize, v: u64, off: u64, len: u64) {
+        if q > 1 || len == 0 || off >= BUFFER_SIZE {
+            return;
+        }
+        if !self.hold.frozen.is_empty() {
+            let end = off.saturating_add(len).min(BUFFER_SIZE);
+            for (_, s) in self.hold.frozen.range_mut(off / PAGE * PAGE..end) {
+                s[q] = s[q].max(v);
+            }
+        }
+        self.stamp_weak(q, v, off, len);
+    }
+
+    /// [`stamp`](Self::stamp) for a weak name or a pin that went: it says
+    /// nothing about a page the title can no longer reach ([`hold`]).
+    pub fn stamp_weak(&mut self, q: usize, v: u64, off: u64, len: u64) {
         if q > 1 || len == 0 || off >= BUFFER_SIZE {
             return;
         }
@@ -1413,10 +1491,9 @@ impl SparsePool {
     /// Ask before the unpin log is taken (`MemRelease::flush_binds`).
     pub fn remap_pinned(&self, pinned: &dyn Fn(u64) -> bool) -> bool {
         self.remap
-            && self
-                .remapped
-                .iter()
-                .any(|&(off, _)| off < POOL_SIZE && pinned(POOL_BASE + off))
+            && self.remapped.iter().any(|&(off, _)| {
+                off < POOL_SIZE && !self.hold.frozen.contains_key(&off) && pinned(POOL_BASE + off)
+            })
     }
 
     /// H30: what the pruned batch's bind must wait for, given the slot's
@@ -1468,7 +1545,7 @@ impl SparsePool {
         if full.is_none() {
             let mut need = [0u64; 2];
             for &(off, _) in &self.remapped {
-                let s = self.stamps.get((off / PAGE) as usize);
+                let s = self.readers_of(off);
                 need = [need[0].max(s[0]), need[1].max(s[1])];
             }
             for q in 0..2 {
@@ -1623,9 +1700,18 @@ impl SparsePool {
         // timeline's previous value (`prev == 0` is already reached: a
         // timeline starts at 0), so every operation on the transfer queue
         // follows the one before it (Neon 2.1).
-        let mut wait = [vk::Semaphore::null(); 3];
-        let mut wait_values = [0u64; 3];
+        let mut wait = [vk::Semaphore::null(); 4];
+        let mut wait_values = [0u64; 4];
         let mut n = 0;
+        // On a timeline of their own the binds no longer follow the
+        // copy-backs: a remap waits for those that copied its pages.
+        if let Some(items) = slot.items {
+            let v = self.item_wait(waits.is_none());
+            if v > 0 {
+                (wait[n], wait_values[n]) = (items, v);
+                n += 1;
+            }
+        }
         if self.remap {
             for (q, (s, v)) in slot.readers.into_iter().enumerate() {
                 // H30: the narrowed value (never past the reader's), or none.
@@ -1637,12 +1723,20 @@ impl SparsePool {
                 n += 1;
             }
         }
+        let what = match (self.alone(), self.remap, waits.is_some(), n) {
+            (true, ..) => BindWhat::Held,
+            (_, false, ..) => BindWhat::Map,
+            (_, _, false, _) => BindWhat::RemapFull,
+            (_, _, _, 0) => BindWhat::Remap,
+            _ => BindWhat::RemapWaits,
+        };
         if slot.prev > 0 {
             (wait[n], wait_values[n]) = (slot.semaphore, slot.prev);
             n += 1;
         }
         // The batch is spent once taken (the value is reserved, and the
         // call is always made; a failure is fatal to the release).
+        self.hold_sent(slot.value);
         self.remap = false;
         self.remapped.clear();
         BindCall {
@@ -1654,6 +1748,8 @@ impl SparsePool {
             n,
             signal: slot.semaphore,
             value: slot.value,
+            own_queue: slot.items.is_some(),
+            what,
         }
     }
 
@@ -1683,7 +1779,7 @@ impl SparsePool {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use std::sync::{Mutex, MutexGuard, OnceLock, PoisonError};
 
     use victory_mem::{PAGE, SectionId};
@@ -1720,6 +1816,7 @@ mod tests {
             prev: 0,
             readers: [(g.0.semaphore, g.1), (c.0.semaphore, c.1)],
             done: [0, 0],
+            items: None,
         }
     }
 
@@ -1809,6 +1906,7 @@ mod tests {
             remap: false,
             stamps: Stamps::new(),
             remapped: Vec::new(),
+            hold: hold::Hold::new(false),
         };
         assert_eq!(pool.bytes(), (3 * block_bytes(), 5 * PAGE));
         std::mem::forget(pool); // no handles to destroy: nothing was made
@@ -1835,6 +1933,7 @@ mod tests {
             remap: false,
             stamps: Stamps::new(),
             remapped: Vec::new(),
+            hold: hold::Hold::new(false),
         };
         for page in [9, 3, 7, 4, 5, 8] {
             pool.push_free(Backing { block: 1, page });
@@ -2299,7 +2398,7 @@ mod tests {
     }
 
     /// H30: a pool made by hand (no card), its blocks null handles.
-    fn cpu_pool() -> SparsePool {
+    pub(super) fn cpu_pool() -> SparsePool {
         SparsePool {
             arena: ArenaId(1),
             buffer: vk::Buffer::null(),
@@ -2316,6 +2415,7 @@ mod tests {
             remap: false,
             stamps: Stamps::new(),
             remapped: Vec::new(),
+            hold: hold::Hold::new(false),
         }
     }
 
@@ -3086,7 +3186,7 @@ mod tests {
             assert_eq!(runs(&q), [(5, 2, 1, 1)], "one merged run");
             let mut remapped = Vec::new();
             assert_eq!(
-                q.prune(&b, &mut remapped),
+                q.prune(&b, &mut remapped, &mut Default::default()),
                 (1, false),
                 "5 is dropped; 6 is fresh"
             );
@@ -3098,7 +3198,10 @@ mod tests {
             bind(&mut q, &mut b, 7, None);
             bind(&mut q, &mut b, 8, Some(bk(0, 6)));
             bind(&mut q, &mut b, 8, None);
-            assert_eq!(q.prune(&b, &mut remapped), (1, true));
+            assert_eq!(
+                q.prune(&b, &mut remapped, &mut Default::default()),
+                (1, true)
+            );
             assert_eq!(remapped, [(7 * PAGE, bk(0, 4))], "H30: 7 is listed");
             assert_eq!(runs(&q), [(6, 1, 1, 2), (7, 1, 9, 0)]);
             // A batch with nothing left to send is empty.
@@ -3107,7 +3210,10 @@ mod tests {
             bind(&mut q, &mut b, 7, Some(bk(0, 4)));
             bind(&mut q, &mut b, 7, None);
             remapped.clear();
-            assert_eq!(q.prune(&b, &mut remapped), (1, false));
+            assert_eq!(
+                q.prune(&b, &mut remapped, &mut Default::default()),
+                (1, false)
+            );
             assert!(remapped.is_empty());
             assert!(q.is_empty());
         }

@@ -766,6 +766,13 @@ struct Inner {
     /// real backing (a remap: the backend's flush of it waits for the card's
     /// readers). [`PageTable::remap_queued`].
     remap_queued: bool,
+    /// [`PageTable::set_map_log`]: whether slot changes are logged.
+    map_log_on: bool,
+    /// Every slot that changed since the last take of the binds, in order:
+    /// its address, and whether a page shows there now.
+    map_log: Vec<(u64, bool)>,
+    /// The part of `map_log` that the last take of the binds closed.
+    map_log_taken: Vec<(u64, bool)>,
     /// H20 ([`AliasMemo`]): changes of `aliases` so far, and the pages of
     /// the last ones (`alias_log[i]` is change `alias_seq - len + i`; at
     /// most [`ALIAS_LOG_CAP`] kept).
@@ -778,6 +785,19 @@ struct Inner {
 const ALIAS_LOG_CAP: usize = 1 << 15;
 
 impl Inner {
+    /// Logs that slot `va` changed ([`PageTable::set_map_log`]).
+    fn log_map(&mut self, va: u64, mapped: bool) {
+        if self.map_log_on {
+            self.map_log.push((va, mapped));
+        }
+    }
+
+    /// The log so far belongs to the binds being taken.
+    fn close_map_log(&mut self) {
+        let mut log = std::mem::take(&mut self.map_log);
+        self.map_log_taken.append(&mut log);
+    }
+
     /// H20: `phys`'s alias list changed (every change of `aliases` calls
     /// this).
     #[inline]
@@ -1171,6 +1191,7 @@ impl PageTable {
             None => inner.mapped += 1,
         }
         inner.add_alias(phys, va);
+        inner.log_map(va, true);
         let to = inner.backed.get(&phys).map(|b| b.backing);
         let was = inner.bind(va, to);
         // The binding `va` had (the page shown there, or a ghost left by an
@@ -1209,6 +1230,7 @@ impl PageTable {
         self.map[i].store(0, Ordering::Release);
         inner.mapped -= 1;
         inner.remove_alias(old, va);
+        inner.log_map(va, false);
         Some(old)
     }
 
@@ -1698,7 +1720,27 @@ impl PageTable {
     pub fn take_binds(&self) -> Vec<Bind> {
         let mut inner = self.lock();
         inner.remap_queued = false;
+        inner.close_map_log();
         std::mem::take(&mut inner.binds)
+    }
+
+    /// Logs every change of a slot (map, unmap, a dropped section's pages)
+    /// from now on, for [`take_map_log`](PageTable::take_map_log)
+    /// (`victory-vk`'s `VICTORY_VK_SPARSE_UNMAP_STAMP`). Each take of the
+    /// binds moves the log on, so take it after each one.
+    pub fn set_map_log(&self, on: bool) {
+        let mut inner = self.lock();
+        inner.map_log_on = on;
+        inner.map_log.clear();
+        inner.map_log_taken.clear();
+    }
+
+    /// The slot changes logged up to the last [`take_binds`](PageTable::
+    /// take_binds) (or its resolving form), in order: `(va, mapped now)`.
+    /// They are closed in the same hold of the lock as the binds, so the
+    /// bind of a logged `map` is in that take or an earlier one.
+    pub fn take_map_log(&self) -> Vec<(u64, bool)> {
+        std::mem::take(&mut self.lock().map_log_taken)
     }
 
     /// H29: whether a bind queued since the last take moves a virtual page
@@ -1751,6 +1793,7 @@ impl PageTable {
         crate::log::union_ranges(&mut merged);
         let mut inner = self.lock();
         inner.remap_queued = false;
+        inner.close_map_log();
         let binds = std::mem::take(&mut inner.binds);
         let mut runs = Vec::new();
         for r in merged {
@@ -2353,6 +2396,7 @@ impl PageTable {
                         self.note_change(i);
                         self.map[i].store(0, Ordering::Release);
                         inner.mapped -= 1;
+                        inner.log_map(va, false);
                     }
                 }
             }
@@ -2834,6 +2878,25 @@ mod tests {
                 to: Some(b(1))
             }]
         );
+    }
+
+    #[test]
+    fn map_log_closes_with_the_binds_and_is_off_by_default() {
+        let t = PageTable::new(W);
+        t.map(A, p(1, 0));
+        t.take_binds();
+        assert!(t.take_map_log().is_empty(), "off by default");
+        t.set_map_log(true);
+        t.map(A + PAGE, p(1, 1));
+        t.unmap(A);
+        assert_eq!(t.unmap(A), None, "nothing there: not logged");
+        assert!(t.take_map_log().is_empty(), "not closed yet");
+        t.take_binds_resolving(&[]);
+        t.drop_section(SectionId(1));
+        assert_eq!(t.take_map_log(), vec![(A + PAGE, true), (A, false)]);
+        assert!(t.take_map_log().is_empty(), "taken");
+        t.take_binds();
+        assert_eq!(t.take_map_log(), vec![(A + PAGE, false)], "the drop");
     }
 
     #[test]
