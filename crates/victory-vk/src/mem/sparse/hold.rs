@@ -63,6 +63,10 @@
 //! that only we took (the reclaim, the texture bypass, packing) is still the
 //! title's to read: its remap waits for every reader, as before.
 //!
+//! A strong name of more than `VICTORY_VK_SPARSE_STRONG_MAX_MB` counts as a weak
+//! one here ([`strong`](super::strong)): it is a view without a size of its own.
+//! Nor does it make a zero bind of such a page go out ahead of its release.
+//!
 //! What the old backing holds is safe either way: it is freed at the epoch of
 //! the release that unbinds it, or a later one, which covers every value handed
 //! to both queues by then, weak readers included. No one can write to it before.
@@ -98,7 +102,7 @@ const NEAR: u64 = 4 << 20;
 /// A drain of fewer pages waits until they are old.
 const DRAIN_MIN: usize = 64;
 
-fn on_unless_off(name: &str) -> bool {
+pub(super) fn on_unless_off(name: &str) -> bool {
     !matches!(
         std::env::var(name).as_deref().map(str::trim),
         Ok("0") | Ok("off")
@@ -190,6 +194,27 @@ pub struct Change {
     pub pinned: bool,
 }
 
+/// The ranges that a release's lists name (title addresses).
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Names<'a> {
+    /// Strongly.
+    pub all: &'a [Range],
+    /// Of them, without the broad ones ([`strong`](super::strong)).
+    pub exact: &'a [Range],
+    pub weak: &'a [Range],
+}
+
+/// Strong names, none of them broad.
+impl<'a, T: AsRef<[Range]> + ?Sized> From<&'a T> for Names<'a> {
+    fn from(r: &'a T) -> Self {
+        Names {
+            all: r.as_ref(),
+            exact: r.as_ref(),
+            weak: &[],
+        }
+    }
+}
+
 /// Who may still read what the card shows at a page: `[graphics, compute]`.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(super) struct Readers {
@@ -197,6 +222,8 @@ pub(super) struct Readers {
     pub all: [u64; 2],
     /// By a strong name, or a copy of ours.
     pub exact: [u64; 2],
+    /// By a broad name (counters only).
+    pub broad: [u64; 2],
     /// The title unmapped the page or mapped another there.
     pub gone: bool,
 }
@@ -210,8 +237,10 @@ struct Held {
 /// Held binds sent alone, until they land.
 struct Flight {
     value: u64,
-    /// Sorted pool offsets.
+    /// Sorted pool offsets: pages that the title still has, and those it took
+    /// away.
     pages: Vec<u64>,
+    gone: Vec<u64>,
     shown: FxHashSet<Backing>,
 }
 
@@ -230,7 +259,7 @@ pub(super) struct Hold {
     /// Backings that this release took from pages the title still has.
     taken: FxHashSet<Backing>,
     /// The release's frame, and the last one that looked for a drain.
-    frame: u32,
+    pub(super) frame: u32,
     looked: Option<u32>,
     /// No held bind is older than this (it may be newer).
     oldest: u32,
@@ -248,19 +277,25 @@ pub(super) struct Hold {
     /// How many of them are in each [`NEAR`] bytes of the pool: a release asks
     /// for hundreds of names, and nearly all have none (empty: none ever).
     near: Vec<u16>,
-    /// How many held pages show each backing.
-    shown: FxHashMap<Backing, u32>,
+    /// The held pages that show each backing.
+    shown: FxHashMap<Backing, Vec<u64>>,
     flights: Vec<Flight>,
     /// Freed backings that some address still shows.
     owed: Vec<Backing>,
     /// Pages a copy-back read or wrote: its transfer value (`u64::MAX` until
     /// the submitter says what it handed out).
-    copied: PageMap<u64>,
+    pub(super) copied: PageMap<u64>,
     pub(super) lanes: Lanes,
     /// Every graphics and compute value handed out, as of the last batch.
     pub(super) handed: [u64; 2],
     /// The queued batch holds only held binds: no batch waits for it.
     alone: bool,
+    /// The binds put off.
+    pub(super) later: super::later::Later,
+    /// The stamps of broad names (made with the first one), and what the last
+    /// batches named exactly: counters only.
+    pub(super) broad: super::Stamps,
+    pub(super) log: super::strong::Log,
 }
 
 /// `[held, taken back by a later bind, rode a flush, sent alone (pages),
@@ -279,7 +314,7 @@ pub fn take_hold_report() -> String {
     let s: [u64; 13] = std::array::from_fn(|i| STATS[i].swap(0, Relaxed));
     format!(
         "hold={} split={} batch={} unmap_stamp={} held={} taken_back={} rode={} alone={}/{} not_held={} \
-         frozen={} frozen_saved={} item_waits={} held_peak={} owed_peak={} named={} runs_max={}",
+         frozen={} frozen_saved={} item_waits={} held_peak={} owed_peak={} named={} runs_max={} {}",
         sparse_hold_on(),
         hold_split_on(),
         hold_batch(),
@@ -297,11 +332,12 @@ pub fn take_hold_report() -> String {
         s[10],
         s[11],
         s[12],
+        super::later::take_report(),
     )
 }
 
 /// `ranges` as sorted, disjoint pool offsets of whole pages.
-fn pool_pages(ranges: &[Range]) -> Vec<(u64, u64)> {
+pub(super) fn pool_pages(ranges: &[Range]) -> Vec<(u64, u64)> {
     let mut v: Vec<(u64, u64)> = ranges
         .iter()
         .filter_map(|r| {
@@ -345,7 +381,7 @@ fn each_span(ranges: &[Range], mut f: impl FnMut(u64, u64)) {
     }
 }
 
-fn holds(v: &[(u64, u64)], off: u64) -> bool {
+pub(super) fn holds(v: &[(u64, u64)], off: u64) -> bool {
     let i = v.partition_point(|r| r.0 <= off);
     i > 0 && off < v[i - 1].1
 }
@@ -357,6 +393,7 @@ impl Hold {
             split: hold_split_on(),
             exact_wait: remap_exact_on(),
             batch: hold_batch(),
+            later: super::later::Later::new(on),
             ..Hold::default()
         }
     }
@@ -370,16 +407,31 @@ impl Hold {
         }
         self.near[(off / NEAR) as usize] += 1;
         self.held.insert(off, Held { was, since });
-        *self.shown.entry(was).or_default() += 1;
+        self.shown.entry(was).or_default().push(off);
+    }
+
+    /// Holds the zero bind of `off`, where the card shows `was`, from now on.
+    pub(super) fn keep(&mut self, off: u64, was: Backing) {
+        self.put(off, was, self.frame);
+        self.fresh.push((off, was));
+    }
+
+    pub(super) fn is_held(&self, off: u64) -> bool {
+        self.held.contains_key(&off)
+    }
+
+    /// A held page that shows `b` on the card.
+    pub(super) fn shows(&self, b: Backing) -> Option<u64> {
+        self.shown.get(&b).and_then(|v| v.first().copied())
     }
 
     /// The held bind of `off` goes; what the card shows there.
     pub(super) fn take(&mut self, off: u64) -> Option<Backing> {
         let was = self.held.remove(&off)?.was;
         self.near[(off / NEAR) as usize] -= 1;
-        if let Some(n) = self.shown.get_mut(&was) {
-            *n -= 1;
-            if *n == 0 {
+        if let Some(v) = self.shown.get_mut(&was) {
+            v.retain(|&o| o != off);
+            if v.is_empty() {
                 self.shown.remove(&was);
             }
         }
@@ -392,6 +444,7 @@ impl Hold {
             && s[1] <= self.lanes.done[1]
             // (A bind that waits for a copy-back holds up those behind it.)
             && !(self.split && self.copied.contains_key(&off))
+            && !self.later.anchored(off)
     }
 
     /// The held pages of the next drain (module notes), in the order of their
@@ -536,7 +589,10 @@ impl SparsePool {
     /// Nothing may be held or in flight.
     #[cfg(test)]
     pub(crate) fn set_hold(&mut self, on: bool) {
-        assert!(self.hold.held.is_empty(), "binds are held");
+        assert!(
+            self.hold.held.is_empty() || !self.put_off().is_empty(),
+            "binds are held"
+        );
         self.hold = Hold::new(on);
         self.hold.batch = 0;
     }
@@ -571,6 +627,7 @@ impl SparsePool {
         let h = &mut self.hold;
         h.lanes = l;
         h.flights.retain(|f| f.value > l.binds_done);
+        h.later.landed(l.binds_done);
         for v in h.copied.values_mut() {
             *v = (*v).min(l.items);
         }
@@ -608,8 +665,20 @@ impl SparsePool {
         Readers {
             all: self.stamps.get(page),
             exact: self.exact.get(page),
+            broad: self.hold.broad.get(page),
             gone: false,
         }
+    }
+
+    /// [`readers_of`](Self::readers_of), not counted.
+    pub(super) fn readers_at(&self, off: u64) -> Readers {
+        let frozen = self.hold.frozen.get(&off).copied();
+        frozen.unwrap_or_else(|| self.live_readers(off))
+    }
+
+    /// Whether the title took away or replaced the page at `off`.
+    fn is_gone(&self, off: u64) -> bool {
+        self.hold.frozen.get(&off).is_some_and(|r| r.gone)
     }
 
     /// Queues a release's `binds` ([`bind`](Self::bind)), and decides which
@@ -617,15 +686,33 @@ impl SparsePool {
     /// Before any copy target is chosen: what is held now stays so until the
     /// next release, and `target` never names a held address.
     ///
-    /// `changes`: the title's slot changes, closed with these binds. `named`:
-    /// the ranges that this release's lists name strongly. `pinned` is asked
+    /// `changes`: the title's slot changes, closed with these binds. `names`:
+    /// the ranges that this release's lists name. `pinned` is asked
     /// by title address, for pages that `binds` zeroes; answer from a look at
     /// the pins made before the unpin log was taken and stamped.
-    pub fn bind_release(
+    ///
+    /// Binds that nothing in the release reaches are put off, and earlier ones
+    /// taken up again ([`later`](super::later)), if
+    /// [`note_reach`](Self::note_reach) was called for it.
+    pub fn bind_release<'a>(
         &mut self,
         binds: &[Bind],
         changes: &[Change],
-        named: &[Range],
+        names: impl Into<Names<'a>>,
+        pinned: &dyn Fn(u64) -> bool,
+        frame: u32,
+    ) {
+        let names = names.into();
+        self.replace_later(binds);
+        self.bind_held(binds, changes, &names, pinned, frame);
+        self.put_off_or_apply(&names);
+    }
+
+    fn bind_held(
+        &mut self,
+        binds: &[Bind],
+        changes: &[Change],
+        named: &Names,
         pinned: &dyn Fn(u64) -> bool,
         frame: u32,
     ) {
@@ -680,15 +767,17 @@ impl SparsePool {
             .collect();
         let split = self.hold.split;
         // (A release names hundreds of ranges: sorted only when asked for.)
-        let names = if zero.is_empty() && (split || self.hold.held.is_empty()) {
-            Vec::new()
+        let (names, exact) = if zero.is_empty() && (split || self.hold.held.is_empty()) {
+            (Vec::new(), Vec::new())
         } else {
-            pool_pages(named)
+            (pool_pages(named.all), pool_pages(named.exact))
         };
         for (off, was) in zero {
             let pin =
                 off < POOL_SIZE && !self.hold.frozen.contains_key(&off) && pinned(POOL_BASE + off);
-            if pin || holds(&names, off) {
+            // (A broad name says nothing of a page that the title took away.)
+            let by = if self.is_gone(off) { &exact } else { &names };
+            if pin || holds(by, off) {
                 self.queue.set(off, self.zero, off % self.zero_span);
                 stat(5, 1);
                 continue;
@@ -710,15 +799,17 @@ impl SparsePool {
             // Only what this release's lists name goes with its binds; the
             // rest behind them (`queue_held`).
             let mut must = Vec::new();
-            each_span(named, |a, b| {
-                let near = (a / NEAR) as usize..=((b - 1) / NEAR) as usize;
-                if h.near[near].iter().any(|&n| n > 0) {
-                    must.extend(h.held.range(a..b).map(|(&off, _)| off));
-                }
-            });
-            for off in must {
+            for (ranges, gone) in [(named.all, false), (named.exact, true)] {
+                each_span(ranges, |a, b| {
+                    let near = (a / NEAR) as usize..=((b - 1) / NEAR) as usize;
+                    if h.near[near].iter().any(|&n| n > 0) {
+                        must.extend(h.held.range(a..b).map(|(&off, _)| (off, gone)));
+                    }
+                });
+            }
+            for (off, gone) in must {
                 // (Ranges may overlap.)
-                if self.hold.held.contains_key(&off) {
+                if self.hold.held.contains_key(&off) && self.is_gone(off) == gone {
                     self.queue_zero(off);
                     stat(11, 1);
                 }
@@ -809,7 +900,7 @@ impl SparsePool {
     }
 
     /// Whether the queued batch changes what the card shows at `off`.
-    fn changes_page(&self, off: u64) -> bool {
+    pub(super) fn changes_page(&self, off: u64) -> bool {
         self.queue
             .before
             .get(&off)
@@ -824,21 +915,28 @@ impl SparsePool {
 
     /// The bind value that a release naming `named` must wait for because of
     /// held binds sent alone and not landed (0: none).
-    pub fn flight_wait(&self, named: &[Range]) -> u64 {
+    ///
+    /// Or because of a bind that rode with an earlier release, as
+    /// [`bind_release`](Self::bind_release) found.
+    pub fn flight_wait<'a>(&self, names: impl Into<Names<'a>>) -> u64 {
+        let mut wait = self.hold.later.wait();
         if self.hold.flights.is_empty() {
-            return 0;
+            return wait;
         }
-        let mut wait = 0;
-        each_span(named, |a, b| {
-            for f in &self.hold.flights {
-                if f.value > wait {
-                    let i = f.pages.partition_point(|&off| off < a);
-                    if f.pages.get(i).is_some_and(|&off| off < b) {
-                        wait = f.value;
+        let names = names.into();
+        for (ranges, gone) in [(names.all, false), (names.exact, true)] {
+            each_span(ranges, |a, b| {
+                for f in &self.hold.flights {
+                    let pages = if gone { &f.gone } else { &f.pages };
+                    if f.value > wait {
+                        let i = pages.partition_point(|&off| off < a);
+                        if pages.get(i).is_some_and(|&off| off < b) {
+                            wait = f.value;
+                        }
                     }
                 }
-            }
-        });
+            });
+        }
         wait
     }
 
@@ -883,17 +981,25 @@ impl SparsePool {
 
     /// The batch goes out with bind value `value`.
     pub(super) fn hold_sent(&mut self, value: u64) {
+        let gone: Vec<bool> = self.remapped.iter().map(|r| self.is_gone(r.0)).collect();
         for (off, _) in &self.remapped {
             self.hold.frozen.remove(off);
             self.hold.srcs.remove(off);
         }
         if std::mem::take(&mut self.hold.alone) {
             stat(4, 1);
-            let mut pages: Vec<u64> = self.remapped.iter().map(|r| r.0).collect();
-            pages.sort_unstable();
+            let sorted = |want: bool| {
+                let mut v: Vec<u64> = (self.remapped.iter().zip(&gone))
+                    .filter(|&(_, &gone)| gone == want)
+                    .map(|(r, _)| r.0)
+                    .collect();
+                v.sort_unstable();
+                v
+            };
             self.hold.flights.push(Flight {
                 value,
-                pages,
+                pages: sorted(false),
+                gone: sorted(true),
                 shown: self.remapped.iter().map(|r| r.1).collect(),
             });
         }

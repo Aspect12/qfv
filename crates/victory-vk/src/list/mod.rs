@@ -2463,6 +2463,9 @@ pub struct Recorded {
     /// addresses, bound heap views), for `Engine::begin_submission`
     /// (naming-by-bound). Holds every `gpu_writes` range too.
     pub named: Vec<victory_mem::Range>,
+    /// `named` without the ranges too long to say what the list reads
+    /// (`mem::sparse::strong`), if it has any such.
+    pub named_exact: Option<Vec<victory_mem::Range>>,
     /// Weakly named ranges ([`Recorder::note_named_weak_as`]), for
     /// `Engine::name_weak`: page aligned, sorted, merged.
     pub named_weak: Vec<victory_mem::Range>,
@@ -7407,6 +7410,11 @@ impl Recorder {
         gpu_writes.dedup();
         // Every written range is named too (S3).
         named.extend_from_slice(&gpu_writes);
+        let mut named_exact = {
+            use crate::mem::sparse::strong;
+            strong::narrow(&named, strong::strong_max())
+        };
+        named_exact.iter_mut().for_each(coalesce_pages);
         coalesce_pages(&mut named);
         let mut named_weak = std::mem::take(&mut self.named_weak);
         coalesce_pages(&mut named_weak);
@@ -7489,6 +7497,7 @@ impl Recorder {
             hoisted,
             gpu_writes,
             named,
+            named_exact,
             named_weak,
             staged: std::mem::take(&mut self.staged),
             counters: self.counters,
@@ -8542,6 +8551,28 @@ mod tests {
         }
         w.end(dev);
         k.vvl_check().unwrap();
+    }
+
+    /// The recorded list keeps names of its own for the sparse pool's exact
+    /// waits, without the broad ones (`mem::sparse::strong`).
+    #[test]
+    fn vk_gpu_a_list_with_a_broad_name_keeps_the_others_apart() {
+        use victory_mem::{PAGE, Range};
+        let Some(k) = Kit::for_test() else { return };
+        let w = world(&k.dev, "broad");
+        for broad in [false, true] {
+            let mut r = w.recorder(&k.dev);
+            let small = Range::new(1 << 32, PAGE);
+            r.note_named(small);
+            let long = Range::new(1 << 32, 1 << 30);
+            if broad {
+                r.note_named(long);
+            }
+            let rec = r.finish().unwrap();
+            let on = broad && crate::mem::sparse::strong::strong_max() < 1 << 30;
+            assert_eq!(rec.named, [if broad { long } else { small }]);
+            assert_eq!(rec.named_exact, on.then(|| vec![small]));
+        }
     }
 
     #[test]

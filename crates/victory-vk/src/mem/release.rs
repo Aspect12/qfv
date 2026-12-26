@@ -60,6 +60,7 @@ use victory_mem::{Backing, GpuEpoch, PAGE, PhysPage, PhysRange, Range, TextureId
 use crate::device::{Buf, Device};
 use crate::error::{Error, Result};
 use crate::list::Recorded;
+use crate::mem::sparse::hold::Names;
 use crate::mem::sparse::{BindWhat, FullWhy, SparsePool};
 use crate::mem::staging::{StagingRing, Ticket};
 use crate::submit::Retire;
@@ -2627,8 +2628,8 @@ impl MemRelease {
     /// value `v` (every command of the batch, its prelude included, is done
     /// once `q` reaches `v`): `p`'s copies, zero fills and card reads through
     /// pool offsets (the release prelude, if this batch carries it) and the
-    /// title ranges `lists` name (`named`, `named_weak`: every list with a
-    /// segment in the batch). Also stamps the ranges unpinned since the last
+    /// title ranges `lists` name (`named`, `named_exact`, `named_weak`: every
+    /// list with a segment in the batch). Also stamps the ranges unpinned since the last
     /// take with `sent` (graphics and compute values handed out now). Call
     /// under the submitter's lock, after the batch is handed out and before
     /// any later sparse flush. A no-op with `VICTORY_VK_SPARSE_NARROW_WAIT`
@@ -2682,11 +2683,19 @@ impl MemRelease {
             let hi_limit = crate::mem::sparse::POOL_BASE + crate::mem::sparse::POOL_SIZE;
             // The weak names apart: they don't touch a frozen stamp
             // (`mem::sparse::hold`). First, so that the strong ones inside
-            // them (most) find their chunks stamped.
-            for weak in [true, false] {
+            // them (most) find their chunks stamped. Then the names of the
+            // lists with a broad one (`mem::sparse::strong`), as broad, and
+            // last every one that is not.
+            for kind in 0..3 {
                 buf.clear();
                 for l in lists {
-                    for &r in if weak { &l.named_weak } else { &l.named } {
+                    let ranges = match (kind, &l.named_exact) {
+                        (0, _) => &l.named_weak,
+                        (1, None) => continue,
+                        (1, _) => &l.named,
+                        (_, exact) => exact.as_ref().unwrap_or(&l.named),
+                    };
+                    for &r in ranges {
                         #[allow(clippy::unnecessary_min_or_max)]
                         let s = r.start.max(crate::mem::sparse::POOL_BASE);
                         let e = r.end.min(hi_limit);
@@ -2699,11 +2708,14 @@ impl MemRelease {
                 }
                 coalesce_pool_ranges(&mut buf);
                 for &(s, e) in buf.iter() {
-                    if weak {
-                        pool.stamp_weak(q, v, s, e - s);
-                    } else {
-                        pool.stamp(q, v, s, e - s);
+                    match kind {
+                        0 => pool.stamp_weak(q, v, s, e - s),
+                        1 => pool.stamp_broad(q, v, s, e - s),
+                        _ => pool.stamp(q, v, s, e - s),
                     }
+                }
+                if kind == 2 {
+                    pool.log_names(q, v, &buf);
                 }
             }
         });
@@ -2730,12 +2742,15 @@ impl MemRelease {
 
     /// Sends the queued binds, if any, in one flush on a slot from `reserve`,
     /// then the held binds that are due in one of their own, for which no batch
-    /// waits (`mem::sparse::hold`). `named`: what the release's lists name
-    /// strongly. `early`: where the calls go ([`BeforeOpts::early`]).
+    /// waits (`mem::sparse::hold`). `names`: what the release's lists name.
+    /// `early`: where the calls go ([`BeforeOpts::early`]).
+    ///
+    /// The queued ones may go in two: those that wait for no one, then the
+    /// others (`mem::sparse::later`).
     fn flush_binds(
         &self,
         dev: &Device,
-        named: &[Range],
+        names: Names,
         reserve: &mut dyn FnMut() -> TransferSlot,
         early: Option<SendBind>,
     ) -> Result<Flushed> {
@@ -2745,13 +2760,27 @@ impl MemRelease {
         pool.prune();
         // Held binds sent alone and not landed, at a page named now.
         let mut out = Flushed {
-            at: Some(pool.flight_wait(named)).filter(|&v| v > 0),
+            at: Some(pool.flight_wait(names)).filter(|&v| v > 0),
             ..Flushed::default()
         };
         if pool.pending() {
             let alone = pool.alone();
-            let sent = self.send_batch(dev, &mut pool, reserve, early)?;
+            if pool.splits() && !self.moving.load(Ordering::Relaxed) {
+                // (In `send_batch`'s order: the pins, then the unpin log.)
+                let pinned: crate::mem::sparse::PageSet = pool
+                    .remapped_vas()
+                    .filter(|&va| self.engine.pages.pinned(va))
+                    .collect();
+                let handed = pool.handed();
+                stamp_unpinned(&mut pool, &self.engine.take_unpinned(), handed);
+                pool.split_waiting(&|va| pinned.contains(&va));
+            }
+            let mut sent = self.send_batch(dev, &mut pool, reserve, early)?;
+            if pool.take_second() {
+                sent = self.send_batch(dev, &mut pool, reserve, early)?;
+            }
             if !alone {
+                pool.rode(sent.0);
                 out.at = Some(sent.0);
             }
             (out.sent, out.last) = (Some(sent), Some(sent.0));
@@ -2798,13 +2827,13 @@ impl MemRelease {
         if narrow {
             stamp_unpinned(pool, &self.engine.take_unpinned(), readers);
         }
-        let src = std::mem::take(
-            &mut *self
-                .remap_src
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner),
-        );
+        // (Not taken: a split batch asks twice.)
+        let src = self
+            .remap_src
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
         let w = pool.remap_waits(readers, slot.done, pinned, &|_, was| src.of(was));
+        drop(src);
         let call = pool.prepare_flush(&slot, w.full.is_none().then_some(w.wait));
         let what = call.what();
         if let Some(send) = early {
@@ -2836,7 +2865,7 @@ impl MemRelease {
         p.bind_deferred = false;
         // Not named by `p`'s lists: a deferred batch is a remap of its own,
         // and `before` asked about the pages in flight.
-        let f = self.flush_binds(dev, &[], reserve, None)?;
+        let f = self.flush_binds(dev, Names::default(), reserve, None)?;
         p.binds_at = p.binds_at.max(f.at);
         (p.binds_sent, p.binds_last) = (f.sent, f.last);
         BIND_AFTER_DMA[1].fetch_add(1, Ordering::Relaxed);
@@ -2881,6 +2910,18 @@ impl MemRelease {
         }
         let engine = &self.engine;
         let named: Vec<Range> = lists.iter().flat_map(|l| l.named.iter().copied()).collect();
+        // The same for the pool's binds, which tell broad names apart.
+        let exact: Vec<Range> = (lists.iter())
+            .flat_map(|l| l.named_exact.as_ref().unwrap_or(&l.named).iter().copied())
+            .collect();
+        let weak: Vec<Range> = (lists.iter())
+            .flat_map(|l| l.named_weak.iter().copied())
+            .collect();
+        let names = Names {
+            all: &named,
+            exact: &exact,
+            weak: &weak,
+        };
         // Weak names first, as names: the take below guarantees only what
         // was named before it. One call for every list, so a range an
         // earlier list already named whole is passed over.
@@ -3019,6 +3060,15 @@ impl MemRelease {
             .filter(|b| b.to.is_none() && engine.pages.pinned(b.va))
             .map(|b| b.va)
             .collect();
+        let asks = lock_pool(&self.sparse).reach_asks();
+        let reach: Vec<u64> = if let Some(asks) = asks {
+            (asks.into_iter())
+                .chain(binds.iter().filter(|b| b.to.is_some()).map(|b| b.va))
+                .filter(|&va| engine.pages.pinned(va))
+                .collect()
+        } else {
+            Vec::new()
+        };
         let unpinned = engine.take_unpinned();
         rel_sub(1, t_binds.elapsed().as_nanos() as u64);
         if super::copyback::verify_on() {
@@ -3048,10 +3098,14 @@ impl MemRelease {
                 (reclaimed.iter().chain(&bypassed).map(|&(_, b)| b))
                     .chain(moved.iter().map(|m| m.from)),
             );
+            // (The copies of moved pages are planned for the binds as they are.)
+            if moved.is_empty() {
+                pool.note_reach(reach.into_iter(), &unpinned);
+            }
             pool.bind_release(
                 &binds,
                 &changes,
-                &named,
+                names,
                 &|va| zero_pinned.contains(&va),
                 frame,
             );
@@ -3100,7 +3154,7 @@ impl MemRelease {
         let (mut flushed, mut early_ns) = (None, 0);
         if early.is_some() {
             let t_flush = std::time::Instant::now();
-            flushed = Some(self.flush_binds(dev, &named, reserve, early)?);
+            flushed = Some(self.flush_binds(dev, names, reserve, early)?);
             early_ns = t_flush.elapsed().as_nanos() as u64;
         }
         let t_prep2 = std::time::Instant::now();
@@ -3503,7 +3557,7 @@ impl MemRelease {
             // would, but a copy-back before it must not pick an address the
             // card has not been told about).
             if flushed.is_none() {
-                let _ = self.flush_binds(dev, &named, reserve, None);
+                let _ = self.flush_binds(dev, names, reserve, None);
             }
             sink.abort();
             return Err(e);
@@ -3521,13 +3575,13 @@ impl MemRelease {
             f
         } else if bind_deferred {
             BIND_AFTER_DMA[0].fetch_add(1, Ordering::Relaxed);
-            let v = lock_pool(&self.sparse).flight_wait(&named);
+            let v = lock_pool(&self.sparse).flight_wait(names);
             Flushed {
                 at: Some(v).filter(|&v| v > 0),
                 ..Flushed::default()
             }
         } else {
-            match self.flush_binds(dev, &named, reserve, None) {
+            match self.flush_binds(dev, names, reserve, None) {
                 Ok(f) => f,
                 Err(e) => {
                     sink.abort();
@@ -4013,6 +4067,8 @@ fn no_claims() -> bool {
 ///   `after` after the card has finished the release (the tests wait).
 #[cfg(test)]
 pub(crate) mod tests {
+    mod split_remaps;
+
     use std::cell::Cell;
     use std::collections::HashMap;
     use std::ptr::NonNull;
@@ -4195,6 +4251,7 @@ pub(crate) mod tests {
             hoisted: None,
             gpu_writes: gpu_writes.to_vec(),
             named: named.iter().chain(gpu_writes).copied().collect(),
+            named_exact: None,
             named_weak: vec![],
             staged: vec![],
             counters: Default::default(),

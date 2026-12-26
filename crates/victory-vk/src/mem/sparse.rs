@@ -33,7 +33,9 @@
 //!   back their backing and become CPU memory again; they don't spill.
 
 pub mod hold;
+pub mod later;
 mod spare;
+pub mod strong;
 
 use std::cmp::Reverse;
 use std::collections::BinaryHeap;
@@ -257,6 +259,7 @@ const STAMP_CHUNK: usize = 64;
 /// Vulkan that may touch it. Whole-chunk stamps (`chunk_all`) cover large
 /// ranges in O(1) per 4 MiB without touching per-page slots or allocating a
 /// chunk; partial chunks allocate on first write.
+#[derive(Default)]
 struct Stamps {
     chunk_all: Vec<[u64; 2]>,
     chunks: Vec<Option<Box<[[u64; 2]]>>>,
@@ -380,7 +383,7 @@ pub fn take_h30_report() -> String {
         std::array::from_fn(|i| H30[i].swap(0, std::sync::atomic::Ordering::Relaxed));
     let remaps = s[0];
     format!(
-        "{} remaps={} pages={} src=[title {} freed {} reclaim {} bypass {} park {}] waits_zero={} waits_narrow={} waits_full={} (off {} prune_off {} pinned {} moved {}) exact[on={} weak_only={} weak_later={} strong={} live={}] ahead_saved={} avg_ahead_saved={:.1} unpinned={} stamps={}/{}",
+        "{} remaps={} pages={} src=[title {} freed {} reclaim {} bypass {} park {}] waits_zero={} waits_narrow={} waits_full={} (off {} prune_off {} pinned {} moved {}) exact[on={} weak_only={} weak_later={} strong={} live={}] {} ahead_saved={} avg_ahead_saved={:.1} unpinned={} stamps={}/{}",
         if sparse_narrow_wait_on() { "on" } else { "off" },
         remaps,
         s[1],
@@ -401,6 +404,7 @@ pub fn take_h30_report() -> String {
         s[H30_EXACT + 2],
         s[H30_EXACT + 3],
         s[H30_EXACT + 4],
+        strong::take_report(),
         s[8],
         if remaps > 0 {
             s[8] as f64 / remaps as f64
@@ -1501,16 +1505,21 @@ impl SparsePool {
                 self.queue.cut(off);
                 continue;
             }
-            let (memory, memory_offset) = match b.to {
-                Some(to) => (
-                    self.blocks[to.block as usize].expect("sparse bind to freed block"),
-                    u64::from(to.page) * PAGE,
-                ),
-                // The span's page that lines up with `off`, so zero binds of
-                // pages next to each other join into one run.
-                None => (self.zero, off % self.zero_span),
-            };
+            let (memory, memory_offset) = self.shown_by(b.to, off);
             self.queue.set(off, memory, memory_offset);
+        }
+    }
+
+    /// The memory that pool page `off` shows when bound to `to`.
+    fn shown_by(&self, to: Option<Backing>, off: u64) -> (vk::DeviceMemory, u64) {
+        match to {
+            Some(to) => (
+                self.blocks[to.block as usize].expect("sparse bind to freed block"),
+                u64::from(to.page) * PAGE,
+            ),
+            // The span's page that lines up with `off`, so zero binds of
+            // pages next to each other join into one run.
+            None => (self.zero, off % self.zero_span),
         }
     }
 
@@ -1524,8 +1533,11 @@ impl SparsePool {
     /// it only in the same release (`MemRelease`, under the submitter's
     /// lock) or inside a copy-back item (same lock, no binds queued): a later
     /// remap of the address waits for that work as a reader.
+    ///
+    /// A backing whose only bind is put off is found where the card shows it
+    /// still ([`later`]).
     pub(crate) fn target(&self, b: Backing) -> Option<u64> {
-        self.bound.target(b)
+        self.bound.target(b).or_else(|| self.hold.later.anchor(b))
     }
 
     /// Whether binds are queued (the release reserves a transfer value only
@@ -1600,6 +1612,33 @@ impl SparsePool {
         h30_stat(H30_STAMP_PAGES, ops);
     }
 
+    /// [`stamp`](Self::stamp) for a broad name ([`strong`]): of a page that the
+    /// title can no longer reach it says nothing.
+    pub fn stamp_broad(&mut self, q: usize, v: u64, off: u64, len: u64) {
+        if q > 1 || len == 0 || off >= BUFFER_SIZE {
+            return;
+        }
+        let end = off.saturating_add(len).min(BUFFER_SIZE);
+        for (_, r) in self.hold.frozen.range_mut(off / PAGE * PAGE..end) {
+            r.broad[q] = r.broad[q].max(v);
+            if !r.gone {
+                r.all[q] = r.all[q].max(v);
+            }
+        }
+        if self.hold.broad.chunk_all.is_empty() {
+            self.hold.broad = Stamps::new();
+        }
+        let (p0, p1) = ((off / PAGE) as usize, end.div_ceil(PAGE) as usize);
+        self.hold.broad.stamp(p0, p1, q, v);
+        self.stamp_weak(q, v, off, len);
+    }
+
+    /// Queue `q`'s batch `v` names `spans` exactly (sorted, disjoint pool
+    /// offsets): for the counters.
+    pub fn log_names(&mut self, q: usize, v: u64, spans: &[(u64, u64)]) {
+        self.hold.log.note(q, v, spans);
+    }
+
     /// H30: title range `r` (title addresses), as [`stamp`](Self::stamp);
     /// the part outside the pool's title window is left out.
     pub fn stamp_title(&mut self, q: usize, v: u64, r: victory_mem::Range) {
@@ -1615,6 +1654,13 @@ impl SparsePool {
     /// compute]`; tests and the audit).
     pub fn stamp_at(&self, off: u64) -> [u64; 2] {
         self.stamps.get((off / PAGE) as usize)
+    }
+
+    /// The title addresses that the pruned batch remaps.
+    pub fn remapped_vas(&self) -> impl Iterator<Item = u64> + '_ {
+        (self.remapped.iter())
+            .filter(|r| r.0 < POOL_SIZE)
+            .map(|r| POOL_BASE + r.0)
     }
 
     /// H30: whether a page the pruned batch remaps is `pinned` (asked by
@@ -1690,10 +1736,19 @@ impl SparsePool {
             // By every name of all pages, by the strong names of those that
             // the title took away, and by every name of the others.
             let (mut all, mut gone, mut live) = ([0u64; 2], [0u64; 2], [0u64; 2]);
+            // The newest reader of the pages that the title took away, by
+            // broad names too; and the page of the newest exact one.
+            let (mut broad, mut newest) = ([0u64; 2], [0u64; 2]);
             for &(off, _) in &self.remapped {
                 let r = self.readers_of(off);
                 all = max(all, r.all);
                 if r.gone {
+                    for q in 0..2 {
+                        if r.exact[q] > gone[q] {
+                            newest[q] = off;
+                        }
+                    }
+                    broad = max(broad, r.broad);
                     gone = max(gone, r.exact);
                 } else {
                     live = max(live, r.all);
@@ -1703,7 +1758,14 @@ impl SparsePool {
             if every != exact {
                 h30_stat(H30_EXACT + if exact == [0, 0] { 1 } else { 2 }, 1);
             }
-            h30_stat(H30_EXACT + 3, u64::from(left(gone) != [0, 0]));
+            let strong = left(gone);
+            h30_stat(H30_EXACT + 3, u64::from(strong != [0, 0]));
+            if let Some(q) = (0..2).find(|&q| strong[q] > 0) {
+                strong::count_by(self.hold.log.who(q, gone[q], newest[q]));
+            }
+            if left(max(gone, broad)) != strong {
+                strong::count_saved();
+            }
             h30_stat(H30_EXACT + 4, u64::from(left(live) != [0, 0]));
             wait = if self.hold.exact_wait { exact } else { every };
         }
