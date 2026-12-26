@@ -2916,7 +2916,11 @@ impl MemRelease {
                                 *slot = Some(victory_mem::guard::GuardTable::hash_run(run, bytes));
                             }
                         };
-                    if threads > 1 && n >= 32 {
+                    let hash_bytes: u64 = pushes.iter().map(|(r, _)| u64::from(r.len)).sum();
+                    if threads > 1
+                        && n >= 32
+                        && hash_bytes >= victory_mem::engine::p99::par_min_bytes()
+                    {
                         let pre_ptr = prehashed.as_mut_ptr() as usize;
                         // `VICTORY_VK_HASH_SPLIT_BYTES` (default on): each
                         // thread takes an equal share of the bytes, not of the
@@ -2936,7 +2940,6 @@ impl MemRelease {
                         };
                         // One more thread past 6 for every 512 KiB hashed
                         // (`cpu::par_threads`; up to 6: `threads`).
-                        let hash_bytes: u64 = pushes.iter().map(|(r, _)| u64::from(r.len)).sum();
                         let hash_threads =
                             victory_mem::cpu::par_threads(hash_bytes as usize, HASH_GRAIN, threads);
                         par_run(w28, hash_threads, n, |tid, nthreads| {

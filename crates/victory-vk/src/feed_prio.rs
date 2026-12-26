@@ -128,8 +128,9 @@ pub(crate) fn apply_present(base: i32) {
     apply_when(on() && on_unless_0!("VICTORY_VK_PRESENT_PRIO"), base);
 }
 
-/// A `vk-par` worker's level while it runs shares ([`share`]).
-pub(crate) struct Share(Option<i32>);
+/// A fork-join worker's level while it runs shares ([`share`],
+/// [`share_release`], [`share_sync`]).
+pub struct Share(Option<i32>);
 
 /// Raises a `vk-par` worker for the shares it took (`VICTORY_VK_PAR_CEILING`,
 /// on; `=0` off), back to `base` when the guard is dropped.
@@ -140,7 +141,27 @@ pub(crate) struct Share(Option<i32>);
 /// until it got one again. Only a worker that has begun is raised: one that is
 /// late to wake is not waited for.
 pub(crate) fn share(base: i32) -> Share {
-    let up = on() && on_unless_0!("VICTORY_VK_PAR_CEILING") && level() > base;
+    share_when(on_unless_0!("VICTORY_VK_PAR_CEILING"), base)
+}
+
+/// [`share`] for a `vk-rel` helper (`mem::claim_pool`: the release's hot
+/// pre-judge, hash, fills and copies; `VICTORY_VK_REL_CEILING`, on; `=0`
+/// off). With a busy thread on every processor, 1 to 8 MiB hashed on that
+/// pool took 2 to 3 ms at p95 for 0.1 to 0.6 ms at p50
+/// (`vk_cpu_p99_bench_grain`): `vk-pipe-submit` waited for a helper that had
+/// lost its processor in the middle of a share.
+pub(crate) fn share_release(base: i32) -> Share {
+    share_when(on_unless_0!("VICTORY_VK_REL_CEILING"), base)
+}
+
+/// [`share`] for a `vk-sync-join` worker (the descriptor sync and the CPU
+/// watch's hashes; `VICTORY_VK_SYNC_CEILING`, on; `=0` off).
+pub fn share_sync(base: i32) -> Share {
+    share_when(on_unless_0!("VICTORY_VK_SYNC_CEILING"), base)
+}
+
+fn share_when(switch: bool, base: i32) -> Share {
+    let up = on() && switch && level() > base;
     if up {
         crate::set_current_thread_priority(level());
     }
@@ -231,8 +252,13 @@ mod tests {
         // A worker's share: raised for its length, and only with the switch.
         for on in [false, true] {
             set(on);
-            let up = share(ABOVE_NORMAL);
-            assert_eq!(up.0, (on && level() > ABOVE_NORMAL).then_some(ABOVE_NORMAL));
+            for up in [
+                share(ABOVE_NORMAL),
+                share_release(ABOVE_NORMAL),
+                share_sync(ABOVE_NORMAL),
+            ] {
+                assert_eq!(up.0, (on && level() > ABOVE_NORMAL).then_some(ABOVE_NORMAL));
+            }
         }
         // Back to the environment's.
         SET.store(0, Relaxed);

@@ -393,7 +393,11 @@ impl Engine {
         };
         let t = std::time::Instant::now();
         let n = hot.len();
-        let par = par.filter(|_| n >= PAR_MIN && hot_prejudge_par_on());
+        let par = par.filter(|_| {
+            n >= PAR_MIN
+                && hot_prejudge_par_on()
+                && hot.iter().map(|r| u64::from(r.len)).sum::<u64>() >= super::p99::par_min_bytes()
+        });
         let mut ran_par = false;
         let (push, kept, changed, other) = PREJUDGE_SCRATCH.with(|cell| {
             let mut sc = cell.borrow_mut();
@@ -865,9 +869,19 @@ impl Engine {
         if unkept.is_empty() || plan.hot_kept.is_empty() {
             return;
         }
+        let linear = super::p99::unkept_linear_on();
+        let set: crate::fxhash::FxHashSet<PhysRange> = if linear {
+            unkept.iter().copied().collect()
+        } else {
+            Default::default()
+        };
         let mut back: Vec<PhysRange> = Vec::new();
         plan.hot_kept.retain(|r| {
-            let out = unkept.contains(r);
+            let out = if linear {
+                set.contains(r)
+            } else {
+                unkept.contains(r)
+            };
             if out {
                 back.push(*r);
             }
@@ -878,6 +892,10 @@ impl Engine {
         }
         self.guards.uncount_drops(units(&back));
         C[UNKEPT].fetch_add(back.len() as u64, Relaxed);
+        if linear && plan.push.runs.is_sorted_by_key(|p| (p.page, p.offset)) {
+            super::p99::merge_unkept(&mut plan.push.runs, back);
+            return;
+        }
         for r in back {
             let at = plan
                 .push

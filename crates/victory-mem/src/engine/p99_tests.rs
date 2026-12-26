@@ -1,0 +1,360 @@
+//! The release's memory half in a streaming surge (`drive-heavy`, 25..50 s):
+//! microbenchmarks of `begin`'s and `arm`'s parts, `#[ignore]`d. By name in a
+//! release test build: `p99_bench_ --ignored --nocapture --test-threads=1`.
+
+use super::*;
+use crate::guard::Protect;
+use crate::{Backing, SectionId};
+
+const BASE: u64 = 1 << 34;
+
+fn pg(n: u32) -> PhysPage {
+    PhysPage {
+        section: SectionId(1),
+        page: n,
+    }
+}
+
+fn bk(n: u32) -> Backing {
+    Backing {
+        block: 1 + n / 1024,
+        page: n % 1024,
+    }
+}
+
+struct NoOs;
+impl Protector for NoOs {
+    fn protect(&self, _: &[GuardOp]) {}
+}
+
+fn percentiles(name: &str, mut us: Vec<f64>) {
+    us.sort_by(f64::total_cmp);
+    let at = |p: f64| us[((us.len() - 1) as f64 * p) as usize];
+    println!(
+        "{name}: p50 {:.1} us, p95 {:.1} us, p99 {:.1} us, max {:.1} us",
+        at(0.5),
+        at(0.95),
+        at(0.99),
+        at(1.0)
+    );
+}
+
+/// 17 releases a frame, each naming the same `pages` backed pages: the names
+/// and the take, the worst release of a frame over 320 frames.
+#[test]
+#[ignore]
+fn p99_bench_names_and_take() {
+    for pages in [16_384u32, 65_536, 131_072] {
+        let t = crate::page::PageTable::new(Range::new(BASE, u64::from(pages) * PAGE));
+        for p in 0..pages {
+            t.map(BASE + u64::from(p) * PAGE, pg(p));
+        }
+        let all = Range::new(BASE, u64::from(pages) * PAGE);
+        t.name(all);
+        let back = t.take_newly_named(0).back;
+        let e: Vec<_> = back.iter().map(|&p| (p, bk(p.page))).collect();
+        t.set_backings_many(&e, |_, _, _| {});
+        t.take_binds();
+        let mut worst = Vec::new();
+        for frame in 1..=320u32 {
+            let mut w = 0f64;
+            for _ in 0..17 {
+                let t0 = std::time::Instant::now();
+                t.start_frame(frame);
+                t.name(all);
+                std::hint::black_box(t.take_newly_named(frame));
+                w = w.max(t0.elapsed().as_secs_f64() * 1e6);
+            }
+            if frame > 32 {
+                worst.push(w);
+            }
+        }
+        percentiles(&format!("{pages} pages, worst release of a frame"), worst);
+    }
+}
+
+/// `take_unkept` with `kept` hot runs, half of them re-armed by the arm.
+#[test]
+#[ignore]
+fn p99_bench_take_unkept() {
+    for n in [512u32, 1024, 2048, 4096] {
+        let e = Engine::new(Range::new(BASE, 64 * PAGE));
+        let run = |k: u32| PhysRange {
+            page: pg(k / 8),
+            offset: (k % 8) * 2 * UNIT,
+            len: UNIT,
+        };
+        let mut us = Vec::new();
+        for _ in 0..200 {
+            let mut plan = e.begin_submission(1, &[]);
+            plan.hot_kept = (0..n).map(run).collect();
+            plan.push.runs = (0..500u32)
+                .map(|k| PhysRange {
+                    offset: UNIT,
+                    ..run(k * 8)
+                })
+                .collect();
+            locked(&e.carry).unkept = (0..n).filter(|k| k % 2 == 0).map(run).collect();
+            let t0 = std::time::Instant::now();
+            e.take_unkept(&mut plan);
+            us.push(t0.elapsed().as_secs_f64() * 1e6);
+            assert_eq!(plan.hot_kept.len() as u32, n / 2);
+        }
+        percentiles(&format!("take_unkept, {n} kept"), us);
+    }
+}
+
+/// `give_back_parked`: `n` pages unmapped since the last release given back
+/// at once, then the pass over `n` parked card-owned pages.
+#[test]
+#[ignore]
+fn p99_bench_give_back_parked() {
+    for n in [256u32, 1024, 4096] {
+        let (mut gave, mut card) = (Vec::new(), Vec::new());
+        for _ in 0..30 {
+            for owned in [false, true] {
+                let e = Engine::new(Range::new(BASE, u64::from(n) * PAGE));
+                e.set_protector(Box::new(NoOs));
+                let all = Range::new(BASE, u64::from(n) * PAGE);
+                for p in 0..n {
+                    e.map(BASE + u64::from(p) * PAGE, pg(p));
+                }
+                let plan = e.begin_submission(1, &[all]);
+                let b: Vec<_> = plan.back.iter().map(|&p| (p, bk(p.page))).collect();
+                e.backed_many(&b);
+                e.arm(&plan);
+                if owned {
+                    e.end_submission(&[all], GpuEpoch([1, 0, 0]));
+                }
+                // Other pages at the same addresses: the first ones' backings
+                // park once theirs are bound there.
+                let maps: Vec<_> = (0..n)
+                    .map(|p| (BASE + u64::from(p) * PAGE, pg(n + p)))
+                    .collect();
+                e.map_many(&maps);
+                assert!(e.pages.parked_any());
+                locked(&e.carry).hot = (0..1000)
+                    .map(|k| PhysRange {
+                        page: pg(1 << 20 | k),
+                        offset: 0,
+                        len: UNIT,
+                    })
+                    .collect();
+                let t0 = std::time::Instant::now();
+                let g = e.give_back_parked();
+                let us = t0.elapsed().as_secs_f64() * 1e6;
+                if owned {
+                    assert!(g.is_empty());
+                    card.push(us);
+                } else {
+                    assert_eq!(g.len() as u32, n);
+                    gave.push(us);
+                }
+            }
+        }
+        percentiles(&format!("{n} parked, given back"), gave);
+        percentiles(&format!("{n} parked, card-owned (every release)"), card);
+    }
+}
+
+struct Rng(u64);
+impl Rng {
+    fn next(&mut self, n: u64) -> u64 {
+        self.0 ^= self.0 << 13;
+        self.0 ^= self.0 >> 7;
+        self.0 ^= self.0 << 17;
+        self.0 % n
+    }
+}
+
+/// The merge is the old insertions, one by one, equal places included.
+#[test]
+fn p99_merge_unkept_is_the_insertions_one_by_one() {
+    let mut rng = Rng(0x9e37_79b9_7f4a_7c15);
+    for _ in 0..2000 {
+        let mut run = || PhysRange {
+            page: pg(rng.next(6) as u32),
+            offset: rng.next(4) as u32 * UNIT,
+            len: (1 + rng.next(3) as u32) * UNIT,
+        };
+        let mut runs: Vec<_> = (0..12).map(|_| run()).collect();
+        runs.sort_by_key(|r| (r.page, r.offset));
+        let back: Vec<_> = (0..8).map(|_| run()).collect();
+        let mut want = runs.clone();
+        for &r in &back {
+            let at = want.partition_point(|p| (p.page, p.offset) < (r.page, r.offset));
+            want.insert(at, r);
+        }
+        p99::merge_unkept(&mut runs, back);
+        assert_eq!(runs, want);
+    }
+}
+
+/// The name bits kept a frame, cleared as before and staggered: after every
+/// take each mapped page the release named is backed, whatever is mapped,
+/// remapped, unmapped or reclaimed between, and none is asked for twice; a page named every
+/// frame is never stamped more than a stride ago; and no frame but the first
+/// looks more than its share of the pages up again.
+#[test]
+fn p99_staggered_done_bits_back_every_named_page_and_keep_stamps_fresh() {
+    const STRIDE: u32 = 4;
+    const N: u32 = 64 * 16;
+    let window = Range::new(BASE, u64::from(N) * PAGE);
+    let tables = [(1, false), (STRIDE, false), (STRIDE, true)].map(|(stride, stagger)| {
+        let t = crate::page::PageTable::new(window);
+        t.force_done_rule(stride, stagger);
+        t
+    });
+    let va = |p: u64| BASE + p * PAGE;
+    for t in &tables {
+        for p in 0..N {
+            t.map(va(u64::from(p)), pg(p));
+        }
+    }
+    let mut rng = Rng(0x1234_5678_9abc_def1);
+    let mut made = 0u32;
+    let mut frame = 7u32;
+    for step in 0..600u32 {
+        // Mostly the next frame, now and then a jump, once back to the start.
+        frame = match step {
+            300 => 2,
+            _ if rng.next(20) == 0 => frame + rng.next(11) as u32,
+            _ => frame + 1,
+        };
+        for release in 0..3 {
+            for _ in 0..rng.next(3) {
+                let (at, page, kind) =
+                    (rng.next(N.into()), rng.next(2 * u64::from(N)), rng.next(4));
+                for t in &tables {
+                    match kind {
+                        0 => drop(t.unmap(va(at))),
+                        1 => drop(t.clear_backing(&[pg(page as u32)])),
+                        _ => drop(t.map(va(at), pg(page as u32))),
+                    }
+                }
+            }
+            let part = Range::new(va(rng.next(N.into())), PAGE);
+            let named = if release == 0 { window } else { part };
+            for (k, t) in tables.iter().enumerate() {
+                t.start_frame(frame);
+                t.name(named);
+                let back = t.take_newly_named(frame).back;
+                assert!(t.backed_pages(&back).iter().all(|b| !b));
+                let entries: Vec<_> = back
+                    .iter()
+                    .map(|&p| {
+                        made += 1;
+                        (p, bk(made))
+                    })
+                    .collect();
+                t.set_backings_many(&entries, |_, _, ok| assert!(ok));
+                let shown: Vec<_> = t.resolve(named).iter().map(|r| r.page).collect();
+                assert!(
+                    t.backed_pages(&shown).iter().all(|b| *b),
+                    "frame {frame}, table {k}: a named page is not backed"
+                );
+                if release == 0 {
+                    // Every mapped page was named just now.
+                    for p in t.cold(frame, STRIDE, usize::MAX) {
+                        assert!(t.aliases(p).is_empty(), "frame {frame}: {p:?} went stale");
+                    }
+                }
+            }
+        }
+    }
+    // Steady: each frame stamps its share.
+    for _ in 0..2 * STRIDE {
+        frame += 1;
+        let t = &tables[2];
+        t.start_frame(frame);
+        t.name(window);
+        let n = t.take_newly_named(frame).stamped;
+        assert!(n <= N / STRIDE + 64, "{n} pages looked up in one frame");
+    }
+}
+
+type Os = std::sync::Arc<Mutex<std::collections::HashMap<(PhysPage, u32), Protect>>>;
+/// The protection each unit was last given.
+struct Rec(Os);
+impl Protector for Rec {
+    fn protect(&self, ops: &[GuardOp]) {
+        let mut os = locked(&self.0);
+        for o in ops {
+            for u in (0..16).filter(|u| o.units & (1 << u) != 0) {
+                os.insert((o.page, u), o.to);
+            }
+        }
+    }
+}
+
+/// A release that newly backs pages, armed in two parts, against `arm`: the
+/// same protection at every unit, the same guard table and carry; the newly
+/// backed pages are protected when the call returns, and their protect
+/// shards are free while the rest is still to do.
+#[test]
+fn p99_an_arm_split_with_newly_backed_pages_is_the_arm() {
+    const N: u32 = 96;
+    let make = || {
+        let e = Engine::new(Range::new(BASE, 2 * u64::from(N) * PAGE));
+        let os = Os::default();
+        e.set_protector(Box::new(Rec(os.clone())));
+        for p in 0..N {
+            e.map(BASE + u64::from(p) * PAGE, pg(p));
+        }
+        (e, os)
+    };
+    let sides = [make(), make()];
+    let mut rng = Rng(0xdead_beef_cafe_f00d);
+    let (mut splits, mut rests) = (0, 0);
+    for frame in 1..=200u32 {
+        let stores: Vec<_> = (0..12)
+            .map(|k| {
+                let busy = k < 4;
+                let p = if busy { k } else { rng.next(N.into()) as u32 };
+                (pg(p), if busy { 3 } else { rng.next(16) as u32 } * UNIT)
+            })
+            .collect();
+        // The named part of the pages grows: most releases back some.
+        let named = [Range::new(BASE, u64::from((frame / 2 + 1).min(N)) * PAGE)];
+        for (i, (e, os)) in sides.iter().enumerate() {
+            for &(p, at) in &stores {
+                if e.guards
+                    .tracked_units(p)
+                    .is_some_and(|(_, armed)| armed & (1 << (at / UNIT)) != 0)
+                {
+                    e.on_touch(p, at, true);
+                }
+            }
+            let plan = e.begin_submission(frame, &named);
+            let back: Vec<_> = plan.back.iter().map(|&p| (p, bk(p.page))).collect();
+            e.backed_many(&back);
+            if i == 0 {
+                e.arm(&plan);
+            } else if let Some(rest) = e.arm_split_backed(&plan, true) {
+                splits += 1;
+                rests += rest.ops().len();
+                for &(p, _) in &back {
+                    assert!((0..16).all(|u| locked(os).get(&(p, u)) == Some(&Protect::WriteGuard)));
+                    assert!(rest.ops().iter().all(|o| o.page != p));
+                }
+                assert!(e.protect.iter().all(|m| m.try_lock().is_ok()));
+                e.arm_protect(&rest);
+            } else {
+                assert!(back.is_empty());
+                let ops = e.arm_split(&plan, true).expect("no page newly backed");
+                e.arm_protect(&ops);
+            }
+        }
+        let [(a, oa), (b, ob)] = &sides;
+        assert_eq!(*locked(oa), *locked(ob), "frame {frame}");
+        assert_eq!(locked(&a.carry).hot, locked(&b.carry).hot, "frame {frame}");
+        for p in (0..N).map(pg) {
+            assert_eq!(
+                a.guards.hot_state(p),
+                b.guards.hot_state(p),
+                "frame {frame}"
+            );
+        }
+    }
+    assert!(splits > 50 && rests > 50, "{splits} splits, {rests} ops");
+}

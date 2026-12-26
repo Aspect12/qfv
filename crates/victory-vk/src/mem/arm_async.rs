@@ -155,14 +155,20 @@ impl Drop for ArmTicket {
     }
 }
 
-/// The release's arm: with Wave 28B on and no page newly backed, the table
-/// step here and the protect on the helper (the returned ticket waits for
-/// it); otherwise `arm` inline, as before (the ticket has nothing to wait
+/// The release's arm: with Wave 28B on, the table step here and the protect
+/// (of the pages not newly backed) on the helper (the returned ticket waits
+/// for it); otherwise `arm` inline, as before (the ticket has nothing to wait
 /// for).
 ///
 /// `on`: the release's read of `victory_mem::w28b::on`.
 pub(crate) fn arm(engine: &Arc<Engine>, plan: &victory_mem::SubmissionPlan, on: bool) -> ArmTicket {
-    if on && let Some(ops) = engine.arm_split(plan, on) {
+    // A release that newly backed pages protects those itself and leaves the
+    // rest to the helper (`VICTORY_VK_ARM_SPLIT_BACKED`).
+    if on
+        && let Some(ops) = engine
+            .arm_split(plan, on)
+            .or_else(|| engine.arm_split_backed(plan, on))
+    {
         if ops.ops().is_empty() {
             // Nothing to wait for: the protector's (empty) call inline, as
             // `arm` makes it.

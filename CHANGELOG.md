@@ -9,6 +9,9 @@ All notable changes to QFV are documented in this file.
 - **Memory reclaim no longer scans inside a frame:** the cold-page scan and the WDDM budget query run on a thread of their own (`VICTORY_VK_RECLAIM_ASYNC`), taking cold pages is limited to about 1 ms a frame (`VICTORY_VK_RECLAIM_SLICE_US`, `0` for no limit), and empty blocks are freed without the pool's lock (`VICTORY_VK_SPARSE_FREE_UNLOCKED`).
 - **No reclaim loop from 95 % of the VRAM budget (`VICTORY_VK_SPARSE_CUSHION_HIGH`):** the sparse pool keeps its 128 MB reserve up to the budget itself, where it used to give it back to the driver and allocate it again.
 - **Thread priorities:** the present thread (`VICTORY_VK_PRESENT_PRIO`) and the release's parallel workers while they run a share (`VICTORY_VK_PAR_CEILING`) are no longer level with the game's job threads.
+- **The rest of the release's helpers run above the game's job threads while a caller waits for them:** the hash, fill and copy pool (`VICTORY_VK_REL_CEILING`) and the descriptor sync's (`VICTORY_VK_SYNC_CEILING`). Hashes under 512 KiB stay on the submit thread (`VICTORY_VK_REL_PAR_MIN_KB`, `0` for no floor).
+- **No burst of page look-ups one frame in 16 (`VICTORY_MEM_DONE_STAGGER`):** each frame now re-checks a sixteenth of the named pages.
+- **Shorter guard re-arms:** re-armed hot runs are matched in one pass (`VICTORY_VK_UNKEPT_LINEAR`), and a release that backs new pages holds the protect locks for those pages only (`VICTORY_VK_ARM_SPLIT_BACKED`).
 - The slow-frame log line names the longest part of a release's memory work (`mem_top=`).
 
 All are on by default; `=0` turns each off.
