@@ -94,10 +94,11 @@ Only one of the two holds card memory at a time (`streamline::switch`):
 - **Room first.** NGX allocates its features itself, at WDDM's default memory
   priority, so a full card demotes them to system memory and every frame then
   reads them over PCIe. Before a feature is made, its size is held back from the
-  VRAM budget, so textures and the sparse pool make room. Super Resolution runs
-  while Ray Reconstruction waits. If no room comes in 240 upscalings, Ray
-  Reconstruction is refused: the menu says "Not started" and the log gives the
-  figures. Turning it off and on tries again.
+  VRAM budget, so textures and the sparse pool make room. What Super Resolution
+  gives back counts as room for Ray Reconstruction, which takes its place. Super
+  Resolution runs while Ray Reconstruction waits. If no room comes in 240
+  upscalings, Ray Reconstruction is refused: the menu says "Not started" and the
+  log gives the figures. Turning it off and on tries again.
 - **Upscalings without guides or a camera** (cut-scenes, loads): up to 4 in a
   row are plain scalings, then Super Resolution takes over until Ray
   Reconstruction has had its inputs for 120 upscalings.

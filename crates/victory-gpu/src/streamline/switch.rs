@@ -157,6 +157,17 @@ impl Switcher {
         self.live[f as usize] != Some(key)
     }
 
+    /// The card memory that goes back before `f` is made: RR takes SR's place,
+    /// and [`Switcher::step`] never makes it while SR is still there. `said`
+    /// answers NGX's own figure for SR at an output size (0: none). Nothing is
+    /// counted for SR, which may be made beside an RR whose lists do not go.
+    pub fn freed_before(&self, f: Feature, said: impl Fn([u32; 2]) -> u64) -> u64 {
+        match (f, self.live[Feature::Sr as usize]) {
+            (Feature::Rr, Some((_, output, _))) => releasable(Feature::Sr, output, said(output)),
+            _ => 0,
+        }
+    }
+
     /// Everything was freed elsewhere (the title's upscaler was destroyed).
     pub fn freed_all(&mut self) {
         *self = Switcher::new();
@@ -249,8 +260,8 @@ impl Switcher {
             out.go = Go::Evaluate(f);
             return;
         }
-        // RR waits for room while SR still runs; it takes SR's place, whose
-        // size is not counted on.
+        // RR waits for room while SR still runs; it takes SR's place, so what
+        // SR gives back is room too ([`Switcher::freed_before`]).
         let waits = |w: &mut u32, most: u32| {
             *w += 1;
             *w <= most
@@ -324,8 +335,9 @@ impl Switcher {
 pub const ROOM_PM: u64 = 930;
 
 /// Whether `need` bytes more fit a card with `usage` of `budget` in use
-/// (0: no figure, so they do).
-pub fn room_for(usage: u64, budget: u64, need: u64) -> bool {
+/// (0: no figure, so they do), once `freed` of those in use are given back.
+pub fn room_for(usage: u64, budget: u64, freed: u64, need: u64) -> bool {
+    let usage = usage.saturating_sub(freed);
     budget == 0 || usage.saturating_add(need).saturating_mul(1000) <= budget.saturating_mul(ROOM_PM)
 }
 
@@ -333,16 +345,27 @@ pub fn room_for(usage: u64, budget: u64, need: u64) -> bool {
 /// own figure for the feature in use, 0: none). RR at 3840x2160 said 452 MB;
 /// SR's transformer models take less.
 pub fn footprint(f: Feature, output: [u32; 2], said: u64) -> u64 {
-    const MB: u64 = 1 << 20;
     if said > 0 {
         return said + said / 8;
     }
+    estimate(f, output).max(96 * MB)
+}
+
+/// The card memory freeing `f`, made for `output`, gives back: NGX's own
+/// figure or the estimate, without the margins [`footprint`] adds.
+fn releasable(f: Feature, output: [u32; 2], said: u64) -> u64 {
+    if said > 0 { said } else { estimate(f, output) }
+}
+
+const MB: u64 = 1 << 20;
+
+fn estimate(f: Feature, output: [u32; 2]) -> u64 {
     let at_4k = match f {
         Feature::Sr => 360 * MB,
         Feature::Rr => 510 * MB,
     };
     let px = u64::from(output[0]) * u64::from(output[1]);
-    (at_4k * px / (3840 * 2160)).max(96 * MB)
+    at_4k * px / (3840 * 2160)
 }
 
 #[cfg(test)]
@@ -598,10 +621,9 @@ mod tests {
 
     #[test]
     fn the_playtests_card_had_no_room_for_rr() {
-        const MB: u64 = 1 << 20;
         let need = footprint(Rr, [3840, 2160], 0);
         assert!(need >= 452 * MB, "NGX's own figure at this size");
-        assert!(!room_for(13_721 * MB, 14_900 * MB, need));
+        assert!(!room_for(13_721 * MB, 14_900 * MB, 0, need));
         // Where the textures' eviction to the low line takes it.
         let b = victory_mem::Budget {
             device_usage: 13_721 * MB,
@@ -609,10 +631,52 @@ mod tests {
             ..Default::default()
         };
         let pressure = b.headroom(&victory_mem::Watermarks::DEFAULT).pressure;
-        assert!(room_for(13_721 * MB - pressure, 14_900 * MB, need));
+        assert!(room_for(13_721 * MB - pressure, 14_900 * MB, 0, need));
         // No figure: never in the way.
-        assert!(room_for(5, 0, u64::MAX));
-        assert!(!room_for(5, 10, u64::MAX));
+        assert!(room_for(5, 0, 0, u64::MAX));
+        assert!(!room_for(5, 10, 0, u64::MAX));
+    }
+
+    /// A switch in the menu with 1,460 MB free: RR was refused for some 99 MB,
+    /// with SR's 455 MB about to go.
+    #[test]
+    fn what_sr_gives_back_is_room_for_rr() {
+        let (usage, budget) = (13_526 * MB, 14_986 * MB);
+        let need = footprint(Rr, K[Rr as usize].1, 0);
+        assert!(!room_for(usage, budget, 0, need));
+        assert!(room_for(usage - 100 * MB, budget, 0, need));
+
+        let mut w = running(Sr);
+        assert_eq!(w.freed_before(Rr, |_| 455 * MB), 455 * MB);
+        for said in [0, 455 * MB] {
+            let freed = w.freed_before(Rr, |_| said);
+            assert!(room_for(usage, budget, freed, need), "{said}");
+            // It is no free pass: a fuller card still has no room.
+            assert!(!room_for(usage + 500 * MB, budget, freed, need));
+        }
+        // SR is freed in the very step that makes RR.
+        let mut s = seen(Want::Rr);
+        s.room[Rr as usize] = room_for(usage, budget, w.freed_before(Rr, |_| 0), need);
+        let r = step(&mut w, &s);
+        assert_eq!((r.go, r.free), (Go::Evaluate(Rr), [true, false]));
+        // With no SR there is nothing to count, nor for SR itself.
+        assert_eq!(w.freed_before(Rr, |_| 455 * MB), 0);
+        assert_eq!(w.freed_before(Sr, |_| 455 * MB), 0);
+        assert_eq!(Switcher::new().freed_before(Rr, |_| 455 * MB), 0);
+        assert_eq!(running(Sr).freed_before(Sr, |_| 455 * MB), 0);
+    }
+
+    /// What comes back is never counted for more than NGX says, and follows
+    /// the size SR was made for, not the one RR is wanted at.
+    #[test]
+    fn what_sr_gives_back_has_no_margin() {
+        assert!(releasable(Sr, [3840, 2160], 800) < footprint(Sr, [3840, 2160], 800));
+        assert!(releasable(Sr, [64, 64], 0) < footprint(Sr, [64, 64], 0));
+        let mut w = Switcher::new();
+        let mut s = seen(Want::Sr);
+        s.keys[Sr as usize].1 = [1920, 1080];
+        step(&mut w, &s);
+        assert_eq!(w.freed_before(Rr, |_| 0), releasable(Sr, [1920, 1080], 0));
     }
 
     #[test]

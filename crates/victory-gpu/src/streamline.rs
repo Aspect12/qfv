@@ -1453,8 +1453,16 @@ pub(crate) fn turn(up: &Upscale, want: switch::Want) -> (switch::Go, Option<std:
             _ => calls.switcher.to_make(Feature::Sr, keys[0]),
         };
     let card = (making && vram_guard()).then(|| victory_vk::mem::budget_whole(&b.dev));
-    let room = [Feature::Sr, Feature::Rr]
-        .map(|f| card.is_none_or(|c| switch::room_for(c.device_usage, c.device_budget, need(f))));
+    let freed = [Feature::Sr, Feature::Rr].map(|f| {
+        calls
+            .switcher
+            .freed_before(f, |made_for| said(Feature::Sr, made_for))
+    });
+    let room = [Feature::Sr, Feature::Rr].map(|f| {
+        card.is_none_or(|c| {
+            switch::room_for(c.device_usage, c.device_budget, freed[f as usize], need(f))
+        })
+    });
     let idle = [0, 1].map(|i: usize| {
         LISTS[i]
             .get()
@@ -1498,13 +1506,14 @@ pub(crate) fn turn(up: &Upscale, want: switch::Want) -> (switch::Go, Option<std:
         tracing::info!(
             feature = ?f,
             need_mb = need(f) >> 20,
+            freed_mb = freed[f as usize] >> 20,
             usage_mb = c.device_usage >> 20,
             budget_mb = c.device_budget >> 20,
             "DLSS: making room on the card for a feature before it is made (VICTORY_DLSS_VRAM_GUARD=0: not)"
         );
     }
     if let Some(why) = step.refused {
-        refuse_rr(why, need(Feature::Rr), card);
+        refuse_rr(why, need(Feature::Rr), freed[Feature::Rr as usize], card);
     }
     if step.go == Go::Bridge {
         calls.last_feature = None;
@@ -1525,11 +1534,13 @@ pub(crate) fn turn(up: &Upscale, want: switch::Want) -> (switch::Go, Option<std:
 }
 
 /// Says once that RR was refused, and keeps it off until a switch is touched.
-fn refuse_rr(why: switch::Refused, need: u64, card: Option<victory_mem::Budget>) {
+/// `freed`: what SR would have given back.
+fn refuse_rr(why: switch::Refused, need: u64, freed: u64, card: Option<victory_mem::Budget>) {
     RR_REFUSED.store(true, Relaxed);
     let card = card.unwrap_or_default();
     tracing::warn!(
         need_mb = need >> 20,
+        freed_mb = freed >> 20,
         usage_mb = card.device_usage >> 20,
         budget_mb = card.device_budget >> 20,
         "DLSS RR refused, SR runs: {}; turn it off and on again to retry",
@@ -1548,7 +1559,7 @@ pub(crate) fn rr_result(ok: bool) {
         calls.last_feature = None;
     }
     if let Some(why) = calls.switcher.rr_result(ok) {
-        refuse_rr(why, 0, None);
+        refuse_rr(why, 0, 0, None);
     }
 }
 
@@ -1939,8 +1950,16 @@ pub(crate) fn used(up: &Upscale, i: usize) -> bool {
 /// A recorded evaluation, counted and (the first, and on a change) logged.
 pub(crate) fn recorded(up: &Upscale, p: &Prepared, code: i32, formats: &[i32]) {
     if p.feature == abi::FEATURE_DLSS {
-        static STATE: std::sync::Once = std::sync::Once::new();
-        STATE.call_once(|| {
+        // Once for each model and output: the figure is what a switch to RR
+        // counts on getting back.
+        static ASKED: Mutex<Option<switch::Key>> = Mutex::new(None);
+        let key = (
+            p.mode,
+            up.camera.output,
+            plan::resolve(sr_preset_live(), p.mode),
+        );
+        let new = ASKED.lock().unwrap_or_else(|e| e.into_inner()).replace(key) != Some(key);
+        let ask = || {
             let Some(state) = FUNCTIONS.get().and_then(|f| f.dlss_state) else {
                 return;
             };
@@ -1957,7 +1976,10 @@ pub(crate) fn recorded(up: &Upscale, p: &Prepared, code: i32, formats: &[i32]) {
                 vram_mb = s.estimated_vram_usage_in_bytes >> 20,
                 "DLSS SR: slDLSSGetState after the first evaluation"
             );
-        });
+        };
+        if new {
+            ask();
+        }
     }
     let all = EVALUATED.fetch_add(1, Relaxed) + 1;
     // Main 12-12 (the DLSS brightness sawtooth): how often the title asks
