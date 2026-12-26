@@ -24,6 +24,8 @@ use crate::device::Device;
 use crate::error::{Error, Result};
 use crate::platform::{self, Window};
 
+pub(crate) mod next;
+
 /// Frames in flight (R13): one `acquired` semaphore each.
 const FRAMES: usize = 2;
 
@@ -704,6 +706,10 @@ pub struct Swapchain {
     pub extent: vk::Extent2D,
     /// Frame counter: which `acquired` semaphore the next acquire takes.
     next: usize,
+    /// The next flip's image and the semaphore it was acquired with, when it
+    /// could be had early ([`next`]). Gone with the swapchain when that is
+    /// re-made.
+    spare: Option<(u32, vk::Semaphore)>,
     /// The surface's `minImageCount` when the swapchain was made (H26:
     /// how many images the title may hold acquired, [`Swapchain::present_ahead`]).
     min_images: u32,
@@ -809,7 +815,7 @@ impl Swapchain {
     /// Whether `acquires` images may be acquired for one title frame
     /// ([`acquire_sems`]).
     pub fn has_sems_for(&self, acquires: u32) -> bool {
-        self.acquired.len() >= FRAMES * acquires as usize
+        self.acquired.len() >= acquire_sems(acquires.saturating_sub(1))
     }
 
     /// DLSS Frame Generation: [`Swapchain::present_ahead`] without its cap
@@ -827,7 +833,7 @@ impl Swapchain {
     /// `timeout_ns`, and never re-makes the swapchain itself (that idles
     /// queues the submitter owns): out of date is the caller's to handle.
     /// The `acquired` semaphores turn over only on success, so the one
-    /// handed out was last waited by the flip two acquires ago.
+    /// handed out was last waited by the flip [`acquire_sems`] acquires ago.
     pub fn acquire_within(&mut self, dev: &Device, timeout_ns: u64) -> Result<Acquired> {
         let sem = self.acquired[self.next % self.acquired.len()];
         let loader = swapchain::Device::new(&dev.instance, &dev.device);
@@ -976,6 +982,7 @@ impl Swapchain {
             format: made.format,
             extent: made.extent,
             next: 0,
+            spare: None,
             min_images: made.min_images,
             mode,
             hdr10: made.hdr10,
@@ -1003,6 +1010,13 @@ impl Swapchain {
         // SAFETY: the new swapchain replaces `old`, and the caller idled
         // everything that could use it, so `old` is freed once, here.
         unsafe { swapchain::Device::new(&dev.instance, &dev.device).destroy_swapchain(old, None) };
+        // Its spare image went with it. No flip waits for that acquire's
+        // semaphore any more, so it stays signalled: all are made again.
+        if self.spare.take().is_some() {
+            let new = sems(dev, self.acquired.len())?;
+            free_sems(dev, &self.acquired);
+            self.acquired = new;
+        }
         if force_sems || made.images.len() != self.render_done.len() {
             let new = sems(dev, made.images.len())?;
             free_sems(dev, &self.render_done);
@@ -1051,8 +1065,11 @@ impl Swapchain {
 /// handed out again was last waited on two title frames ago, which the
 /// flip's pacing (frame N-2) has seen pass; with fewer, an acquire would name
 /// one whose signal or wait is still pending.
+///
+/// And one for the image acquired a flip early ([`Swapchain::fill_spare`]):
+/// flip N acquires flip N+1's, when only N-2 is known to have passed.
 fn acquire_sems(extra: u32) -> usize {
-    FRAMES * (1 + extra as usize)
+    FRAMES * (1 + extra as usize) + 1
 }
 
 /// One swapchain and what it was made with.
@@ -1491,9 +1508,10 @@ mod tests {
 
     #[test]
     fn vk_cpu_present_acquire_semaphores_cover_the_generated_presents() {
-        assert_eq!(acquire_sems(0), 2);
-        assert_eq!(acquire_sems(1), 4);
-        assert_eq!(acquire_sems(3), 8);
+        // Two title frames' worth, and the spare image's.
+        assert_eq!(acquire_sems(0), 3);
+        assert_eq!(acquire_sems(1), 5);
+        assert_eq!(acquire_sems(3), 9);
     }
 
     /// One choice from two switches: the older `VICTORY_VSYNC` is FIFO.
@@ -1617,6 +1635,7 @@ mod tests {
             format: vk::Format::B8G8R8A8_UNORM,
             extent: ext(1920, 1080),
             next: 0,
+            spare: None,
             min_images: 2,
             mode: Mode::Immediate,
             hdr10: false,

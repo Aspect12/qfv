@@ -9,7 +9,11 @@ All notable changes to QFV are documented in this file.
 - **Memory reclaim no longer scans inside a frame:** the cold-page scan and the WDDM budget query run on a thread of their own (`VICTORY_VK_RECLAIM_ASYNC`), taking cold pages is limited to about 1 ms a frame (`VICTORY_VK_RECLAIM_SLICE_US`, `0` for no limit), and empty blocks are freed without the pool's lock (`VICTORY_VK_SPARSE_FREE_UNLOCKED`).
 - **No reclaim loop from 95 % of the VRAM budget (`VICTORY_VK_SPARSE_CUSHION_HIGH`):** the sparse pool keeps its 128 MB reserve up to the budget itself, where it used to give it back to the driver and allocate it again.
 - **Thread priorities:** the present thread (`VICTORY_VK_PRESENT_PRIO`) and the release's parallel workers while they run a share (`VICTORY_VK_PAR_CEILING`) are no longer level with the game's job threads.
+- **Ray-tracing upkeep stays out of busy frames (`VICTORY_VK_RT_UPKEEP`):** compaction copies and slab defragmentation used to be recorded in front of the game's own structure builds, up to 128 compactions per call and 16 MB of defragmentation in the same frame. They now come after them, one kind a frame, and wait while the game streams in many new structures. No build is put off.
+- **Waiting for a swapchain image no longer blocks the present that frees one (`VICTORY_VK_ACQUIRE_SLICE`):** both need the swapchain's lock, and the wait held it.
+- **The next flip's image is acquired a flip early (`VICTORY_VK_SPARE_IMAGE`):** a present that the driver holds up no longer stops the next frame's submissions.
 - The slow-frame log line names the longest part of a release's memory work (`mem_top=`).
+- It also tells an acquire's and a present's wait for the swapchain's lock from the driver call (`acquire_ms=(lock=)`, `pres_lock_ms=`, `spare=`), and the ray-tracing line has the busiest frame's builds (`upkeep=`).
 
 All are on by default; `=0` turns each off.
 

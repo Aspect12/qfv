@@ -2522,6 +2522,7 @@ impl Shared {
         let t_sc = std::time::Instant::now();
         let sc = lock(&self.swapchain);
         add_swapchain_lock_ns(t_sc.elapsed().as_nanos() as u64);
+        crate::pace::add_since(crate::pace::P::PresLockNs, t_sc);
         let lk = locked.then(|| self.lock_present());
         let t_khr = std::time::Instant::now();
         let call_ns = crate::pace::clock_ns();
@@ -4909,7 +4910,20 @@ impl Submitter {
         let t0 = std::time::Instant::now();
         let g = lock(&self.sh.swapchain);
         add_swapchain_lock_ns(t0.elapsed().as_nanos() as u64);
+        crate::pace::add_since(crate::pace::P::FlipLockNs, t0);
         g
+    }
+
+    /// [`Submitter::lock_swapchain`] if no present has it now.
+    pub(crate) fn try_lock_swapchain(&self) -> Option<crate::lockrank::RankedGuard<'_, ()>> {
+        self.sh.swapchain.try_lock().ok()
+    }
+
+    /// Waits until a present returns from the driver, for at most `limit`.
+    pub(crate) fn wait_present_returned(&self, limit: std::time::Duration) {
+        if let Some(pq) = &self.sh.present_q {
+            pq.wait_returned(limit);
+        }
     }
 
     /// H26: flips handed on and not yet returned from `vkQueuePresentKHR`

@@ -20,6 +20,10 @@ pub enum P {
     FlipHandoffNs,
     /// `Backend::present`: `vkAcquireNextImageKHR` (`acquire_within`).
     FlipAcquireNs,
+    /// Of it, waiting for the swapchain's lock (a present in the driver).
+    FlipLockNs,
+    /// Flips whose image was acquired by the flip before.
+    FlipSpares,
     /// `Backend::present` as a whole, and how many.
     FlipNs,
     Flips,
@@ -29,6 +33,8 @@ pub enum P {
     /// `vkQueuePresentKHR` (whichever thread calls it), and how many.
     PresKhrNs,
     PresKhrCalls,
+    /// `vk-present` waiting for the swapchain's lock before it (an acquire).
+    PresLockNs,
     /// The present gate's wait for the flip's blit before it.
     PresentGateNs,
     /// `vkQueueSubmit2` in the submitter's release: the queue lock, the call.
