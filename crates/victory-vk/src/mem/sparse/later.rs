@@ -1,6 +1,6 @@
 //! Binds that a release does not need, and remaps that need not wait.
 //!
-//! **Binds are put off** (`VICTORY_VK_SPARSE_DEFER`, on; `=0` off). The engine
+//! **Binds are put off** (`VICTORY_VK_SPARSE_DEFER=1`, off). The engine
 //! asks for a bind as soon as the title maps a backed page, whether or not
 //! anything reads it yet. A flush takes WDDM about 2.3 ms however little is in
 //! it, and one page whose old bytes are still read made the whole flush wait,
@@ -28,11 +28,14 @@
 //! rode waits for its bind by value until it has landed. What nothing reaches
 //! goes after [`AGE`] frames, in a flush of its own.
 //!
-//! **A long flush is split** (`VICTORY_VK_SPARSE_SPLIT_WAIT`, on; `=0` off). The
+//! **A long flush is split** (`VICTORY_VK_SPARSE_SPLIT_WAIT=1`, off). The
 //! pages whose old bytes are read still go in a second flush behind the rest,
 //! which runs while the readers finish. The release waits for the second, since
 //! it needs both; a flush of its own costs 2.3 ms if the readers are done by
 //! then, so this is only for a first part of [`SPLIT_RUNS`] runs or more.
+//!
+//! Both are off since run 2896: a drive had 4 to 8 flushes fewer in 10 s, for
+//! 0.1 ms more preparation a frame and longer remaps (3.18 ms, then 4.03).
 
 use std::collections::BTreeMap;
 use std::sync::OnceLock;
@@ -53,17 +56,22 @@ const CAP: usize = 1024;
 /// their own ([module notes](self)).
 const SPLIT_RUNS: usize = 32;
 
+/// Whether `name` is set to something other than `0` or `off`.
+fn on_if_set(name: &str) -> bool {
+    std::env::var_os(name).is_some() && on_unless_off(name)
+}
+
 /// `VICTORY_VK_SPARSE_DEFER` (module notes). Needs the held zero binds.
 pub fn defer_on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| on_unless_off("VICTORY_VK_SPARSE_DEFER") && sparse_hold_on())
+    *ON.get_or_init(|| on_if_set("VICTORY_VK_SPARSE_DEFER") && sparse_hold_on())
 }
 
 /// `VICTORY_VK_SPARSE_SPLIT_WAIT` (module notes).
 pub fn split_wait_on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
-        on_unless_off("VICTORY_VK_SPARSE_SPLIT_WAIT")
+        on_if_set("VICTORY_VK_SPARSE_SPLIT_WAIT")
             && super::sparse_narrow_wait_on()
             && super::sparse_prune_on()
     })
@@ -214,6 +222,10 @@ impl SparsePool {
     /// Which of the binds queued by this release, and of those put off before,
     /// go with it (module notes). After all else is queued.
     pub(super) fn put_off_or_apply(&mut self, names: &Names) {
+        let l = &self.hold.later;
+        if !l.on && l.binds.is_empty() && l.anchors.is_empty() {
+            return;
+        }
         let Some((pins, unpinned)) = self.hold.later.reach.take() else {
             let all: Vec<u64> = self.hold.later.binds.keys().copied().collect();
             for off in all {

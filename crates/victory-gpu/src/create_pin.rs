@@ -491,6 +491,9 @@ pub(crate) fn tick() {
         return;
     }
     let Some(b) = backend() else { return };
+    // (`vk-create-pin` comes here at normal priority, and the unpin log is the
+    // whole engine's.)
+    let _up = crate::descriptor::lock_ceiling();
     let ready = LATE.take_done(
         crate::frame::current(),
         defer_frames(),

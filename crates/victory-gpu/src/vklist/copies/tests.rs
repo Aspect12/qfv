@@ -1025,8 +1025,8 @@ fn gpu_vk_buffer_copies_over_class_a_match_their_bytes() {
     // Mirror fix (12-19): an overlapping copy within one buffer is a memmove.
     put_words(dst_at + 0x3080, &pattern[..0x40]);
     let before = counts();
-    let moves = COUNTS[K::OverlapMoves as usize].load(Relaxed);
-    let same = COUNTS[K::OverlapSame as usize].load(Relaxed);
+    let moves = COUNTS.sum(K::OverlapMoves as usize);
+    let same = COUNTS.sum(K::OverlapSame as usize);
     let a = allocator();
     let l = new_list(a);
     copy_buffer(l, dst, 0x100, src, 0x40, 0x800);
@@ -1092,12 +1092,12 @@ fn gpu_vk_buffer_copies_over_class_a_match_their_bytes() {
         "no overlapping copy skipped"
     );
     assert_eq!(
-        COUNTS[K::OverlapMoves as usize].load(Relaxed) - moves,
+        COUNTS.sum(K::OverlapMoves as usize) - moves,
         1,
         "the overlapping copy, through the trip buffer"
     );
     assert_eq!(
-        COUNTS[K::OverlapSame as usize].load(Relaxed) - same,
+        COUNTS.sum(K::OverlapSame as usize) - same,
         1,
         "the range onto itself"
     );

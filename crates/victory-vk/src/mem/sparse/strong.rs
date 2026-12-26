@@ -26,6 +26,8 @@ use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 
 use victory_mem::Range;
 
+pub(crate) mod kinds;
+
 /// `VICTORY_VK_SPARSE_STRONG_MAX_MB` in bytes (module notes).
 pub fn strong_max() -> u64 {
     static N: OnceLock<u64> = OnceLock::new();
@@ -84,28 +86,35 @@ impl Log {
     /// an index into [`BY`].
     pub(super) fn who(&self, q: usize, v: u64, off: u64) -> usize {
         let Some((_, _, spans)) = self.0.iter().rev().find(|b| (b.0, b.1) == (q, v)) else {
-            return 4;
+            return LOST;
         };
         let i = spans.partition_point(|s| s.0 <= off);
         match i.checked_sub(1).map(|i| spans[i]).filter(|s| off < s.1) {
             None => 0,
             Some((a, b)) if b - a <= 1 << 20 => 1,
-            Some((a, b)) if b - a <= 16 << 20 => 2,
-            Some(_) => 3,
+            Some((a, b)) if b - a <= 4 << 20 => 2,
+            Some((a, b)) if b - a <= 8 << 20 => 3,
+            Some((a, b)) if b - a <= 16 << 20 => 4,
+            Some(_) => 5,
         }
     }
 }
 
-/// `[our own copies, names of up to 1 MiB, of up to 16, of more (joined
-/// ranges), a batch no longer kept]`.
-static BY: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
+/// `[our own copies, names of up to 1 MiB, 4, 8 and 16, of more (all of them
+/// joined ranges), a batch no longer kept]`.
+static BY: [AtomicU64; LOST + 1] = [const { AtomicU64::new(0) }; LOST + 1];
+const LOST: usize = 6;
 /// Flushes that would have waited (longer) for a broad name.
 static SAVED: AtomicU64 = AtomicU64::new(0);
 /// The widest broad name.
 static BROAD_MAX: AtomicU64 = AtomicU64::new(0);
 
-pub(super) fn count_by(who: usize) {
+/// A remap waits for what [`Log::who`] said of the page at `off`.
+pub(super) fn count_by(who: usize, off: u64) {
     BY[who].fetch_add(1, Relaxed);
+    if (2..=4).contains(&who) {
+        kinds::count(super::POOL_BASE + off);
+    }
 }
 
 pub(super) fn count_saved() {
@@ -115,16 +124,20 @@ pub(super) fn count_saved() {
 /// The part of the 10 s line's `h30_sparse=` that says what the `strong=`
 /// flushes waited for.
 pub(super) fn take_report() -> String {
-    let s: [u64; 5] = std::array::from_fn(|i| BY[i].swap(0, Relaxed));
+    let s: [u64; LOST + 1] = std::array::from_fn(|i| BY[i].swap(0, Relaxed));
     let max = strong_max();
     format!(
-        "strong_by=[ours={} buf<=1m={} buf<=16m={} buf>16m={} other={}] \
+        "strong_by=[ours={} buf<=1m={} buf1-4m={} buf4-8m={} buf8-16m={} buf>16m={} other={}] \
+         strong_kinds=[{}] \
          broad[max_mb={} saved={} widest_mb={}]",
         s[0],
         s[1],
         s[2],
         s[3],
         s[4],
+        s[5],
+        s[LOST],
+        kinds::take_report(),
         if max == u64::MAX { 0 } else { max >> 20 },
         SAVED.swap(0, Relaxed),
         BROAD_MAX.swap(0, Relaxed) >> 20,
@@ -158,15 +171,22 @@ mod tests {
         l.note(
             0,
             7,
-            &[(0, 1 << 20), (4 << 20, 8 << 20), (32 << 20, 64 << 20)],
+            &[
+                (0, 1 << 20),
+                (4 << 20, 8 << 20),
+                (9 << 20, 14 << 20),
+                (15 << 20, 31 << 20),
+                (32 << 20, 64 << 20),
+            ],
         );
         let at = |mb: u64| l.who(0, 7, mb << 20);
-        assert_eq!([at(0), at(2), at(5), at(40), at(80)], [1, 0, 2, 3, 0]);
-        assert_eq!((l.who(1, 7, 0), l.who(0, 6, 0)), (4, 4));
+        assert_eq!([at(0), at(2), at(5), at(40), at(80)], [1, 0, 2, 5, 0]);
+        assert_eq!([at(9), at(30)], [3, 4]);
+        assert_eq!((l.who(1, 7, 0), l.who(0, 6, 0)), (LOST, LOST));
         for v in 8..8 + KEPT as u64 {
             l.note(0, v, &[]);
         }
         assert_eq!(l.0.len(), KEPT);
-        assert_eq!((l.who(0, 7, 0), l.who(0, 8, 0)), (4, 0));
+        assert_eq!((l.who(0, 7, 0), l.who(0, 8, 0)), (LOST, 0));
     }
 }

@@ -50,6 +50,16 @@ thread_local! {
     static IN_POOL: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
+thread_local! {
+    /// How long this thread has waited for joined workers, ns.
+    static WAITED: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// The calling thread's time waiting for joined workers so far, ns.
+pub(crate) fn waited_ns() -> u64 {
+    WAITED.with(std::cell::Cell::get)
+}
+
 /// `[jobs, workers joined, ns the callers waited for joined workers]` since
 /// the last [`counts`] (the sync's 10 s line).
 static COUNTS: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
@@ -172,9 +182,18 @@ fn worker() {
         // Join while the job is open and has room.
         let limit = u64::from(p.limit.load(Ordering::Acquire));
         let mut cur = s;
+        // The caller waits for a worker from the moment it joins, so it is
+        // raised before (`VICTORY_VK_DESC_CEILING`): one that lost its processor
+        // between the two was waited for at its own priority.
+        let mut up = None;
         let joined = loop {
             if cur >> 32 != seen || cur & CLOSED != 0 || cur & JOINED >= limit {
                 break false;
+            }
+            if up.is_none() && crate::descriptor::ceiling::on() {
+                up = Some(victory_vk::feed_prio::share_sync(2));
+                cur = p.state.load(Ordering::Acquire);
+                continue;
             }
             match p
                 .state
@@ -197,8 +216,7 @@ fn worker() {
         // job's state was published (Release) and read after the join
         // (AcqRel).
         let f: &(dyn Fn() + Sync) = unsafe { std::mem::transmute([data, vtable]) };
-        // The caller waits for this worker from here on.
-        let up = victory_vk::feed_prio::share_sync(2);
+        let up = up.unwrap_or_else(|| victory_vk::feed_prio::share_sync(2));
         f();
         p.left.fetch_add(1, Ordering::SeqCst);
         if p.caller_parked.load(Ordering::SeqCst) {
@@ -258,7 +276,9 @@ pub(crate) fn run<F: Fn() + Sync>(threads: usize, f: F) {
     }
     COUNTS[0].fetch_add(1, Ordering::Relaxed);
     COUNTS[1].fetch_add(u64::from(joined), Ordering::Relaxed);
-    COUNTS[2].fetch_add(t_wait.elapsed().as_nanos() as u64, Ordering::Relaxed);
+    let ns = t_wait.elapsed().as_nanos() as u64;
+    COUNTS[2].fetch_add(ns, Ordering::Relaxed);
+    WAITED.with(|w| w.set(w.get() + ns));
 }
 
 #[cfg(test)]

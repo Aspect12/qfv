@@ -30,6 +30,7 @@ pub(crate) fn prepare_views(
     let Some(b) = active() else { return 0 };
     let mut wanted: Vec<(View, bool)> = Vec::new();
     {
+        let _up = crate::descriptor::lock_ceiling();
         let Some(shards) = lock_key_shards(key_ref_bucket(&key)) else {
             return 0;
         };

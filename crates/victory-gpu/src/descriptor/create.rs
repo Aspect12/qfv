@@ -23,6 +23,8 @@ pub(super) fn create_pinned(handle: u64, view: &View) {
 
 /// Device method.
 pub(crate) extern "system" fn create_cbv(_: This, desc: *const [u32; 4], handle: u64) {
+    #[cfg(windows)]
+    let _up = lock_ceiling();
     if let Some([lo, hi, size, _]) = words(desc) {
         let address = u64::from(lo) | u64::from(hi) << 32;
         let view = View::Constant(address, size);
@@ -38,6 +40,8 @@ pub(crate) extern "system" fn create_srv(
     desc: *const [u32; 10],
     handle: u64,
 ) {
+    #[cfg(windows)]
+    let _up = lock_ceiling();
     let view = View::Shader(resource as usize, object_view_words(desc, false));
     create_pinned(handle, &view);
     record(handle, view);
@@ -51,6 +55,8 @@ pub(crate) extern "system" fn create_uav(
     desc: *const [u32; 10],
     handle: u64,
 ) {
+    #[cfg(windows)]
+    let _up = lock_ceiling();
     let view = View::Unordered(
         resource as usize,
         counter as usize,
@@ -187,6 +193,8 @@ pub(crate) extern "system" fn create_placed_srv(
         placed_resource_words(resource),
         placed_view_words(desc, false),
     ) {
+        #[cfg(windows)]
+        let _up = lock_ceiling();
         record_placed(handle, false, &resource, &desc);
     }
 }
@@ -201,12 +209,16 @@ pub(crate) extern "system" fn create_placed_uav(
         placed_resource_words(resource),
         placed_view_words(desc, true),
     ) {
+        #[cfg(windows)]
+        let _up = lock_ceiling();
         record_placed(handle, true, &resource, &desc);
     }
 }
 
 /// Device method.
 pub(crate) extern "system" fn create_sampler(_: This, desc: *const [u32; 13], handle: u64) {
+    #[cfg(windows)]
+    let _up = lock_ceiling();
     if let Some(desc) = words(desc) {
         record(handle, View::Sampler(desc));
     }
@@ -214,6 +226,8 @@ pub(crate) extern "system" fn create_sampler(_: This, desc: *const [u32; 13], ha
 
 /// Device method 0x1e8.
 pub(crate) extern "system" fn create_sampler_x(_: This, desc: *const [u32; 27], handle: u64) {
+    #[cfg(windows)]
+    let _up = lock_ceiling();
     if let Some(desc) = words(desc) {
         record(handle, View::ConsoleSampler(desc));
     }

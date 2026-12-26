@@ -18,9 +18,16 @@ mod handle_views;
 // vk-sync-page-fast: the submit thread's sync as one pipeline.
 #[cfg(windows)]
 mod sync_pipe;
+// The locks the sync shares, held above the title's job threads.
+#[cfg(windows)]
+pub(crate) mod ceiling;
+#[cfg(windows)]
+pub(crate) mod sync_slow;
 
 #[cfg(windows)]
 pub(crate) use buffer_view::buffer_range;
+#[cfg(windows)]
+pub(crate) use ceiling::lock_ceiling;
 #[cfg(windows)]
 pub(crate) use handle_views::{handle_gone, handles_waited};
 

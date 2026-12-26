@@ -2,6 +2,8 @@
 //! the recordings run.
 
 use super::*;
+#[cfg(windows)]
+use sync_slow::Part;
 
 /// Makes the host descriptor for what the title wrote at `handle`, if it
 /// is in a shader-visible heap (a victory-vk heap slot).
@@ -40,6 +42,8 @@ pub(crate) fn sync_heaps() {
     }
     // The changed pages go to vkdesc, on this thread.
     if crate::vkdesc::selected() {
+        let _up = ceiling::Caller::raise();
+        let _slow = sync_slow::Sync::begin();
         sync_heaps_vk();
     }
 }
@@ -47,11 +51,13 @@ pub(crate) fn sync_heaps() {
 #[cfg(windows)]
 fn sync_heaps_vk() {
     use std::sync::atomic::Ordering::Relaxed;
+    let t_ticks = std::time::Instant::now();
     // Arch A Step 2: create-time pins let go of late (one load when none
     // waits).
     crate::create_pin::tick();
     // The static slots the title freed that no list can read any more.
     crate::desc_freelist::tick();
+    sync_slow::note(Part::Ticks, t_ticks.elapsed().as_nanos() as u64);
     // True Architecture A: the 10 s line's flush count.
     crate::vkdesc::arch_a::count_flush();
     ensure_vk_sync_thread();
@@ -73,7 +79,9 @@ fn sync_heaps_vk() {
         }
         st.batch.clone()
     };
-    BG_SPLIT[0].fetch_add(t_bg.elapsed().as_nanos() as u64, Relaxed);
+    let taking_ns = t_bg.elapsed().as_nanos() as u64;
+    BG_SPLIT[0].fetch_add(taking_ns, Relaxed);
+    sync_slow::note(Part::Taking, taking_ns);
     let threads = sync_threads();
     if sync_pipe::on() {
         BG_WAIT_NS.fetch_add(t_bg.elapsed().as_nanos() as u64, Relaxed);
@@ -164,8 +172,12 @@ fn sync_heaps_vk() {
                 st.batch = None;
             }
         }
-        BG_SPLIT[1].fetch_add((t_tail - t_drain).as_nanos() as u64, Relaxed);
-        BG_SPLIT[2].fetch_add(t_tail.elapsed().as_nanos() as u64, Relaxed);
+        let help_ns = (t_tail - t_drain).as_nanos() as u64;
+        let tail_ns = t_tail.elapsed().as_nanos() as u64;
+        BG_SPLIT[1].fetch_add(help_ns, Relaxed);
+        BG_SPLIT[2].fetch_add(tail_ns, Relaxed);
+        sync_slow::note(Part::Help, help_ns);
+        sync_slow::note(Part::Tail, tail_ns);
     }
     match own {
         Some((mut o, take_ns)) => {
@@ -213,10 +225,9 @@ impl OwnSync {
         let started = std::time::Instant::now();
         let one = SYNCING.lock().unwrap_or_else(|e| e.into_inner());
         let heaps = SHADER_HEAPS.read().unwrap_or_else(|e| e.into_inner());
-        TAKE_SPLIT[0].fetch_add(
-            started.elapsed().as_nanos() as u64,
-            std::sync::atomic::Ordering::Relaxed,
-        );
+        let locks_ns = started.elapsed().as_nanos() as u64;
+        TAKE_SPLIT[0].fetch_add(locks_ns, std::sync::atomic::Ordering::Relaxed);
+        sync_slow::note(Part::Locks, locks_ns);
         TAKE_SPLIT[4].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let mut work = take_own_pages(&heaps);
         if retries {
@@ -327,10 +338,9 @@ pub(super) fn take_own_pages_parts(
                 cpu_writes.clear();
                 let took = cpu && crate::vkdesc::take_cpu_writes(at, &mut cpu_writes);
                 if cpu {
-                    TAKE_SPLIT[1].fetch_add(
-                        t_part.elapsed().as_nanos() as u64,
-                        std::sync::atomic::Ordering::Relaxed,
-                    );
+                    let ns = t_part.elapsed().as_nanos() as u64;
+                    TAKE_SPLIT[1].fetch_add(ns, std::sync::atomic::Ordering::Relaxed);
+                    sync_slow::note(Part::CpuWatch, ns);
                 }
                 let mut out: Vec<(usize, usize, u8)> = if !took {
                     Vec::new()
@@ -379,10 +389,9 @@ pub(super) fn take_own_pages_parts(
                         query_ring_write_watch(o_from, o_to, !take_narrow_on(), |pf, pt, kind| {
                             out.push((pf, pt, kind));
                         });
-                        TAKE_SPLIT[2].fetch_add(
-                            t_ring.elapsed().as_nanos() as u64,
-                            std::sync::atomic::Ordering::Relaxed,
-                        );
+                        let ns = t_ring.elapsed().as_nanos() as u64;
+                        TAKE_SPLIT[2].fetch_add(ns, std::sync::atomic::Ordering::Relaxed);
+                        sync_slow::note(Part::Ring, ns);
                     }
                 }
                 out
@@ -460,5 +469,6 @@ fn sync_own_pages(work: &[SyncPage], threads: usize, take_ns: u64) {
         );
     }
     let pages_ns = t_pages.elapsed().as_nanos() as u64;
+    sync_slow::note(Part::Pages, pages_ns);
     sync_split_line(take_ns, pages_ns, work.len());
 }

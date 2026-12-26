@@ -1,6 +1,7 @@
 //! What was recorded and skipped, and why.
 
 use super::*;
+use crate::sharded::ShardedSet;
 
 // ---- counters ---------------------------------------------------------
 
@@ -132,11 +133,12 @@ pub(super) struct TripThrough {
     pub(super) offset: u64,
 }
 
-pub(super) static COUNTS: [AtomicU64; KINDS] = [const { AtomicU64::new(0) }; KINDS];
+/// (By thread: each barrier of every recording thread adds to it.)
+pub(super) static COUNTS: ShardedSet<KINDS> = ShardedSet::new();
 static SKIPPED: [AtomicU64; WHYS] = [const { AtomicU64::new(0) }; WHYS];
 
 pub(super) fn count(which: K, n: u64) {
-    COUNTS[which as usize].fetch_add(n, Relaxed);
+    COUNTS.add(which as usize, n);
 }
 
 /// Counts a skip and says it the first time, per reason.
@@ -168,7 +170,7 @@ const OVERLAP_SAID: u64 = 8;
 
 /// The counters.
 pub(crate) fn counts() -> Counts {
-    let c = |k: K| COUNTS[k as usize].load(Relaxed);
+    let c = |k: K| COUNTS.sum(k as usize);
     Counts {
         barriers: c(K::Barriers),
         coarse_barriers: c(K::Coarse),
@@ -205,10 +207,10 @@ pub(super) fn log_now() {
         resolves = n.resolves,
         color_clears = n.color_clears,
         depth_clears = n.depth_clears,
-        trips_vram = COUNTS[K::TripsVram as usize].load(Relaxed),
-        trips_staged = COUNTS[K::TripsStaged as usize].load(Relaxed),
-        overlap_moves = COUNTS[K::OverlapMoves as usize].load(Relaxed),
-        overlap_same = COUNTS[K::OverlapSame as usize].load(Relaxed),
+        trips_vram = COUNTS.sum(K::TripsVram as usize),
+        trips_staged = COUNTS.sum(K::TripsStaged as usize),
+        overlap_moves = COUNTS.sum(K::OverlapMoves as usize),
+        overlap_same = COUNTS.sum(K::OverlapSame as usize),
         held_depth_clears = ?super::super::held_clear::counts(),
         skipped = ?n.skipped,
         "vk copies, clears and barriers (per 600 frames)"

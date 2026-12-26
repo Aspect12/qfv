@@ -113,8 +113,11 @@ Common switches:
 | `VICTORY_VK_SPARSE_HOLD_BATCH_MB=<MB>` | Freed memory that is worth a flush of its own to unbind (32; less when the pool or the card is short of memory); `0`: every few frames |
 | `VICTORY_VK_SPARSE_REMAP_EXACT_WAIT=0` | A page that the title replaced waits for every view and descriptor that covers it, not only for work that names it |
 | `VICTORY_VK_SPARSE_STRONG_MAX_MB=<MB>` | A range longer than this (16) that a list names does not make a page that the title replaced wait: it is a view without a size of its own; `0`: every named range does |
-| `VICTORY_VK_SPARSE_DEFER=0` | Send every sparse bind with the next release, needed by it or not |
-| `VICTORY_VK_SPARSE_SPLIT_WAIT=0` | Send a release's sparse binds in one flush even if a few of many pages are still read |
+| `VICTORY_VK_SPARSE_DEFER=1` | Send a sparse bind only with the first release that can reach its page (off: it cost more preparation than it saved in flushes) |
+| `VICTORY_VK_SPARSE_SPLIT_WAIT=1` | Send a long flush of sparse binds in two: first the pages that nothing reads any more, then the others (off: remaps took longer) |
+| `VICTORY_VK_DESC_CEILING=0` | Let a thread below the title's job threads keep its priority while it holds a lock that the descriptor sync takes |
+| `VICTORY_VK_SYNC_CALLER_CEILING=0` | Leave the submitting thread at its own priority during the descriptor sync |
+| `VICTORY_VK_REC_TALLY=0` | One set of the recorder's barrier and pass counters for all recording threads |
 | `VICTORY_VK_BIND_EARLY=0` | Send a release's sparse binds after its hashes and copies, not before |
 | `VICTORY_VK_SPARSE_SPARES=<blocks>` | Blocks of the sparse pool made ahead of need on a thread of their own (4; none from 85 % of the budget); `0`: each in the release that needs it |
 | `VICTORY_VK_ARM_HELP=0` | Only the `vk-arm` helper sets a release's write guards; the submit thread and the copy pool wait for it |

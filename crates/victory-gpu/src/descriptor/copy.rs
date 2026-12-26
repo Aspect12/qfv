@@ -14,6 +14,8 @@ pub(crate) extern "system" fn copy_simple(_: This, count: u32, dst: u64, src: u6
         if crate::vkdesc::copy_same::same(&ends, kind, dst, src, count) {
             return;
         }
+        #[cfg(windows)]
+        let _up = lock_ceiling();
         // Arch A Step 2 (`crate::create_pin`): a view copy into a heap that
         // is not shader-visible moves the source handles' Class B ranges to
         // the destination handles, before the bytes land. Copies into a

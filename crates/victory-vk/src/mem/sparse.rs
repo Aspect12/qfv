@@ -1762,7 +1762,7 @@ impl SparsePool {
             let strong = left(gone);
             h30_stat(H30_EXACT + 3, u64::from(strong != [0, 0]));
             if let Some(q) = (0..2).find(|&q| strong[q] > 0) {
-                strong::count_by(self.hold.log.who(q, gone[q], newest[q]));
+                strong::count_by(self.hold.log.who(q, gone[q], newest[q]), newest[q]);
             }
             if left(max(gone, broad)) != strong {
                 strong::count_saved();

@@ -17,7 +17,11 @@
 //!   accesses to guarded pages.
 //! - `title:dstorage_wait`: it polls a DirectStorage status that is not done,
 //!   or waits for room in a queue or for the scheduler's lock.
-//! - `title:record`: between the `Reset` of a list and its `Close`.
+//! - `title:record`: between the `Reset` of a list and its `Close`. Its own
+//!   line says how much of that time the recording threads had a processor, by
+//!   list, and what of it they spent in our other calls. Near 100 %, recording
+//!   itself is what the frame waits for; far below, the threads were kept off
+//!   the processors or slept.
 //! - `title:none`: none of these: its own code, a wait of its own that does not
 //!   pass through us, or no processor. The share of the time between its
 //!   pushes that the thread was on a processor (by its cycle count) tells these
@@ -108,6 +112,8 @@ pub(crate) struct Burst<T> {
     pub(crate) from: T,
     pub(crate) to: T,
     pub(crate) calls: u32,
+    /// The thread's cycles over the calls ([`Title::Record`]; else 0).
+    pub(crate) ran: u64,
 }
 
 /// A thread's part of the window.
@@ -119,6 +125,8 @@ pub(crate) struct Thread<T> {
     pushes: Vec<(T, u64)>,
     /// Per kind: ns inside the calls themselves, and how many.
     totals: [(u64, u64); N],
+    /// The cycles that the thread had in [`Title::Record`].
+    recorded: u64,
 }
 
 struct Open {
@@ -128,7 +136,8 @@ struct Open {
 }
 
 impl Open {
-    fn note(&mut self, kind: Title, from: Instant, to: Instant) {
+    fn note(&mut self, kind: Title, from: Instant, to: Instant, ran: u64) {
+        self.t.recorded += ran;
         let total = &mut self.t.totals[kind as usize];
         total.0 += to.saturating_duration_since(from).as_nanos() as u64;
         total.1 += 1;
@@ -137,6 +146,7 @@ impl Open {
         {
             b.to = b.to.max(to);
             b.calls += 1;
+            b.ran += ran;
             return;
         }
         self.end(kind);
@@ -145,6 +155,7 @@ impl Open {
             from,
             to,
             calls: 1,
+            ran,
         });
     }
 
@@ -164,6 +175,7 @@ impl Open {
             spans: Vec::new(),
             pushes: Vec::new(),
             totals: [(0, 0); N],
+            recorded: 0,
         };
         std::mem::replace(&mut self.t, empty)
     }
@@ -180,8 +192,9 @@ static THREADS: Mutex<Vec<Shared>> = Mutex::new(Vec::new());
 
 thread_local! {
     static MINE: OnceCell<Shared> = const { OnceCell::new() };
-    /// Since when this thread records a list ([`recording`]).
-    static RECORDING: Cell<Option<Instant>> = const { Cell::new(None) };
+    /// Since when this thread records a list ([`recording`]), and its cycle
+    /// count then.
+    static RECORDING: Cell<Option<(Instant, u64)>> = const { Cell::new(None) };
 }
 
 /// `f` with the calling thread's part, unless it is the submit thread or ends.
@@ -197,6 +210,7 @@ fn with_mine(f: impl FnOnce(&Shared)) {
                     spans: Vec::new(),
                     pushes: Vec::new(),
                     totals: [(0, 0); N],
+                    recorded: 0,
                 },
                 open: [None; N],
             }));
@@ -220,23 +234,24 @@ impl Drop for Span {
     #[inline]
     fn drop(&mut self) {
         if let Some((kind, from)) = self.0 {
-            note(kind, from);
+            note(kind, from, 0);
         }
     }
 }
 
-/// The calling thread was in a call of `kind` from `from` until now.
+/// The calling thread was in a call of `kind` from `from` until now, and had
+/// `ran` cycles in it (0: not asked).
 #[cold]
-fn note(kind: Title, from: Instant) {
+fn note(kind: Title, from: Instant, ran: u64) {
     let to = Instant::now();
-    with_mine(|m| lock(m).note(kind, from, to));
+    with_mine(|m| lock(m).note(kind, from, to, ran));
 }
 
 /// The calling thread looked at something it waits for, and it was not there.
 #[inline]
 pub fn poll(kind: Title) {
     if stamping() {
-        note(kind, Instant::now());
+        note(kind, Instant::now(), 0);
     }
 }
 
@@ -245,10 +260,10 @@ pub fn poll(kind: Title) {
 #[inline]
 pub fn recording(begins: bool) {
     if stamping() {
-        let now = Instant::now();
+        let now = (Instant::now(), cycles::mine());
         let from = RECORDING.with(|r| r.replace(begins.then_some(now)));
-        if !begins && let Some(from) = from {
-            note(Title::Record, from);
+        if !begins && let Some((from, before)) = from {
+            note(Title::Record, from, now.1.saturating_sub(before));
         }
     }
 }
@@ -281,7 +296,7 @@ pub(crate) fn ask() -> Option<Asked> {
 impl Asked {
     /// The event is being set.
     pub(crate) fn met(self) {
-        lock(&self.0).note(Title::EventWait, self.1, Instant::now());
+        lock(&self.0).note(Title::EventWait, self.1, Instant::now(), 0);
     }
 }
 
@@ -300,12 +315,14 @@ impl Thread<Instant> {
             from: ticks(b.from),
             to: ticks(b.to),
             calls: b.calls,
+            ran: b.ran,
         };
         Thread {
             tid: self.tid,
             spans: self.spans.into_iter().map(at).collect(),
             pushes: self.pushes.iter().map(|&(t, c)| (ticks(t), c)).collect(),
             totals: self.totals,
+            recorded: self.recorded,
         }
     }
 }
@@ -397,6 +414,50 @@ pub(crate) fn gaps(items: &[Item], subs: &[SubSpan<u64>], threads: &[Thread<u64>
     out
 }
 
+/// The recording threads' time between `Reset` and `Close`.
+#[derive(Debug, Default, PartialEq)]
+struct Recorded {
+    /// Ticks, and cycles that the threads had in them.
+    wall: u64,
+    ran: u64,
+    /// By the share of its time that a list's thread had a processor (a quarter
+    /// each): lists, and their ticks.
+    by_share: [(u32, u64); 4],
+    /// What the threads were in meanwhile (`None`: the recording itself, or
+    /// code of the title's).
+    within: BTreeMap<Option<Title>, u64>,
+}
+
+/// [`Recorded`] over the part of `[a, b)` that lists were open in; a list's
+/// cycles are spread evenly over its time. `per_tick`: cycles.
+fn recorded(threads: &[Thread<u64>], a: u64, b: u64, per_tick: f64) -> Recorded {
+    let mut out = Recorded::default();
+    for th in threads {
+        // (Only the calls inside a list; the list itself is not one.)
+        let calls: Vec<Burst<u64>> = (th.spans.iter())
+            .filter(|s| s.kind != Title::Record && s.from < b && s.to > a)
+            .copied()
+            .collect();
+        for l in th.spans.iter().filter(|s| s.kind == Title::Record) {
+            let (from, to) = (l.from.max(a), l.to.min(b));
+            if from >= to {
+                continue;
+            }
+            let share = l.ran as f64 / ((l.to - l.from) as f64 * per_tick);
+            let ticks = to - from;
+            out.wall += ticks;
+            out.ran += (ticks as f64 * share * per_tick) as u64;
+            let by = &mut out.by_share[((share * 4.0) as usize).min(3)];
+            by.0 += l.calls;
+            by.1 += ticks;
+            for (k, n) in over(&calls, from, to) {
+                *out.within.entry(k).or_default() += n;
+            }
+        }
+    }
+    out
+}
+
 /// The window's log lines. `t0`: the timeline's 0; `each`: also the spans one by
 /// one, those of the threads that push jobs.
 pub(crate) fn report(
@@ -481,15 +542,50 @@ pub(crate) fn report(
     }
     let mut longest: Vec<&Gap> = gaps.iter().collect();
     longest.sort_by_key(|g| std::cmp::Reverse(g.to - g.from));
+    let per_tick = rate.map(|r| r * period_ns);
+    // The lists that other threads had open meanwhile: how many at a time.
+    let open = |g: &Gap| match per_tick.map(|p| recorded(threads, g.from, g.to, p)) {
+        Some(r) if r.wall > 0 => format!(
+            "; {:.1} lists open, their threads {}",
+            r.wall as f64 / (g.to - g.from) as f64,
+            on_cpu((r.ran, r.wall))
+        ),
+        _ => String::new(),
+    };
     for g in longest.iter().take(12) {
         tracing::info!(
-            "vk card gap attribution:   {:9.2} {:7.2} no job, tid {}: {}; between its pushes {}; others: {}",
+            "vk card gap attribution:   {:9.2} {:7.2} no job, tid {}: {}; between its pushes {}; others: {}{}",
             at(g.from),
             ms(g.to - g.from),
             g.by.map_or("?".into(), |t| threads[t].tid.to_string()),
             text(&g.did),
             g.ran.map_or("?".into(), on_cpu),
-            text(&g.others)
+            text(&g.others),
+            open(g)
+        );
+    }
+    if let Some(per_tick) = per_tick {
+        let all = recorded(threads, 0, u64::MAX, per_tick);
+        let mut dry = Recorded::default();
+        for g in &gaps {
+            let r = recorded(threads, g.from, g.to, per_tick);
+            (dry.wall, dry.ran) = (dry.wall + r.wall, dry.ran + r.ran);
+        }
+        // (The short lists too, which have no span.)
+        let (ns, lists, ran) = threads.iter().fold((0, 0, 0), |a, t| {
+            let r = t.totals[Title::Record as usize];
+            (a.0 + r.0, a.1 + r.1, a.2 + t.recorded)
+        });
+        let by: Vec<String> = (["<25%", "<50%", "<75%", "75%+"].iter())
+            .zip(&all.by_share)
+            .map(|(name, (n, t))| format!("{name}={:.1}/{n}", ms(*t)))
+            .collect();
+        tracing::info!(
+            "vk card gap attribution: title:record: {lists} lists, {}; while the card was dry and no job was pushed {}; by a list's share (ms/lists): {}; in them: {}",
+            on_cpu((ran, (ns as f64 / period_ns) as u64)),
+            on_cpu((dry.ran, dry.wall)),
+            by.join(" "),
+            text(&all.within)
         );
     }
     let totals: Vec<String> = KINDS
@@ -557,6 +653,7 @@ mod tests {
             from,
             to,
             calls: 1,
+            ran: 0,
         }
     }
 
@@ -566,6 +663,7 @@ mod tests {
             spans,
             pushes,
             totals: [(0, 0); N],
+            recorded: 0,
         }
     }
 
@@ -606,13 +704,13 @@ mod tests {
             open: [None; N],
         };
         for k in 0..100 {
-            o.note(Title::XmemRemap, us(k * 12), us(k * 12 + 11));
-            o.note(Title::Fault, us(k * 1000), us(k * 1000 + 5));
+            o.note(Title::XmemRemap, us(k * 12), us(k * 12 + 11), 0);
+            o.note(Title::Fault, us(k * 1000), us(k * 1000 + 5), 0);
         }
-        o.note(Title::XmemRemap, us(5000), us(5100));
+        o.note(Title::XmemRemap, us(5000), us(5100), 0);
         // The title's poll, once a millisecond or two.
         for k in 0..10 {
-            o.note(Title::DstorageWait, us(k * 2000), us(k * 2000));
+            o.note(Title::DstorageWait, us(k * 2000), us(k * 2000), 0);
         }
         let t = o.take();
         let of = |k| (t.spans.iter()).filter(move |s| s.kind == k);
@@ -632,6 +730,7 @@ mod tests {
             spans: Vec::new(),
             pushes: Vec::new(),
             totals: [(0, 0); N],
+            recorded: 0,
         }
     }
 
@@ -674,6 +773,32 @@ mod tests {
         assert_eq!(g.did, BTreeMap::from([(None, 90)]));
         assert_eq!(g.ran, None, "its first push");
         report(&items, &subs, &threads, 0, 1e6, true);
+    }
+
+    /// A list's thread had a processor for its cycles' share of the list, also
+    /// of the part of it that a gap covers; our other calls in it stand apart.
+    #[test]
+    fn vk_cpu_p99_a_list_says_how_long_its_thread_had_a_processor() {
+        use Title::*;
+        // Two cycles a tick.
+        let list = |from, to, ran| Burst {
+            ran,
+            ..burst(Record, from, to)
+        };
+        let threads = [
+            // Starved (a tenth), then flat out.
+            thread(1, vec![list(0, 100, 20), list(200, 300, 200)], vec![]),
+            thread(2, vec![list(50, 150, 100), burst(Fault, 60, 90)], vec![]),
+        ];
+        let r = recorded(&threads, 0, u64::MAX, 2.0);
+        assert_eq!((r.wall, r.ran), (300, 320));
+        assert_eq!(r.by_share, [(1, 100), (0, 0), (1, 100), (1, 100)]);
+        assert_eq!(r.within, BTreeMap::from([(None, 270), (Some(Fault), 30)]));
+        // The gap 80..120: 20 of the first list, 40 of the third.
+        let r = recorded(&threads, 80, 120, 2.0);
+        assert_eq!((r.wall, r.ran), (60, 4 + 40));
+        assert_eq!(r.within, BTreeMap::from([(None, 50), (Some(Fault), 10)]));
+        assert_eq!(recorded(&threads, 150, 200, 2.0), Recorded::default());
     }
 
     /// Nothing is kept outside the window, and what threads note inside it, the

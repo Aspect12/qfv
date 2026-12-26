@@ -1167,6 +1167,8 @@ impl Resource {
 #[cfg(windows)]
 impl Drop for Resource {
     fn drop(&mut self) {
+        // The title releases what it streamed out below its job threads.
+        let _up = crate::descriptor::lock_ceiling();
         // Under vk (R09, D4): the vk texture's release in D4's order, the
         // lookups first, the descriptor records after `submitted()`; the
         // title memory frees when the fields drop after this returns.
