@@ -530,14 +530,10 @@ impl<T> Deref for Padded<T> {
     }
 }
 
-/// A physical page's card backing and when it was last named.
+/// A physical page's card backing.
 #[derive(Clone, Copy)]
 struct BackedInfo {
     backing: Backing,
-    /// The frame of the take that last named it.
-    stamp: u32,
-    /// That take's number ([`Inner::takes`]): it counts a page once.
-    take: u32,
 }
 
 /// The cold-path state, behind the table's mutex. Invariants:
@@ -704,6 +700,9 @@ impl AliasMemo {
 
 #[cfg(test)]
 mod alias_memo_tests;
+mod named;
+#[cfg(test)]
+pub(crate) use named::TAKE_DENSE;
 
 /// How a scan of every backed page holds the table's lock.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -744,7 +743,9 @@ struct Inner {
     done_words: Vec<Vec<u32>>,
     /// This table's stride and stagger (tests), not the process's.
     done_force: Option<(u32, bool)>,
-    /// Takes so far (wrapping): [`BackedInfo::take`].
+    /// When each live backing's page was last named.
+    last_named: named::NamedTable,
+    /// Takes so far (wrapping): [`named::Named::take`].
     takes: u32,
     /// The take's dedupe of the pages to back, kept for its capacity (WPR 1320: a new set each
     /// take spent ~6% of the submit thread growing).
@@ -1479,6 +1480,7 @@ impl PageTable {
         let mut out = NewlyNamed::default();
         let mut seen = std::mem::take(&mut inner.seen);
         seen.clear();
+        let dense = named::take_dense_on();
         for (sw, sum) in self.summary.iter().enumerate() {
             if sum.load(Ordering::Relaxed) == 0 {
                 continue;
@@ -1505,14 +1507,23 @@ impl PageTable {
                         now_done |= 1u64 << (i % 64);
                         continue;
                     };
-                    match inner.backed.get_mut(&phys) {
+                    let backing = if dense {
+                        // The binds queued so far bind every address of a
+                        // backed page to its backing, and one of a page
+                        // without to nothing.
+                        let bound = decode_backing(inner.bound.slots[i]);
+                        debug_assert_eq!(bound, inner.backed.get(&phys).map(|b| b.backing));
+                        bound
+                    } else {
+                        inner.backed.get(&phys).map(|b| b.backing)
+                    };
+                    match backing.map(|b| inner.last_named.slot(b)) {
                         // Seen at another alias in this take: not marked, a
                         // later take does it.
-                        Some(info) if info.take == take => {}
-                        Some(info) => {
+                        Some(named) if named.take == take => {}
+                        Some(named) => {
                             out.stamped += 1;
-                            info.stamp = frame;
-                            info.take = take;
+                            *named = named::Named { frame, take };
                             now_done |= 1u64 << (i % 64);
                         }
                         None => {
@@ -1632,14 +1643,8 @@ impl PageTable {
             return false;
         }
         let stamp = inner.frame;
-        let prev = inner.backed.insert(
-            phys,
-            BackedInfo {
-                backing: b,
-                stamp,
-                take: 0,
-            },
-        );
+        inner.last_named.set(b, stamp);
+        let prev = inner.backed.insert(phys, BackedInfo { backing: b });
         inner.rev.edit(b, |s| s.page = Some(phys));
         if let Some(prev) = prev.filter(|p| p.backing != b) {
             inner.rev.edit(prev.backing, |s| {
@@ -1695,14 +1700,8 @@ impl PageTable {
                 on_result(phys, b, false);
                 continue;
             }
-            let prev = inner.backed.insert(
-                phys,
-                BackedInfo {
-                    backing: b,
-                    stamp,
-                    take: 0,
-                },
-            );
+            inner.last_named.set(b, stamp);
+            let prev = inner.backed.insert(phys, BackedInfo { backing: b });
             inner.rev.edit(b, |s| s.page = Some(phys));
             if let Some(prev) = prev.filter(|p| p.backing != b) {
                 inner.rev.edit(prev.backing, |s| {
@@ -1812,7 +1811,7 @@ impl PageTable {
                 let Some(info) = inner.backed.get(phys) else {
                     return false;
                 };
-                let age = now.wrapping_sub(info.stamp);
+                let age = now.wrapping_sub(inner.last_named.frame(info.backing));
                 if age <= frames || age >= 0x8000_0000 {
                     return false;
                 }
@@ -2235,7 +2234,7 @@ impl PageTable {
                 block_young.resize(blk + 1, u32::MAX);
             }
             block_total[blk] += 1;
-            let age = now.wrapping_sub(info.stamp);
+            let age = now.wrapping_sub(inner.last_named.frame(info.backing));
             if age <= frames || age >= 0x8000_0000 || skip(phys) {
                 return;
             }
@@ -2313,8 +2312,6 @@ impl PageTable {
                     },
                     BackedInfo {
                         backing: Backing { block: 0, page: 0 },
-                        stamp: 0,
-                        take: 0,
                     },
                 );
                 let mut pages: Vec<(PhysPage, BackedInfo)> = vec![none; n + n / 16];
@@ -2399,7 +2396,7 @@ impl PageTable {
             let Some(info) = inner.backed.get(&phys) else {
                 continue;
             };
-            let age = now.wrapping_sub(info.stamp);
+            let age = now.wrapping_sub(inner.last_named.frame(info.backing));
             if age <= floor || age >= 0x8000_0000 {
                 continue;
             }
@@ -2491,7 +2488,9 @@ impl PageTable {
         let mut out = Vec::with_capacity(inner.backed.len());
         let mut vas = Vec::with_capacity(inner.backed.len() + inner.backed.len() / 8);
         for (phys, info) in &inner.backed {
-            let age = inner.frame.wrapping_sub(info.stamp);
+            let age = inner
+                .frame
+                .wrapping_sub(inner.last_named.frame(info.backing));
             let first = vas.len() as u32;
             if let Some(a) = inner.aliases.get(phys) {
                 vas.extend_from_slice(a.as_slice());

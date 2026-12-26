@@ -343,6 +343,7 @@ pub(crate) fn role_of(name: &str) -> Option<(Role, bool)> {
         "vk-mip-stage-",
         "vk-texback",
         "vk-arena-reset",
+        "vk-scratch",
         "vk-dead-drain",
         "vk-eager-stale",
         "vk-tex-audit",

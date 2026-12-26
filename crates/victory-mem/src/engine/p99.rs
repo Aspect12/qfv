@@ -23,6 +23,10 @@
 //!   pages went at the pace of the one thread that guards them.
 //! - `VICTORY_VK_REL_PAR_MIN_KB` (512; `0`: no floor): fewer bytes are hashed
 //!   on the submitting thread. Waking the pool cost more than it saved.
+//! - `VICTORY_MEM_NAME_COVER`: `begin_submission` passes over a strong name
+//!   inside a wide one ([`NAME_COVER_MIN`]) of the same call. Root views run to
+//!   the end of their home, GiBs, in nearly every list, and each walked the
+//!   named bits of all of it again.
 //!
 //! Each gives the same answer as the code it stands in for.
 
@@ -57,6 +61,27 @@ pub fn arm_help_on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     on(&ON, "VICTORY_VK_ARM_HELP")
 }
+
+/// `VICTORY_MEM_NAME_COVER` (default on).
+pub fn name_cover_on() -> bool {
+    #[cfg(test)]
+    if let Some(on) = NAME_COVER.get() {
+        return on;
+    }
+    static ON: OnceLock<bool> = OnceLock::new();
+    on(&ON, "VICTORY_MEM_NAME_COVER")
+}
+
+#[cfg(test)]
+thread_local! {
+    /// The calling thread's own setting of `VICTORY_MEM_NAME_COVER`.
+    pub(super) static NAME_COVER: std::cell::Cell<Option<bool>> =
+        const { std::cell::Cell::new(None) };
+}
+
+/// A name this long is remembered for the rest of the call: its bits are a
+/// word at least, and a look at the few ranges kept costs less.
+pub const NAME_COVER_MIN: u64 = 64 * crate::PAGE;
 
 /// As [`ARM_CHUNK`], for the new pages of an arm that several threads share:
 /// a thread that copies pages waits for no more than this many.

@@ -72,6 +72,7 @@ pub mod submit_hold;
 pub(crate) mod submit_present;
 pub(crate) mod submit_pump;
 pub(crate) mod submit_qsub;
+pub(crate) mod submit_scratch;
 pub mod sync;
 pub mod testkit;
 pub mod tex;

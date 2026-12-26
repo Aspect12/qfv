@@ -93,7 +93,7 @@ impl PageTable {
                         .get(phys)
                         .is_some_and(|&at| now.wrapping_sub(at) < inner.recall_frames)
             };
-            let age = now.wrapping_sub(info.stamp);
+            let age = now.wrapping_sub(inner.last_named.frame(info.backing));
             if pinned {
                 b.pinned = true;
             } else if card(phys) {

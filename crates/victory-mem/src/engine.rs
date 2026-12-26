@@ -1784,6 +1784,7 @@ impl Engine {
         let mut named_c: Vec<Range> = Vec::new();
         self.with_ranges(|t| {
             let mut last: Option<(Range, crate::Class)> = None;
+            let mut wide = p99::name_cover_on().then(WeakCover::default);
             for &r in named {
                 let home = if let Some((hr, cls)) = last
                     && r.start >= hr.start
@@ -1808,6 +1809,16 @@ impl Engine {
                     }
                     if cls != crate::Class::Section && r.end <= hr.end {
                         continue;
+                    }
+                }
+                if let Some(wide) = &mut wide {
+                    if wide.holds(r) {
+                        // Named by a wide one before it: only the window count.
+                        self.pages.note_outside(r);
+                        continue;
+                    }
+                    if r.len() >= p99::NAME_COVER_MIN {
+                        wide.add(r);
                     }
                 }
                 self.pages.name(r);

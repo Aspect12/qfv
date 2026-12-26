@@ -34,6 +34,7 @@
 
 pub mod hold;
 pub mod later;
+pub(crate) mod many;
 mod spare;
 pub mod strong;
 
