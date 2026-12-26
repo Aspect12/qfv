@@ -133,13 +133,7 @@ fn sync_heaps_vk() {
             if !early.is_empty() {
                 let t = std::time::Instant::now();
                 let c0 = crate::sync_join::thread_cycles();
-                loop {
-                    let lo = early_cursor.fetch_add(4, std::sync::atomic::Ordering::Relaxed);
-                    if lo >= early.len() {
-                        break;
-                    }
-                    sync_pages(&early[lo..(lo + 4).min(early.len())]);
-                }
+                sync_pull::drain(&early, &early_cursor, 4);
                 PAR_SPLIT[PS_OWN].fetch_add(t.elapsed().as_nanos() as u64, Relaxed);
                 PAR_SPLIT[PS_CYC].fetch_add(
                     crate::sync_join::thread_cycles().saturating_sub(c0),
@@ -159,19 +153,7 @@ fn sync_heaps_vk() {
         }
         OWN_SRC[2].fetch_add(early.len() as u64, Relaxed);
         let t_tail = std::time::Instant::now();
-        {
-            let mut st = BG_SYNC.state.lock().unwrap_or_else(|e| e.into_inner());
-            while b.active.load(std::sync::atomic::Ordering::Acquire) > 0 {
-                st = BG_SYNC.done_cv.wait(st).unwrap_or_else(|e| e.into_inner());
-            }
-            if st
-                .batch
-                .as_ref()
-                .is_some_and(|cur| std::sync::Arc::ptr_eq(cur, &b))
-            {
-                st.batch = None;
-            }
-        }
+        sync_pull::wait_and_drop(&b);
         let help_ns = (t_tail - t_drain).as_nanos() as u64;
         let tail_ns = t_tail.elapsed().as_nanos() as u64;
         BG_SPLIT[1].fetch_add(help_ns, Relaxed);
@@ -415,7 +397,7 @@ pub(super) fn take_own_pages_parts(
 /// The own take's pages (the caller keeps the heaps read-locked until they
 /// are done: a heap is not dropped meanwhile), and the 10 s line.
 #[cfg(windows)]
-fn sync_own_pages(work: &[SyncPage], threads: usize, take_ns: u64) {
+pub(super) fn sync_own_pages(work: &[SyncPage], threads: usize, take_ns: u64) {
     // Main 12-04 (ECL meter, runs 1323/1324): the title changes ~96k records
     // a frame (one table per draw), 60-70 ms a frame on the submit thread.
     // Pages are independent (disjoint slots; title threads write slots
@@ -433,13 +415,7 @@ fn sync_own_pages(work: &[SyncPage], threads: usize, take_ns: u64) {
             let _ab = crate::vkdesc::ab_force(call);
             let t = std::time::Instant::now();
             let c0 = crate::sync_join::thread_cycles();
-            loop {
-                let lo = cursor.fetch_add(chunk, std::sync::atomic::Ordering::Relaxed);
-                if lo >= len {
-                    break;
-                }
-                sync_pages(&work[lo..(lo + chunk).min(len)]);
-            }
+            sync_pull::drain(work, &cursor, chunk);
             PAR_SPLIT[PS_OWN].fetch_add(
                 t.elapsed().as_nanos() as u64,
                 std::sync::atomic::Ordering::Relaxed,

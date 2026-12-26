@@ -3,7 +3,11 @@
 //! thread had a processor, and the longest wait of any of its threads for a
 //! shard of the reverse map.
 //!
-//! The parts are taken at the clock reads that the 10 s lines already make.
+//! The parts are taken at the clock reads that the 10 s lines already make. Beside
+//! them: how many pieces of the heaps the sync's threads did
+//! ([`super::piece`]), the records in them and how many had changed, and the
+//! longest that one piece took on any thread. Many pieces are a burst of the
+//! title's; one long piece is a thread that waited inside it.
 
 use std::cell::Cell;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
@@ -51,6 +55,9 @@ thread_local! {
 
 /// The longest wait for a shard since the last sync began, on any thread.
 static SHARD_WAIT_NS: AtomicU64 = AtomicU64::new(0);
+/// Since the last sync began, on any thread: pieces done, their records, the
+/// changed ones, and the longest piece (ns).
+static DONE: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
 static SAID: AtomicU64 = AtomicU64::new(0);
 
 /// `ns` of the calling thread's sync went to `part`.
@@ -67,6 +74,17 @@ pub(crate) fn shard_waited(from: Instant) {
     SHARD_WAIT_NS.fetch_max(from.elapsed().as_nanos() as u64, Relaxed);
 }
 
+/// A thread did `pieces` pieces of `records` records, `changed` of them changed,
+/// the longest piece in `longest` ns.
+pub(super) fn pieces_done(pieces: u64, records: u64, changed: u64, longest: u64) {
+    DONE[0].fetch_add(pieces, Relaxed);
+    DONE[1].fetch_add(records, Relaxed);
+    DONE[2].fetch_add(changed, Relaxed);
+    if DONE[3].load(Relaxed) < longest {
+        DONE[3].fetch_max(longest, Relaxed);
+    }
+}
+
 /// A sync under way on the calling thread; it says its line when dropped.
 pub(super) struct Sync {
     from: Instant,
@@ -80,6 +98,7 @@ impl Sync {
     pub(super) fn begin() -> Sync {
         PARTS.with(|p| p.set([0; NAMES.len()]));
         SHARD_WAIT_NS.store(0, Relaxed);
+        DONE.iter().for_each(|d| d.store(0, Relaxed));
         Sync {
             from: Instant::now(),
             cycles: crate::sync_join::thread_cycles(),
@@ -107,13 +126,21 @@ impl Drop for Sync {
                     &PARTS.with(Cell::get),
                     crate::sync_join::waited_ns().saturating_sub(self.joined_ns),
                     SHARD_WAIT_NS.load(Relaxed),
+                    DONE.each_ref().map(|d| d.load(Relaxed)),
                 )
             );
         }
     }
 }
 
-fn line(took: Duration, ran: f64, parts: &[u64], joined_ns: u64, shard_ns: u64) -> String {
+fn line(
+    took: Duration,
+    ran: f64,
+    parts: &[u64],
+    joined_ns: u64,
+    shard_ns: u64,
+    [pieces, records, changed, longest]: [u64; 4],
+) -> String {
     let ms = |ns: u64| ns as f64 / 1e6;
     let mut out = format!(
         "{:.2} ms, on a processor {:.0}% of it:",
@@ -124,9 +151,11 @@ fn line(took: Duration, ran: f64, parts: &[u64], joined_ns: u64, shard_ns: u64) 
         out += &format!(" {name}={:.2}", ms(ns));
     }
     out + &format!(
-        " (waited for joined helpers {:.2}, longest for a shard {:.2})",
+        " (waited for joined helpers {:.2}, longest for a shard {:.2}; \
+         {pieces} pieces, {changed} of {records} records changed, longest piece {:.2})",
         ms(joined_ns),
-        ms(shard_ns)
+        ms(shard_ns),
+        ms(longest)
     )
 }
 
@@ -146,9 +175,17 @@ mod tests {
         parts[Part::Ring as usize] = 40_000;
         parts[Part::Pages as usize] = 150_000;
         assert_eq!(
-            line(Duration::from_micros(6400), 0.012, &parts, 90_000, 0),
+            line(
+                Duration::from_micros(6400),
+                0.012,
+                &parts,
+                90_000,
+                0,
+                [310, 79_360, 9_000, 2_400_000]
+            ),
             "6.40 ms, on a processor 1% of it: ticks=6.10 pages=0.15 \
-             (waited for joined helpers 0.09, longest for a shard 0.00)"
+             (waited for joined helpers 0.09, longest for a shard 0.00; \
+             310 pieces, 9000 of 79360 records changed, longest piece 2.40)"
         );
     }
 
