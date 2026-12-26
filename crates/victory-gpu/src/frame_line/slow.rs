@@ -259,11 +259,11 @@ fn text(a: &Snap, b: &Snap, pk: &Peaks, ms: f64, mem: [u64; 4], n: [u64; 4]) -> 
          | release: n={rel_n} ms={rel_ms:.1} max={rel_max:.1} top={}:{:.1} \
          [{} {} {} {} {} {}] mem_top={}:{:.1} ring_ww_max={:.1} ring_sync_max={:.1} tex_hook_max={:.1} \
          pipe_worker_ms={:.1} release_hook_ms={:.1} \
-         | card_waits: {} \
          | present: handoff_ms={:.1} pres_khr_ms={:.1}/{} gate_ms={:.1} n2_wait_ms={:.1} \
          acquire_ms={:.1} skipped={} \
          | other: reclaim_ms={:.1}/{} pipe_on_frame_ms={:.1} evicted={} recreated={} \
          submit_pace_ms={:.1} \
+         | card_waits: {} \
          | draws={} not_ready={} \
          | mem: commit_mb={} avail_mb={} vram_mb={} shared_mb={} \
          | slow={} said={} left_out={} (host phases: name=count/sum_ms/max_ms)",
@@ -291,7 +291,6 @@ fn text(a: &Snap, b: &Snap, pk: &Peaks, ms: f64, mem: [u64; 4], n: [u64; 4]) -> 
         pk.hook[2] as f64 / 1e6,
         pipe(3),
         pm(P::ReleaseHookNs),
-        pk.waits.text(),
         pm(P::FlipHandoffNs),
         pm(P::PresKhrNs),
         pc(P::PresKhrCalls),
@@ -305,6 +304,7 @@ fn text(a: &Snap, b: &Snap, pk: &Peaks, ms: f64, mem: [u64; 4], n: [u64; 4]) -> 
         pc(P::PipeEvicted),
         pc(P::PipeRecreated),
         pm(P::SubmitPaceNs),
+        pk.waits.text(),
         b.draws.wrapping_sub(a.draws),
         b.not_ready.wrapping_sub(a.not_ready),
         mem[0],

@@ -5,6 +5,10 @@ All notable changes to QFV are documented in this file.
 ## Unreleased
 
 ### Frame pacing
+- **Sparse binds no longer hold the card behind copy-backs (`VICTORY_VK_BIND_LANE`):** they have a queue and a timeline of their own, so graphics waits for the bind that it needs and not for the copies queued before it.
+- **Pages that the game gave up are unbound later, and nothing waits for that (`VICTORY_VK_SPARSE_HOLD`):** these binds go out with one that is needed anyway, or alone after 8 frames.
+- **An unmapped page's readers end at the unmap (`VICTORY_VK_SPARSE_UNMAP_STAMP`):** mapping another page there no longer waits for the newest work on the card.
+- The slow-frame line also counts what the card's work waited for by name (`card_waits:`) and gives the longest sparse bind (`bind_land_max=`). The card timeline shows each bind's landing (`[bind]`) and names the wait behind a gap.
 - **The frame-rate limit holds the game's own thread (`VICTORY_PACE_TITLE`):** it used to sleep on the submit thread, and the next frame's lists and fence signals waited behind it.
 - **Memory reclaim no longer scans inside a frame:** the cold-page scan and the WDDM budget query run on a thread of their own (`VICTORY_VK_RECLAIM_ASYNC`), taking cold pages is limited to about 1 ms a frame (`VICTORY_VK_RECLAIM_SLICE_US`, `0` for no limit), and empty blocks are freed without the pool's lock (`VICTORY_VK_SPARSE_FREE_UNLOCKED`).
 - **No reclaim loop from 95 % of the VRAM budget (`VICTORY_VK_SPARSE_CUSHION_HIGH`):** the sparse pool keeps its 128 MB reserve up to the budget itself, where it used to give it back to the driver and allocate it again.
@@ -12,12 +16,8 @@ All notable changes to QFV are documented in this file.
 - **The rest of the release's helpers run above the game's job threads while a caller waits for them:** the hash, fill and copy pool (`VICTORY_VK_REL_CEILING`) and the descriptor sync's (`VICTORY_VK_SYNC_CEILING`). Hashes under 512 KiB stay on the submit thread (`VICTORY_VK_REL_PAR_MIN_KB`, `0` for no floor).
 - **No burst of page look-ups one frame in 16 (`VICTORY_MEM_DONE_STAGGER`):** each frame now re-checks a sixteenth of the named pages.
 - **Shorter guard re-arms:** re-armed hot runs are matched in one pass (`VICTORY_VK_UNKEPT_LINEAR`), and a release that backs new pages holds the protect locks for those pages only (`VICTORY_VK_ARM_SPLIT_BACKED`).
-- **Sparse binds no longer hold the card behind copy-backs (`VICTORY_VK_BIND_LANE`):** they have a queue and a timeline of their own, so graphics waits for the bind that it needs and not for the copies queued before it.
-- **Pages that the game gave up are unbound later, and nothing waits for that (`VICTORY_VK_SPARSE_HOLD`):** these binds go out with one that is needed anyway, or alone after 8 frames.
-- **An unmapped page's readers end at the unmap (`VICTORY_VK_SPARSE_UNMAP_STAMP`):** mapping another page there no longer waits for the newest work on the card.
 - The slow-frame log line names the longest part of a release's memory work (`mem_top=`).
 - **Streamed texture levels no longer hold the graphics queue behind a copy-back (`VICTORY_VK_IMAGE_ITEM_GFX`):** their copies already ran on that queue, but waited for the last copy-back or sparse bind first, and everything after them waited too.
-- The slow-frame line also counts what the card's work waited for by name (`card_waits:`) and gives the longest sparse bind (`bind_land_max=`). The card timeline shows each bind's landing (`[bind]`) and names the wait behind a gap.
 
 All are on by default; `=0` turns each off.
 
