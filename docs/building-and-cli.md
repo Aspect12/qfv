@@ -113,6 +113,8 @@ Common switches:
 | `VICTORY_VK_SPARSE_HOLD_BATCH_MB=<MB>` | Freed memory that is worth a flush of its own to unbind (32; less when the pool or the card is short of memory); `0`: every few frames |
 | `VICTORY_VK_SPARSE_REMAP_EXACT_WAIT=0` | A page that the title replaced waits for every view and descriptor that covers it, not only for work that names it |
 | `VICTORY_VK_SPARSE_STRONG_MAX_MB=<MB>` | A range longer than this (16) that a list names does not make a page that the title replaced wait: it is a view without a size of its own; `0`: every named range does |
+| `VICTORY_VK_SPARSE_SRV_UNKNOWN_BROAD=0` | A root SRV in no buffer that QFV knows, named to the end of its 4 MiB cell, makes a page that the title replaced wait anywhere in that range, not only at its start |
+| `VICTORY_VK_SPARSE_SRV_UNKNOWN_EXACT_KB=<KB>` | How much of the start of such a view a replaced page waits for (64) |
 | `VICTORY_VK_SPARSE_DEFER=1` | Send a sparse bind only with the first release that can reach its page (off: it cost more preparation than it saved in flushes) |
 | `VICTORY_VK_SPARSE_SPLIT_WAIT=1` | Send a long flush of sparse binds in two: first the pages that nothing reads any more, then the others (off: remaps took longer) |
 | `VICTORY_VK_DESC_CEILING=0` | Let a thread below the title's job threads keep its priority while it holds a lock that the descriptor sync takes |
@@ -121,6 +123,7 @@ Common switches:
 | `VICTORY_VK_BIND_EARLY=0` | Send a release's sparse binds after its hashes and copies, not before |
 | `VICTORY_VK_SPARSE_SPARES=<blocks>` | Blocks of the sparse pool made ahead of need on a thread of their own (4; none from 85 % of the budget); `0`: each in the release that needs it |
 | `VICTORY_VK_ARM_HELP=0` | Only the `vk-arm` helper sets a release's write guards; the submit thread and the copy pool wait for it |
+| `VICTORY_VK_ARM_COALESCE=0` | Set the write guards of new pages 8 at a time in the order they were backed, not a run of up to 64 at once |
 | `VICTORY_VK_STAGE_CARVE=0` | A staging piece of its own for each run of bytes a release uploads |
 | `VICTORY_VK_STAGING_SPARE=0` | Make a staging slab only when an upload finds the others full |
 | `VICTORY_VK_STAGING_SPARE_ASIDE=0` | Make the spare staging slab on the submit watcher, from half a slab free, and not while the PC is short of memory |
@@ -130,7 +133,7 @@ Common switches:
 | `VICTORY_VK_STAMP_AFTER_SUBMIT=0` | Note what each batch reads right after it is handed out, not once the whole group is |
 | `VICTORY_VK_STAMP_MANY=0` | Note it a range at a time, not in one pass |
 | `VICTORY_VK_FILL_BESIDE=0` | Copy a release's new pages before its other bytes are hashed and copied, not meanwhile |
-| `VICTORY_VK_RING_OVERLAP=0` | Wait up to 0.6 ms for the descriptor ring's write watch before the release's memory work begins |
+| `VICTORY_VK_RING_OVERLAP=1` | Begin a release's memory work while the descriptor ring's write watch is still asked, and send the ring's copy from between two steps of it (off: the copy went out later, and the card waited for it more often) |
 | `VICTORY_VK_SCRATCH_AHEAD=0` | Reset the submitter's command pools as they are taken, not ahead on the `vk-scratch` thread |
 | `VICTORY_MAP_CUTS=0` | Commit the pages of every new view of game memory, committed already or not |
 | `VICTORY_ALIAS_CUTS=0` | Commit a page of game memory again through QFV's own view of it, though the game's mapping has done it, and the other way round |
