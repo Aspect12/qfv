@@ -65,6 +65,7 @@ use crate::mem::staging::{StagingRing, Ticket};
 use crate::submit::Retire;
 
 mod carve;
+pub(crate) mod hot_early;
 mod scan;
 mod shrink;
 mod slice;
@@ -2523,7 +2524,7 @@ struct Flushed {
 pub type SendBind<'a> = &'a dyn Fn(crate::mem::sparse::BindCall) -> Result<()>;
 
 /// How [`MemRelease::before_opts`] goes about a release.
-#[derive(Clone, Copy, Default)]
+#[derive(Default)]
 pub struct BeforeOpts<'a> {
     /// Wave 50: skips re-hashing `carry.hot` on back-to-back batches in the
     /// same `pump_batches` call whose queue already flushed hot units.
@@ -2535,6 +2536,8 @@ pub struct BeforeOpts<'a> {
     pub defer_remap_flush: bool,
     /// [`bind_early_on`]: the binds go here as soon as they are known.
     pub early: Option<SendBind<'a>>,
+    /// The hot runs' hash, begun already ([`hot_early::start`]).
+    pub(crate) hot: Option<hot_early::HotTicket>,
 }
 
 /// `VICTORY_VK_BIND_EARLY` (on; `=0` / `off`): with a queue of their own
@@ -2824,6 +2827,7 @@ impl MemRelease {
             skip_hot,
             defer_remap_flush,
             early,
+            hot,
         } = opts;
         let _t = Meter(&BEFORE_NS, std::time::Instant::now());
         // Wave 28B (`victory_mem::w28b`), read once for this release.
@@ -2847,6 +2851,9 @@ impl MemRelease {
                 par_run(w28, threads.min(items).max(1), items, f)
             };
             let t = std::time::Instant::now();
+            // The wait for a hash made ahead is `begin.hot`'s too.
+            engine.set_hot_early(hot.and_then(hot_early::HotTicket::finish));
+            victory_mem::engine::note_begin_hot(t.elapsed().as_nanos() as u64);
             let plan = engine.begin_submission_opts(frame, &named, skip_hot, Some(&par));
             REL_SUB_MAX[13].fetch_max(t.elapsed().as_nanos() as u64, Ordering::Relaxed);
             plan

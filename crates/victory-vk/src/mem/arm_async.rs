@@ -36,9 +36,15 @@ use victory_mem::{Engine, PhysPage};
 /// An arm of so few re-arms is done at once: waking the helper costs as much.
 const INLINE_OPS: usize = 2;
 
-/// The arms to do, and where the helper waits for one.
+enum Job {
+    Arm(Arc<ArmWork>),
+    /// Other work of the release's (`release::hot_early`).
+    Run(Box<dyn FnOnce() + Send>),
+}
+
+/// The jobs to do, and where the helper waits for one.
 struct Helper {
-    jobs: Mutex<VecDeque<Arc<ArmWork>>>,
+    jobs: Mutex<VecDeque<Job>>,
     work: Condvar,
 }
 
@@ -74,17 +80,34 @@ fn run(h: &'static Helper) {
                 jobs = h.work.wait(jobs).unwrap_or_else(PoisonError::into_inner);
             }
         };
-        // (A protect that panics is the waiter's panic: `ArmWork::need`.)
-        while std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| job.run_all())).is_err() {}
+        match job {
+            // (A protect that panics is the waiter's panic: `ArmWork::need`.)
+            Job::Arm(w) => {
+                let run = || std::panic::AssertUnwindSafe(|| w.run_all());
+                while std::panic::catch_unwind(run()).is_err() {}
+            }
+            Job::Run(f) => {
+                let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(f));
+            }
+        }
     }
 }
 
-fn post(h: &Helper, work: &Arc<ArmWork>) {
+fn push(h: &Helper, job: Job) {
     h.jobs
         .lock()
         .unwrap_or_else(PoisonError::into_inner)
-        .push_back(work.clone());
+        .push_back(job);
     h.work.notify_one();
+}
+
+fn post(h: &Helper, work: &Arc<ArmWork>) {
+    push(h, Job::Arm(work.clone()));
+}
+
+/// `f` on the helper, behind what it has to do. `false` (not run) without one.
+pub(super) fn post_run(f: Box<dyn FnOnce() + Send>) -> bool {
+    helper().map(|h| push(h, Job::Run(f))).is_some()
 }
 
 /// A protect under way (or done inline). Wait before reading any byte of the

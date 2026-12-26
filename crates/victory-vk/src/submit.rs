@@ -3609,10 +3609,14 @@ impl Shared {
             // The ring's DMA first ([`ring_early_on`]). Its zero fill is taken
             // after the copies: a ring they are for was queued for it before.
             let mut ring_early = false;
-            if !skip_ring
-                && ring_early_on()
-                && ring_on_copy_lane(dev)
-                && let Some(take) = RING_EARLY_HOOK.get()
+            let ring_take = (!skip_ring && ring_early_on() && ring_on_copy_lane(dev))
+                .then(|| RING_EARLY_HOOK.get())
+                .flatten();
+            // The hot units' hash beside it (`release::hot_early`).
+            let hot = (ring_take.is_some() && !skip_hot)
+                .then(|| crate::mem::release::hot_early::start(mem.engine()))
+                .flatten();
+            if let Some(take) = ring_take
                 && let RingEarly::Taken(copies) = take(qi)
             {
                 ring_early = true;
@@ -3672,6 +3676,7 @@ impl Shared {
                     && crate::mem::release::bind_after_dma_on()
                     && self.card_busy(&given),
                 early: early.then_some(&send),
+                hot,
             };
             let t_before = std::time::Instant::now();
             let r = if qbinds {

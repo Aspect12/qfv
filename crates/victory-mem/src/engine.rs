@@ -118,9 +118,9 @@ pub use ds_overwrite::{
 };
 pub use gpu_read::ClassCCounters;
 pub use hot_prejudge::{
-    PAR_MIN, ParRun, hot_fx_memo_on, hot_prejudge_lean_on, hot_prejudge_on, hot_prejudge_par_on,
-    set_hot_fx_memo, set_hot_prejudge, set_hot_prejudge_lean, set_hot_prejudge_par,
-    take_hot_prejudge_report,
+    HotHashes, PAR_MIN, ParRun, hot_fx_memo_on, hot_prejudge_lean_on, hot_prejudge_on,
+    hot_prejudge_par_on, set_hot_fx_memo, set_hot_prejudge, set_hot_prejudge_lean,
+    set_hot_prejudge_par, take_hot_prejudge_report,
 };
 use std::sync::OnceLock;
 use std::sync::atomic::AtomicU64 as StdAtomicU64;
@@ -868,6 +868,8 @@ pub struct Engine {
     /// H20 (`VICTORY_VK_HOT_FX_MEMO`): the hot pre-judge's kept pages'
     /// aliases (`engine/hot_prejudge.rs`).
     hot_fx_memo: Mutex<crate::page::AliasMemo>,
+    /// The hot runs' hashes made ahead of the next `begin_submission`.
+    hot_early: hot_prejudge::HotEarly,
     /// The final class's verifier (`VICTORY_VK_FINAL_CHECK`;
     /// `final_class.rs`): each final unit's hash when it became final.
     final_check: Mutex<crate::final_class::FinalCheck>,
@@ -935,6 +937,12 @@ pub fn take_begin_sub_max() -> (&'static str, u64) {
     let ns: [u64; 6] = std::array::from_fn(|i| BEGIN_SUB_MAX[i].swap(0, Ordering::Relaxed));
     let i = (0..ns.len()).max_by_key(|&i| ns[i]).unwrap_or(0);
     (BEGIN_SUB_NAMES[i], ns[i])
+}
+
+/// The release waited `ns` for the hot runs' hash before `begin_submission`:
+/// counted as `begin.hot`.
+pub fn note_begin_hot(ns: u64) {
+    BEGIN_SUB_MAX[1].fetch_max(ns, Ordering::Relaxed);
 }
 
 /// Takes and zeroes the `begin_submission` sub-phase ns totals:
@@ -1179,6 +1187,7 @@ impl Engine {
             claim_unbacked: AtomicU64::new(0),
             hot_fetch: Mutex::new(Default::default()),
             hot_fx_memo: Mutex::new(Default::default()),
+            hot_early: Mutex::new(None),
             final_check: Mutex::new(Default::default()),
             final_violations: Mutex::new(Vec::new()),
             final_by_source: Default::default(),
