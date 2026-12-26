@@ -39,28 +39,23 @@ const KEPT_TRIM_STEP_DOWN: u64 = 256 << 20;
 const KEPT_TRIM_STEP_UP: u64 = 64 << 20;
 const KEPT_TRIM_INTERVAL_MS: u64 = 500;
 
-/// Before allocating RR history, drop only unused handles. Their images
-/// still pass through normal retirement and quarantine. The pressure policy
-/// can regrow the cache after the switch.
+/// Before room is made for RR's history, drop only unused handles. Their
+/// images still pass through normal retirement and quarantine. The pressure
+/// policy can regrow the cache after the switch.
 pub(crate) fn reserve_rr() {
-    static FIRST: std::sync::Once = std::sync::Once::new();
-    FIRST.call_once(|| {
-        if !auto_trim_on()
-            || std::env::var("VICTORY_DLSS_RR_PRETRIM").is_ok_and(|v| v.trim() == "0")
-        {
-            return;
-        }
-        with_mips(|m| {
-            let before = m.store.kept_bytes;
-            let cap = effective_kept_cap().min(256 << 20);
-            KEPT_DYNAMIC_CAP.fetch_min(cap, Relaxed);
-            m.store.trim(cap);
-            tracing::info!(
-                before_mb = before >> 20,
-                after_mb = m.store.kept_bytes >> 20,
-                "DLSS RR: trimmed idle mip handles before initialization"
-            );
-        });
+    if !auto_trim_on() || std::env::var("VICTORY_DLSS_RR_PRETRIM").is_ok_and(|v| v.trim() == "0") {
+        return;
+    }
+    with_mips(|m| {
+        let before = m.store.kept_bytes;
+        let cap = effective_kept_cap().min(256 << 20);
+        KEPT_DYNAMIC_CAP.fetch_min(cap, Relaxed);
+        m.store.trim(cap);
+        tracing::info!(
+            before_mb = before >> 20,
+            after_mb = m.store.kept_bytes >> 20,
+            "DLSS RR: trimmed idle mip handles before initialization"
+        );
     });
 }
 

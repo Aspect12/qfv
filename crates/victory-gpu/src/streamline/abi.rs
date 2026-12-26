@@ -221,6 +221,41 @@ pub mod rr_preset {
     }
 }
 
+/// Whether Streamline 2.14.16 has a name for a `VkFormat` (`Vulkan::getFormat`
+/// in the SDK's `source/platforms/sl.chi/vulkan.cpp`). For any other it looks
+/// up the features of `VK_FORMAT_UNDEFINED` and logs `Cannot have undefined
+/// format` four times whenever a feature describes the image; NGX still gets
+/// the image's real format. `R8_UNORM` is not among them.
+pub fn vk_format_known(format: i32) -> bool {
+    use ash::vk::Format as F;
+    matches!(
+        F::from_raw(format),
+        F::A2B10G10R10_UNORM_PACK32
+            | F::R8G8B8A8_SRGB
+            | F::B8G8R8A8_SRGB
+            | F::B8G8R8A8_UNORM
+            | F::R8G8B8A8_UNORM
+            | F::R8G8B8A8_SNORM
+            | F::R32G32B32A32_SFLOAT
+            | F::R32G32B32_SFLOAT
+            | F::R16G16B16A16_SFLOAT
+            | F::R16G16B16_SFLOAT
+            | F::B10G11R11_UFLOAT_PACK32
+            | F::R16G16_SFLOAT
+            | F::R16_SFLOAT
+            | F::R8_UINT
+            | F::R16_UINT
+            | F::R16G16_UNORM
+            | F::R32_UINT
+            | F::R32_SFLOAT
+            | F::R32G32_UINT
+            | F::R32G32_SFLOAT
+            | F::D24_UNORM_S8_UINT
+            | F::D32_SFLOAT
+            | F::D32_SFLOAT_S8_UINT
+    )
+}
+
 // `sl::ResourceType` (a char).
 pub const RESOURCE_TEX2D: u8 = 0;
 

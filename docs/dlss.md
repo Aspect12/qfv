@@ -45,6 +45,7 @@ once and the title's own upscaling runs as before.
 | `VICTORY_DLSS_MV` | two factors on the motion vector scale | `1,1` |
 | `VICTORY_DLSS_REACTIVE` | `0`: the reactive mask is not given to DLSS | given |
 | `VICTORY_DLSS_AUTO_EXPOSURE` | `1`: enable Streamline auto-exposure (off by default on Vulkan to avoid outdoor overexposure) | off |
+| `VICTORY_DLSS_VRAM_GUARD` | `0`: DLSS's features are made whatever room the card has | room is made first |
 | `VICTORY_STREAMLINE_LOG` | a folder for Streamline's own verbose log | none |
 | `VICTORY_CUDA_PRELOAD` | `0`: CUDA starts with DLSS, not before the title | before |
 
@@ -81,6 +82,25 @@ Series X above a 2560x1440 output (`VICTORY_OUTPUT`). With DLSS on,
   buffers) again. The images and their views are held until the list has run.
   An upscaling DLSS does not take runs the title's own; on a context made
   smaller than asked a plain linear scaling runs instead.
+
+## Super Resolution and Ray Reconstruction
+
+Only one of the two holds card memory at a time (`streamline::switch`):
+
+- **A switch** (either way, DLSS turned off in the menu, or a new preset or
+  output size) first frees the feature that ran, once no list names it. The few
+  upscalings until then are plain linear scalings. Ray Reconstruction's guides
+  and G-buffer copies go with it.
+- **Room first.** NGX allocates its features itself, at WDDM's default memory
+  priority, so a full card demotes them to system memory and every frame then
+  reads them over PCIe. Before a feature is made, its size is held back from the
+  VRAM budget, so textures and the sparse pool make room. Super Resolution runs
+  while Ray Reconstruction waits. If no room comes in 240 upscalings, Ray
+  Reconstruction is refused: the menu says "Not started" and the log gives the
+  figures. Turning it off and on tries again.
+- **Upscalings without guides or a camera** (cut-scenes, loads): up to 4 in a
+  row are plain scalings, then Super Resolution takes over until Ray
+  Reconstruction has had its inputs for 120 upscalings.
 
 ## Costs
 

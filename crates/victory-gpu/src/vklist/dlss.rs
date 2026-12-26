@@ -332,14 +332,43 @@ impl Side {
         // camera), before the upscale reads them.
         self.record_fg_inputs(up);
         // Wave C: Ray Reconstruction first, when its switch is on and the
-        // gate finds guides and a camera; SR otherwise (and on any error).
-        if sl::rr_armed()
-            && let sl::rr::Gated::Rr(ri) = sl::rr::gate(up, crate::frame::current())
-        {
-            match self.record_rr(up, &ri) {
-                Ok(()) => return Ok(()),
-                Err(why) => refused("DLSS RR (SR runs)", why, None),
+        // gate finds guides and a camera; SR otherwise. Neither runs while
+        // the other's resources go (`streamline::switch`).
+        use sl::switch::{Feature, Go, Want};
+        let mut inputs = None;
+        let want = if sl::rr_armed() {
+            match sl::rr::gate(up, crate::frame::current()) {
+                sl::rr::Gated::Rr(ri) => {
+                    inputs = Some(ri);
+                    Want::Rr
+                }
+                sl::rr::Gated::Sr(_) => Want::RrMissed,
+                sl::rr::Gated::Paused => Want::Sr,
             }
+        } else {
+            Want::Sr
+        };
+        let (go, held) = sl::turn(up, want);
+        // Held from here to the end of the list's last execution, even if
+        // the recording fails half way.
+        if let Some(held) = held {
+            self.rr_keep.push(held);
+        }
+        match (go, &inputs) {
+            (Go::Bridge | Go::Nothing, _) => return self.record_upscale_blit(up),
+            (Go::Evaluate(Feature::Rr), Some(ri)) => {
+                let r = self.record_rr(up, ri);
+                sl::rr_result(r.is_ok());
+                return match r {
+                    Ok(()) => Ok(()),
+                    Err(why) => {
+                        refused("DLSS RR", why, None);
+                        // SR is not made beside RR for one upscaling.
+                        self.record_upscale_blit(up)
+                    }
+                };
+            }
+            _ => {}
         }
         let mut out = None;
         let r = self.record_dlss_on(up, &mut out);
@@ -637,8 +666,6 @@ impl Side {
             sl::once!(warn, "DLSS: an upscaling was left to the title: {why}");
             "DLSS's options or constants were refused"
         })?;
-        // Keep an SR use alive even on a partial recording / packing failure.
-        self.rr_keep.push(sl::sr_list(&p));
         let mut tags: Vec<abi::ResourceTag> = resources
             .iter_mut()
             .map(|(r, kind, size)| {
