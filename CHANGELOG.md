@@ -2,6 +2,10 @@
 
 All notable changes to QFV are documented in this file.
 
+## v0.4.1 — unreleased
+
+- **`victory run` without a configured game folder prepares shaders again:** The shader preparation before the game starts now uses the `shaders.rpf` beside the executable you run. Before, it stopped with *"--all-compute needs the game's shaders.rpf"* and the shaders compiled while you played.
+
 ## v0.4.0 — 2026-12-25
 
 Major stability, VRAM management, visual quality, CPU/GPU performance, and launcher release.

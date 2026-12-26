@@ -97,11 +97,21 @@ pub fn preset(exe_dir: &Path, get: &dyn Fn(&str) -> Option<String>) -> Option<Pa
         .find(|p| p.is_file())
 }
 
-/// The child warm's arguments.
+/// The shader archive beside the title's program. Absolute: a bare file name
+/// has no folder of its own.
+fn title_rpf(title: &Path) -> Option<PathBuf> {
+    let title = std::path::absolute(title).ok()?;
+    let rpf = title.parent()?.join("shaders.rpf");
+    rpf.is_file().then_some(rpf)
+}
+
+/// The child warm's arguments. `rpf`: the archive to warm from (none: the
+/// one in the configured game folder).
 pub fn warm_args(
     mode: Mode,
     preset: Option<&Path>,
     record: Option<&Path>,
+    rpf: Option<&Path>,
     stop: &Path,
 ) -> Vec<String> {
     let mut a: Vec<String> = vec!["warm".into(), "--force".into(), "--all-compute".into()];
@@ -116,6 +126,10 @@ pub fn warm_args(
         && let Some(r) = record
     {
         a.push("--list".into());
+        a.push(r.to_string_lossy().into_owned());
+    }
+    if let Some(r) = rpf {
+        a.push("--rpf".into());
         a.push(r.to_string_lossy().into_owned());
     }
     a.push("--stop-file".into());
@@ -292,8 +306,9 @@ fn eta(s: f64) -> String {
 const STOP_GRACE: Duration = Duration::from_secs(120);
 
 /// The gate: returns when the game may start. Never fails the run: any
-/// trouble is said and the title starts as it would have.
-pub fn gate() {
+/// trouble is said and the title starts as it would have. `title`: the
+/// program to run, whose folder holds the shader archive.
+pub fn gate(title: &Path) {
     let get = |k: &str| std::env::var(k).ok();
     let mode = mode(&get);
     if mode == Mode::Off {
@@ -370,6 +385,7 @@ pub fn gate() {
         mode,
         preset.as_deref(),
         record.is_file().then_some(&*record),
+        title_rpf(title).as_deref(),
         &stop,
     );
     println!(
@@ -549,7 +565,7 @@ mod tests {
         let preset = Path::new("p.txt.gz");
         let record = Path::new("vk-warm.txt");
         assert_eq!(
-            warm_args(Mode::Compute, Some(preset), Some(record), stop),
+            warm_args(Mode::Compute, Some(preset), Some(record), None, stop),
             [
                 "warm",
                 "--force",
@@ -561,7 +577,7 @@ mod tests {
             ]
         );
         assert_eq!(
-            warm_args(Mode::Full, Some(preset), Some(record), stop),
+            warm_args(Mode::Full, Some(preset), Some(record), None, stop),
             [
                 "warm",
                 "--force",
@@ -575,11 +591,11 @@ mod tests {
             ]
         );
         assert_eq!(
-            warm_args(Mode::Compute, None, None, stop),
+            warm_args(Mode::Compute, None, None, None, stop),
             ["warm", "--force", "--all-compute", "--stop-file", "s.stop"]
         );
         assert_eq!(
-            warm_args(Mode::All, Some(preset), Some(record), stop),
+            warm_args(Mode::All, Some(preset), Some(record), None, stop),
             [
                 "warm",
                 "--force",
@@ -598,6 +614,42 @@ mod tests {
         assert_eq!(require(Mode::Compute, false), "compute");
         assert_eq!(require(Mode::All, false), "all");
         assert_eq!(require(Mode::All, true), "all");
+    }
+
+    #[test]
+    fn the_warm_is_told_where_the_archive_is() {
+        let stop = Path::new("s.stop");
+        let rpf = Path::new("game/shaders.rpf");
+        assert_eq!(
+            warm_args(Mode::Compute, None, None, Some(rpf), stop),
+            [
+                "warm",
+                "--force",
+                "--all-compute",
+                "--rpf",
+                "game/shaders.rpf",
+                "--stop-file",
+                "s.stop"
+            ]
+        );
+        for mode in [Mode::Compute, Mode::Full, Mode::All] {
+            let without = warm_args(mode, None, None, None, stop);
+            assert!(!without.iter().any(|a| a == "--rpf"), "{mode:?}");
+        }
+    }
+
+    #[test]
+    fn the_archive_is_found_beside_the_title() {
+        let dir = crate::warm::test_dir("title-rpf");
+        let title = dir.path().join("game.exe");
+        assert_eq!(title_rpf(&title), None);
+        let rpf = dir.path().join("shaders.rpf");
+        std::fs::write(&rpf, b"x").unwrap();
+        let found = title_rpf(&title).unwrap();
+        assert!(found.is_absolute());
+        assert_eq!(found, std::path::absolute(&rpf).unwrap());
+        // A bare name is looked for in the working folder, which has none.
+        assert_eq!(title_rpf(Path::new("game.exe")), None);
     }
 
     #[test]
