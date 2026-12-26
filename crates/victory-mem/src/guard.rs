@@ -1157,6 +1157,37 @@ fn for_each_unit_run(mask: u16, mut f: impl FnMut(u32, u32)) {
     }
 }
 
+/// A newly backed page's fresh guard: every unit armed.
+fn fresh_guard(
+    pages: &mut GuardPages,
+    c: &mut GuardCounters,
+    watch: &mut watch::WatchSet,
+    p: PhysPage,
+    now: u64,
+) {
+    let g = pages.entry(p).or_insert_with(|| PageGuard::new(now));
+    clear_hot(c, g);
+    end_final(c, g, ALL, EndWhy::Backed);
+    let (protect, watched) = (g.protect, g.watched);
+    *g = PageGuard::new(now);
+    g.protect = protect;
+    // A CPU watch on the page goes on (the card path now also
+    // pushes its writes); the card touching it is counted.
+    g.watched = watched;
+    g.card = true;
+    if watched != 0 {
+        watch.c.claimed += 1;
+        // The card path pushes its stores now: own stores go to the
+        // title address (`own_write.rs`).
+        watch.own_invalidate_page(p);
+    }
+    set_protect(c, g, Protect::WriteGuard);
+    g.armed = ALL;
+    if protect == Protect::NoAccess {
+        pages.nox_left(p);
+    }
+}
+
 /// Sorts `(page, mask)` pairs by page and ORs the masks of one page into one
 /// op each (never an empty mask).
 fn merge_ops(mut raw: Vec<(PhysPage, u16)>, to: Protect) -> Vec<GuardOp> {
@@ -2023,27 +2054,7 @@ impl GuardTable {
 
         // Newly backed pages: a fresh guard, every unit armed.
         for &p in backed {
-            let g = pages.entry(p).or_insert_with(|| PageGuard::new(now));
-            clear_hot(c, g);
-            end_final(c, g, ALL, EndWhy::Backed);
-            let (protect, watched) = (g.protect, g.watched);
-            *g = PageGuard::new(now);
-            g.protect = protect;
-            // A CPU watch on the page goes on (the card path now also
-            // pushes its writes); the card touching it is counted.
-            g.watched = watched;
-            g.card = true;
-            if watched != 0 {
-                watch.c.claimed += 1;
-                // The card path pushes its stores now: own stores go to the
-                // title address (`own_write.rs`).
-                watch.own_invalidate_page(p);
-            }
-            set_protect(c, g, Protect::WriteGuard);
-            g.armed = ALL;
-            if protect == Protect::NoAccess {
-                pages.nox_left(p);
-            }
+            fresh_guard(pages, c, watch, p, now);
             raw.push((p, ALL));
         }
 
@@ -2370,6 +2381,37 @@ impl GuardTable {
         }
         drop(inner);
         (merge_ops(raw, Protect::WriteGuard), hot_runs, unkept)
+    }
+
+    /// The part of [`after_push_kept`](Self::after_push_kept) for newly
+    /// backed pages alone, run after that call was made without them: a fresh
+    /// guard each, and the ops to protect them with. The caller holds their
+    /// protect shards from before this call until the protect is done.
+    pub fn arm_fresh(&self, backed: &[PhysPage]) -> Vec<GuardOp> {
+        let mut inner = self.lock();
+        let Inner {
+            pages,
+            sub,
+            c,
+            watch,
+            frame,
+            ..
+        } = &mut *inner;
+        // Counted per submission, `sub` has moved past this one already.
+        let now = if frame.is_some() {
+            *sub
+        } else {
+            sub.saturating_sub(1)
+        };
+        for &p in backed {
+            fresh_guard(pages, c, watch, p, now);
+        }
+        for &p in backed {
+            watch.rearmed(p, ALL);
+        }
+        drop(inner);
+        let raw = backed.iter().map(|&p| (p, ALL)).collect();
+        merge_ops(raw, Protect::WriteGuard)
     }
 
     /// The card claimed these pages (`end_submission`): no access.

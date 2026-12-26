@@ -12,6 +12,11 @@
 //!   those under their protect shards, and the units it only re-arms on the
 //!   `vk-arm` helper without them
 //!   ([`Engine::arm_split_backed`](super::Engine::arm_split_backed)).
+//! - `VICTORY_VK_ARM_FRESH_ASYNC`: such a release leaves the newly backed
+//!   pages to `vk-arm` as well, [`ARM_CHUNK`] at a time, and copies each page
+//!   once its own protect is done
+//!   ([`Engine::arm_split_fresh`](super::Engine::arm_split_fresh)). A burst of
+//!   3,600 pages was 30 ms of protects before anything else of the release.
 //! - `VICTORY_VK_REL_PAR_MIN_KB` (512; `0`: no floor): fewer bytes are hashed
 //!   on the submitting thread. Waking the pool cost more than it saved.
 //!
@@ -36,6 +41,16 @@ pub fn arm_split_backed_on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     on(&ON, "VICTORY_VK_ARM_SPLIT_BACKED")
 }
+
+/// `VICTORY_VK_ARM_FRESH_ASYNC` (default on).
+pub fn arm_fresh_async_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    on(&ON, "VICTORY_VK_ARM_FRESH_ASYNC")
+}
+
+/// The most pages one call of the protector gets from an arm on the helper
+/// (under 64, a call holds only its own pages' protect shards).
+pub const ARM_CHUNK: usize = 32;
 
 /// The fewest bytes the release hashes on its pool
 /// (`VICTORY_VK_REL_PAR_MIN_KB`, default 512; none in this crate's tests).

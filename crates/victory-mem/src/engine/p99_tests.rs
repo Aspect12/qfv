@@ -120,6 +120,77 @@ fn p99_bench_take_with_queues_a_frame_apart() {
     }
 }
 
+/// The arm of a streaming burst: `n` newly backed pages, each its own view,
+/// at `VP_US` a protection change. How long the submitting thread is in the
+/// arm before it can go on, and the longest a title thread that faults on
+/// one of the pages (its protect shard) waits meanwhile.
+#[test]
+#[ignore]
+fn p99_bench_arm_of_a_burst() {
+    const VP_US: u64 = 8;
+    struct Slow;
+    impl Protector for Slow {
+        fn protect(&self, ops: &[GuardOp]) {
+            let t = std::time::Instant::now();
+            while t.elapsed().as_micros() < u128::from(VP_US * ops.len() as u64) {
+                std::hint::spin_loop();
+            }
+        }
+    }
+    for n in [1000u32, 3600] {
+        for async_ in [false, true] {
+            let (mut arm, mut all, mut fault) = (Vec::new(), Vec::new(), Vec::new());
+            for _ in 0..20 {
+                let e = Engine::new(Range::new(BASE, u64::from(n) * PAGE));
+                e.set_protector(Box::new(Slow));
+                for p in 0..n {
+                    e.map(BASE + u64::from(p) * PAGE, pg(p));
+                }
+                let named = [Range::new(BASE, u64::from(n) * PAGE)];
+                let plan = e.begin_submission(1, &named);
+                let b: Vec<_> = plan.back.iter().map(|&p| (p, bk(p.page))).collect();
+                e.backed_many(&b);
+                let over = std::sync::atomic::AtomicBool::new(false);
+                std::thread::scope(|s| {
+                    let title = s.spawn(|| {
+                        let (mut worst, mut k) = (0f64, 0);
+                        while !over.load(std::sync::atomic::Ordering::Relaxed) {
+                            k = (k + 7) % n;
+                            let t = std::time::Instant::now();
+                            drop(e.lock_protect_page(pg(k)));
+                            worst = worst.max(t.elapsed().as_secs_f64() * 1e6);
+                            std::thread::sleep(std::time::Duration::from_micros(20));
+                        }
+                        worst
+                    });
+                    std::thread::sleep(std::time::Duration::from_micros(300));
+                    let t = std::time::Instant::now();
+                    if async_ {
+                        let ops = e.arm_split_fresh(&plan, true).expect("newly backed");
+                        let helper = s.spawn({
+                            let e = &e;
+                            move || e.arm_protect(&ops)
+                        });
+                        arm.push(t.elapsed().as_secs_f64() * 1e6);
+                        helper.join().unwrap();
+                    } else {
+                        let ops = e.arm_split_backed(&plan, true).expect("newly backed");
+                        arm.push(t.elapsed().as_secs_f64() * 1e6);
+                        e.arm_protect(&ops);
+                    }
+                    all.push(t.elapsed().as_secs_f64() * 1e6);
+                    over.store(true, std::sync::atomic::Ordering::Relaxed);
+                    fault.push(title.join().unwrap());
+                });
+            }
+            let side = format!("{n} pages, on the helper={async_}");
+            percentiles(&format!("{side}: the submitting thread in the arm"), arm);
+            percentiles(&format!("{side}: until every page is protected"), all);
+            percentiles(&format!("{side}: a fault's longest wait"), fault);
+        }
+    }
+}
+
 /// `take_unkept` with `kept` hot runs, half of them re-armed by the arm.
 #[test]
 #[ignore]
@@ -383,9 +454,9 @@ fn p99_an_arm_split_with_newly_backed_pages_is_the_arm() {
         }
         (e, os)
     };
-    let sides = [make(), make()];
+    let sides = [make(), make(), make()];
     let mut rng = Rng(0xdead_beef_cafe_f00d);
-    let (mut splits, mut rests) = (0, 0);
+    let (mut splits, mut rests, mut fresh) = (0, 0, 0);
     for frame in 1..=200u32 {
         let stores: Vec<_> = (0..12)
             .map(|k| {
@@ -410,6 +481,21 @@ fn p99_an_arm_split_with_newly_backed_pages_is_the_arm() {
             e.backed_many(&back);
             if i == 0 {
                 e.arm(&plan);
+            } else if i == 2
+                && let Some(ops) = e.arm_split_fresh(&plan, true)
+            {
+                fresh += ops.fresh().len();
+                assert_eq!(ops.fresh().len(), back.len());
+                // Step by step: what a step covers is protected, with every
+                // shard free again but the ones of the pages under way.
+                e.arm_protect_steps(&ops, &mut |k| {
+                    for p in &ops.fresh()[..k] {
+                        assert!(
+                            (0..16).all(|u| locked(os).get(&(*p, u)) == Some(&Protect::WriteGuard))
+                        );
+                    }
+                    assert!(e.protect.iter().all(|m| m.try_lock().is_ok()));
+                });
             } else if let Some(rest) = e.arm_split_backed(&plan, true) {
                 splits += 1;
                 rests += rest.ops().len();
@@ -425,16 +511,66 @@ fn p99_an_arm_split_with_newly_backed_pages_is_the_arm() {
                 e.arm_protect(&ops);
             }
         }
-        let [(a, oa), (b, ob)] = &sides;
-        assert_eq!(*locked(oa), *locked(ob), "frame {frame}");
-        assert_eq!(locked(&a.carry).hot, locked(&b.carry).hot, "frame {frame}");
-        for p in (0..N).map(pg) {
-            assert_eq!(
-                a.guards.hot_state(p),
-                b.guards.hot_state(p),
-                "frame {frame}"
-            );
+        let (a, oa) = &sides[0];
+        for (b, ob) in &sides[1..] {
+            assert_eq!(*locked(oa), *locked(ob), "frame {frame}");
+            assert_eq!(locked(&a.carry).hot, locked(&b.carry).hot, "frame {frame}");
+            for p in (0..N).map(pg) {
+                assert_eq!(
+                    a.guards.hot_state(p),
+                    b.guards.hot_state(p),
+                    "frame {frame}"
+                );
+            }
         }
     }
+    assert!(fresh as u32 >= N, "{fresh} pages armed off the thread");
     assert!(splits > 50 && rests > 50, "{splits} splits, {rests} ops");
+}
+
+/// A section dropped while its newly backed pages wait for the helper: the
+/// ones armed are forgotten, the rest are never armed, and the other
+/// section's pages are.
+#[test]
+fn p99_a_section_dropped_under_an_arm_leaves_no_guard() {
+    const N: u32 = 3 * p99::ARM_CHUNK as u32;
+    let e = Engine::new(Range::new(BASE, 2 * u64::from(N) * PAGE));
+    let os = Os::default();
+    e.set_protector(Box::new(Rec(os.clone())));
+    let other = |n: u32| PhysPage {
+        section: SectionId(2),
+        page: n,
+    };
+    for p in 0..N {
+        e.map(BASE + 2 * u64::from(p) * PAGE, pg(p));
+        e.map(BASE + (2 * u64::from(p) + 1) * PAGE, other(p));
+    }
+    let plan = e.begin_submission(1, &[Range::new(BASE, 2 * u64::from(N) * PAGE)]);
+    let mut n = 0;
+    let back: Vec<_> = plan
+        .back
+        .iter()
+        .map(|&p| {
+            n += 1;
+            (p, bk(n))
+        })
+        .collect();
+    assert_eq!(n, 2 * N);
+    e.backed_many(&back);
+    let ops = e.arm_split_fresh(&plan, true).expect("newly backed");
+    e.arm_protect_steps(&ops, &mut |k| {
+        if k == p99::ARM_CHUNK {
+            assert!(e.guards.tracked(pg(0)).is_some());
+            assert_eq!(e.drop_section(SectionId(1)).len() as u32, N);
+        }
+    });
+    for p in 0..N {
+        assert_eq!(
+            e.guards.tracked(pg(p)),
+            None,
+            "page {p} of the section gone"
+        );
+        assert_eq!(e.guards.tracked(other(p)), Some(Protect::WriteGuard));
+        assert_eq!(locked(&os).get(&(other(p), 0)), Some(&Protect::WriteGuard));
+    }
 }
