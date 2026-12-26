@@ -194,6 +194,8 @@ pub struct SparsePool {
     /// H30: each pool page's last graphics and compute timeline values that
     /// may touch it ([`SparsePool::stamp`]).
     stamps: Stamps,
+    /// The same by strong names and our own copies alone ([`hold`]).
+    exact: Stamps,
     /// H30: the pages the pruned batch remaps (pool offset, the backing it
     /// moves off), as [`SparsePool::prune`] judged them.
     remapped: Vec<(u64, Backing)>,
@@ -336,6 +338,8 @@ pub enum FullWhy {
     PruneOff,
     /// A remapped page is pinned by a live heap descriptor.
     Pinned,
+    /// The batch moves live pages (`release::shrink::compact`).
+    Moved,
 }
 
 /// H30: the waits of one remap flush, from [`SparsePool::remap_waits`].
@@ -350,9 +354,17 @@ pub struct RemapWaits {
 /// H30 counters since the last [`take_h30_report`]: `[remap flushes, remapped
 /// pages, waits zero, waits narrow, waits full, full: off, full: prune off,
 /// full: pinned, values saved (graphics + compute), unpinned ranges stamped,
-/// stamp calls, pages stamped]` then the [`REMAP_SRCS`] page counts.
-static H30: [std::sync::atomic::AtomicU64; 12 + REMAP_SRCS] =
-    [const { std::sync::atomic::AtomicU64::new(0) }; 12 + REMAP_SRCS];
+/// stamp calls, pages stamped]` then the [`REMAP_SRCS`] page counts, then the
+/// [`H30_EXACT`] ones.
+static H30: [std::sync::atomic::AtomicU64; H30_N] =
+    [const { std::sync::atomic::AtomicU64::new(0) }; H30_N];
+/// `[full: moved pages]`, then of the remap flushes with a page that the title
+/// took away (`mem::sparse::hold`), whether or not their waits are cut:
+/// `[only weak names or pins to wait for, those later than the strong ones]`,
+/// then of the flushes that wait with exact waits: `[for a strong reader of such
+/// a page, for a reader of a page that the title still has]`.
+const H30_EXACT: usize = 12 + REMAP_SRCS;
+const H30_N: usize = H30_EXACT + 5;
 
 pub(crate) fn h30_stat(i: usize, n: u64) {
     H30[i].fetch_add(n, std::sync::atomic::Ordering::Relaxed);
@@ -364,11 +376,11 @@ pub(crate) const H30_STAMP_PAGES: usize = 11;
 
 /// The 10 s line's `h30_sparse=`.
 pub fn take_h30_report() -> String {
-    let s: [u64; 12 + REMAP_SRCS] =
+    let s: [u64; H30_N] =
         std::array::from_fn(|i| H30[i].swap(0, std::sync::atomic::Ordering::Relaxed));
     let remaps = s[0];
     format!(
-        "{} remaps={} pages={} src=[title {} freed {} reclaim {} bypass {} park {}] waits_zero={} waits_narrow={} waits_full={} (off {} prune_off {} pinned {}) ahead_saved={} avg_ahead_saved={:.1} unpinned={} stamps={}/{}",
+        "{} remaps={} pages={} src=[title {} freed {} reclaim {} bypass {} park {}] waits_zero={} waits_narrow={} waits_full={} (off {} prune_off {} pinned {} moved {}) exact[on={} weak_only={} weak_later={} strong={} live={}] ahead_saved={} avg_ahead_saved={:.1} unpinned={} stamps={}/{}",
         if sparse_narrow_wait_on() { "on" } else { "off" },
         remaps,
         s[1],
@@ -383,6 +395,12 @@ pub fn take_h30_report() -> String {
         s[5],
         s[6],
         s[7],
+        s[H30_EXACT],
+        u8::from(hold::remap_exact_on()),
+        s[H30_EXACT + 1],
+        s[H30_EXACT + 2],
+        s[H30_EXACT + 3],
+        s[H30_EXACT + 4],
         s[8],
         if remaps > 0 {
             s[8] as f64 / remaps as f64
@@ -761,7 +779,7 @@ impl BindQueue {
         &mut self,
         bound: &Bound,
         remapped: &mut Vec<(u64, Backing)>,
-        frozen: &mut std::collections::BTreeMap<u64, [u64; 2]>,
+        frozen: &mut std::collections::BTreeMap<u64, hold::Readers>,
     ) -> (u64, bool) {
         let (mut dropped, mut remap) = (0, false);
         for (off, was) in std::mem::take(&mut self.before) {
@@ -1231,6 +1249,7 @@ impl SparsePool {
             queue: BindQueue::default(),
             remap: false,
             stamps: Stamps::new(),
+            exact: Stamps::new(),
             remapped: Vec::new(),
             hold: hold::Hold::new(hold::sparse_hold_on()),
             spares: spare::Spares::default(),
@@ -1557,10 +1576,14 @@ impl SparsePool {
         }
         if !self.hold.frozen.is_empty() {
             let end = off.saturating_add(len).min(BUFFER_SIZE);
-            for (_, s) in self.hold.frozen.range_mut(off / PAGE * PAGE..end) {
-                s[q] = s[q].max(v);
+            for (_, r) in self.hold.frozen.range_mut(off / PAGE * PAGE..end) {
+                r.all[q] = r.all[q].max(v);
+                r.exact[q] = r.exact[q].max(v);
             }
         }
+        let end = off.saturating_add(len).min(BUFFER_SIZE);
+        self.exact
+            .stamp((off / PAGE) as usize, end.div_ceil(PAGE) as usize, q, v);
         self.stamp_weak(q, v, off, len);
     }
 
@@ -1608,11 +1631,14 @@ impl SparsePool {
     /// readers (every graphics and compute value handed to Vulkan) and
     /// `done` (values those timelines are known to have reached):
     /// - no remap: nothing (`wait` 0, as before);
-    /// - [`sparse_narrow_wait_on`] off, the prune off, or `pinned` (a
-    ///   remapped page is pinned: [`remap_pinned`](Self::remap_pinned)):
+    /// - [`sparse_narrow_wait_on`] off, the prune off, or `pinned` (why the
+    ///   caller asks for it: a remapped page is pinned
+    ///   ([`remap_pinned`](Self::remap_pinned)), or live pages move):
     ///   the readers ([`RemapWaits::full`]);
     /// - else, per queue, the largest stamp of the remapped pages, capped at
-    ///   the readers, and 0 once `done` has reached it.
+    ///   the readers, and 0 once `done` has reached it. Of a page that the title
+    ///   took away only the strong names count
+    ///   ([`remap_exact_on`](hold::remap_exact_on)).
     ///
     /// `src(off, was)` sorts each remapped page by where its old backing
     /// went ([`REMAP_SRCS`]; parking pages are sorted here). Counts the
@@ -1621,7 +1647,7 @@ impl SparsePool {
         &self,
         readers: [u64; 2],
         done: [u64; 2],
-        pinned: bool,
+        pinned: Option<FullWhy>,
         src: &dyn Fn(u64, Backing) -> usize,
     ) -> RemapWaits {
         if !self.remap {
@@ -1646,25 +1672,40 @@ impl SparsePool {
             Some(FullWhy::Off)
         } else if !sparse_prune_on() || self.remapped.is_empty() {
             Some(FullWhy::PruneOff)
-        } else if pinned {
-            Some(FullWhy::Pinned)
         } else {
-            None
+            pinned
         };
         let mut wait = readers;
         if full.is_none() {
-            let mut need = [0u64; 2];
+            let max = |a: [u64; 2], b: [u64; 2]| [a[0].max(b[0]), a[1].max(b[1])];
+            let left = |need: [u64; 2]| {
+                std::array::from_fn(|q| {
+                    if need[q] <= done[q] {
+                        0
+                    } else {
+                        need[q].min(readers[q])
+                    }
+                })
+            };
+            // By every name of all pages, by the strong names of those that
+            // the title took away, and by every name of the others.
+            let (mut all, mut gone, mut live) = ([0u64; 2], [0u64; 2], [0u64; 2]);
             for &(off, _) in &self.remapped {
-                let s = self.readers_of(off);
-                need = [need[0].max(s[0]), need[1].max(s[1])];
-            }
-            for q in 0..2 {
-                wait[q] = if need[q] <= done[q] {
-                    0
+                let r = self.readers_of(off);
+                all = max(all, r.all);
+                if r.gone {
+                    gone = max(gone, r.exact);
                 } else {
-                    need[q].min(readers[q])
-                };
+                    live = max(live, r.all);
+                }
             }
+            let (every, exact): ([u64; 2], [u64; 2]) = (left(all), left(max(gone, live)));
+            if every != exact {
+                h30_stat(H30_EXACT + if exact == [0, 0] { 1 } else { 2 }, 1);
+            }
+            h30_stat(H30_EXACT + 3, u64::from(left(gone) != [0, 0]));
+            h30_stat(H30_EXACT + 4, u64::from(left(live) != [0, 0]));
+            wait = if self.hold.exact_wait { exact } else { every };
         }
         match full {
             Some(why) => {
@@ -1674,6 +1715,7 @@ impl SparsePool {
                         FullWhy::Off => 5,
                         FullWhy::PruneOff => 6,
                         FullWhy::Pinned => 7,
+                        FullWhy::Moved => H30_EXACT,
                     },
                     1,
                 );
@@ -1755,7 +1797,7 @@ impl SparsePool {
             self.live_blocks -= 1;
             self.free_count -= block_pages() as usize;
         }
-        if super::vram_pressure() >= super::VramPressure::High {
+        if spare::short_now() {
             // The card is short of memory: none made ahead.
             out.blocks.extend(self.spares.drain());
         }
@@ -2024,6 +2066,7 @@ pub(crate) mod tests {
             queue: BindQueue::default(),
             remap: false,
             stamps: Stamps::new(),
+            exact: Stamps::new(),
             remapped: Vec::new(),
             hold: hold::Hold::new(false),
             spares: spare::Spares::default(),
@@ -2096,6 +2139,7 @@ pub(crate) mod tests {
             queue: BindQueue::default(),
             remap: false,
             stamps: Stamps::new(),
+            exact: Stamps::new(),
             remapped: Vec::new(),
             hold: hold::Hold::new(false),
             spares: spare::Spares::default(),
@@ -2579,6 +2623,7 @@ pub(crate) mod tests {
             queue: BindQueue::default(),
             remap: false,
             stamps: Stamps::new(),
+            exact: Stamps::new(),
             remapped: Vec::new(),
             hold: hold::Hold::new(false),
             spares: spare::Spares::default(),
@@ -2678,7 +2723,7 @@ pub(crate) mod tests {
         p.stamp(0, 40, b, PAGE); // not remapped: not waited for
         p.stamp(1, 40, fresh, PAGE);
         let src = |_: u64, _: Backing| SRC_TITLE;
-        let w = p.remap_waits([30, 30], [0, 0], false, &src);
+        let w = p.remap_waits([30, 30], [0, 0], None, &src);
         assert_eq!(
             w,
             RemapWaits {
@@ -2686,7 +2731,7 @@ pub(crate) mod tests {
                 full: None
             }
         );
-        let w = p.remap_waits([30, 30], [7, 1], false, &src);
+        let w = p.remap_waits([30, 30], [7, 1], None, &src);
         assert_eq!(
             w,
             RemapWaits {
@@ -2695,7 +2740,7 @@ pub(crate) mod tests {
             },
             "graphics done"
         );
-        let w = p.remap_waits([30, 30], [8, 2], false, &src);
+        let w = p.remap_waits([30, 30], [8, 2], None, &src);
         assert_eq!(
             w,
             RemapWaits {
@@ -2704,11 +2749,11 @@ pub(crate) mod tests {
             },
             "zero wait"
         );
-        let w = p.remap_waits([5, 1], [0, 0], false, &src);
+        let w = p.remap_waits([5, 1], [0, 0], None, &src);
         assert_eq!(w.wait, [5, 1], "capped at the readers");
         assert!(p.remap_pinned(&|va| va == POOL_BASE + a));
         assert!(!p.remap_pinned(&|va| va == POOL_BASE + b));
-        let w = p.remap_waits([30, 31], [8, 2], true, &src);
+        let w = p.remap_waits([30, 31], [8, 2], Some(FullWhy::Pinned), &src);
         assert_eq!(
             w,
             RemapWaits {
@@ -2718,7 +2763,7 @@ pub(crate) mod tests {
         );
         // No remap: no wait at all.
         p.remap = false;
-        let w = p.remap_waits([30, 31], [0, 0], true, &src);
+        let w = p.remap_waits([30, 31], [0, 0], Some(FullWhy::Pinned), &src);
         assert_eq!(
             w,
             RemapWaits {
@@ -2822,7 +2867,7 @@ pub(crate) mod tests {
         p.prune();
         assert!(!p.remap_pinned(&|_| false));
         let done = [g.completed(&k.dev).unwrap(), c.completed(&k.dev).unwrap()];
-        let w = p.remap_waits([10, 12], done, false, &|_, _| SRC_TITLE);
+        let w = p.remap_waits([10, 12], done, None, &|_, _| SRC_TITLE);
         assert_eq!(
             w,
             RemapWaits {
@@ -2843,7 +2888,7 @@ pub(crate) mod tests {
             to: Some(b1),
         }]);
         p.prune();
-        let w = p.remap_waits([10, 12], [0, 0], false, &|_, _| SRC_TITLE);
+        let w = p.remap_waits([10, 12], [0, 0], None, &|_, _| SRC_TITLE);
         assert_eq!(
             w,
             RemapWaits {
@@ -2928,7 +2973,7 @@ pub(crate) mod tests {
         p.stamp(0, 9, va_b1 - POOL_BASE, PAGE);
         p.bind(&[Bind { va, to: Some(b1) }]);
         p.prune();
-        let w = p.remap_waits([9, 4], [0, 0], false, &|_, _| SRC_TITLE);
+        let w = p.remap_waits([9, 4], [0, 0], None, &|_, _| SRC_TITLE);
         assert_eq!(
             w,
             RemapWaits {
@@ -3022,7 +3067,12 @@ pub(crate) mod tests {
         p.prune();
         let pinned = p.remap_pinned(&|a| a == va);
         assert!(pinned);
-        let w = p.remap_waits([5, 7], [1, 0], pinned, &|_, _| SRC_TITLE);
+        let w = p.remap_waits(
+            [5, 7],
+            [1, 0],
+            pinned.then_some(FullWhy::Pinned),
+            &|_, _| SRC_TITLE,
+        );
         assert_eq!(
             w,
             RemapWaits {

@@ -427,11 +427,9 @@ impl Scan {
         if self.pages.is_empty() || since == 0 || (since < RIDE_FRAMES && !engine.remap_queued()) {
             return Vec::new();
         }
-        // From the same pages a frame as the reclaim's (`slice`).
-        let n = super::slice::frame_pages(frame, CHUNK, false, self.pages.len());
-        if n == 0 {
-            return Vec::new();
-        }
+        // (One chunk a frame, and only with the card over the high mark: no
+        // limit of `slice::frame_pages` holds there.)
+        let n = CHUNK.min(self.pages.len());
         self.chunk = frame;
         let mut freed = Vec::new();
         super::slice::SPENT.run(frame, super::slice::limit(), true, n, |k| {

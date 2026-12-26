@@ -60,7 +60,7 @@ use victory_mem::{Backing, GpuEpoch, PAGE, PhysPage, PhysRange, Range, TextureId
 use crate::device::{Buf, Device};
 use crate::error::{Error, Result};
 use crate::list::Recorded;
-use crate::mem::sparse::{BindWhat, SparsePool};
+use crate::mem::sparse::{BindWhat, FullWhy, SparsePool};
 use crate::mem::staging::{Direction, StagingRing, Ticket};
 use crate::submit::Retire;
 
@@ -515,7 +515,7 @@ fn watermarks() -> victory_mem::Watermarks {
     })
 }
 
-/// `VICTORY_VK_SPARSE_IDLE_PCT` (percent of the budget, default 89; `0` / `off`:
+/// `VICTORY_VK_SPARSE_IDLE_PCT` (percent of the budget, default 80; `0` / `off`:
 /// none; else `VICTORY_VK_RECLAIM_EARLY`, its name before) and `VICTORY_VK_RECLAIM_EARLY_FRAMES` (default 600): from this line on,
 /// under the high mark, a pool that has no free backing left takes back pages
 /// idle for that many frames before it grows.
@@ -526,11 +526,10 @@ fn watermarks() -> victory_mem::Watermarks {
 /// and the pool 1.0 GB more, 3.2 GB of it before the first reclaim; the peak was
 /// the same.
 ///
-/// **Why 89 and no longer 80.** In run 2885 the card peaked at 91.5 % of its
-/// budget with nothing spilled, and 31 % of the pages rebound were ones that the
-/// reclaim had taken: from 80 % on every page newly backed cost one taken, its
-/// zero binds, and all of it again when the page came back. The high mark stays:
-/// over it the textures give way too, so the pool must first.
+/// **Why not 89.** That was tried, since 31 % of the pages rebound in run 2885
+/// (at 80) were ones that the reclaim had taken. In run 2888 the pool then grew
+/// from 3.3 to 5.1 GB before the reclaim began, the card peaked at 14.9 GB for
+/// 13.8 and spilled twice, and the reclaim took 27 % more pages all the same.
 fn early_line() -> Option<(f64, u32)> {
     static LINE: std::sync::OnceLock<Option<(f64, u32)>> = std::sync::OnceLock::new();
     *LINE.get_or_init(|| {
@@ -547,7 +546,7 @@ fn early_line() -> Option<(f64, u32)> {
 fn parse_early(line: Option<&str>, frames: Option<&str>) -> Option<(f64, u32)> {
     let percent = match line.map(str::trim) {
         Some("off") => 0.0,
-        v => v.and_then(|v| v.parse::<f64>().ok()).unwrap_or(89.0),
+        v => v.and_then(|v| v.parse::<f64>().ok()).unwrap_or(80.0),
     };
     let frames = frames.and_then(|v| v.trim().parse().ok()).unwrap_or(600);
     (percent > 0.0 && percent < 100.0).then_some((percent / 100.0, frames))
@@ -1033,7 +1032,10 @@ pub(crate) static BIND_AFTER_DMA: [AtomicU64; 2] = [const { AtomicU64::new(0) };
 /// that batch waits for the card's readers anyway, so the chunk's zero binds
 /// add no wait of their own (run 2418: 423 of 447 flushes held a remap).
 /// When the free list is under a quarter of the reserve, a chunk goes with
-/// any release. A frame's chunks together are at most [`slice::frame_pages`],
+/// any release, and so it does under the whole reserve while zero binds are held
+/// (`mem::sparse::hold`): no batch waits for those. (Run 2888: 1,546 releases
+/// waited for a remap to ride with the free list low.) With enough in the list
+/// a frame's chunks together are at most [`slice::frame_pages`],
 /// and they take at most [`slice`]'s time. The
 /// kept pages are dropped once the free list holds twice the trigger, or after [`CHUNK_MAX_FRAMES`].
 ///
@@ -1116,13 +1118,15 @@ fn reclaim_chunk(
         c.pages.clear();
         return None;
     }
-    let urgent = pool_free < trigger / 4;
+    let held = crate::mem::sparse::hold::sparse_hold_on();
+    let urgent = pool_free < if held { trigger } else { trigger / 4 };
+    let tight = slice::tight(pool_free, trigger, super::last_device_fill_permille());
     let rode = engine.remap_queued();
     if !rode && !urgent {
         CHUNK_STATS[6].fetch_add(1, Ordering::Relaxed);
         return Some(Vec::new());
     }
-    let n = slice::frame_pages(frame, chunk, urgent, c.pages.len());
+    let n = slice::frame_pages(frame, chunk, tight, c.pages.len());
     if n == 0 {
         // This frame's releases took their pages.
         return Some(Vec::new());
@@ -2744,7 +2748,14 @@ impl MemRelease {
         // the log taken next), then the stamps.
         let narrow = crate::mem::sparse::sparse_narrow_wait_on();
         let moving = self.moving.swap(false, Ordering::Relaxed);
-        let pinned = narrow && (moving || pool.remap_pinned(&|va| self.engine.pages.pinned(va)));
+        let pinned = if !narrow {
+            None
+        } else if moving {
+            Some(FullWhy::Moved)
+        } else {
+            pool.remap_pinned(&|va| self.engine.pages.pinned(va))
+                .then_some(FullWhy::Pinned)
+        };
         let readers = [slot.readers[0].1, slot.readers[1].1];
         if narrow {
             stamp_unpinned(pool, &self.engine.take_unpinned(), readers);
@@ -2853,7 +2864,7 @@ impl MemRelease {
         let t_reclaim = std::time::Instant::now();
         let pool_free = {
             let pool = lock_pool(&self.sparse);
-            pool.bytes().1 + pool.owed_bytes()
+            pool.bytes().1 + pool.owed_soon_bytes()
         };
         let reclaimed = reclaim_cold(engine, dev, frame, pool_free);
         crate::pace::add_since(crate::pace::P::MemReclaimNs, t_reclaim);
@@ -2958,7 +2969,7 @@ impl MemRelease {
             .map(|(va, mapped)| crate::mem::sparse::hold::Change {
                 va,
                 mapped,
-                pinned: !mapped && engine.pages.pinned(va),
+                pinned: engine.pages.pinned(va),
             })
             .collect();
         let zero_pinned: crate::mem::sparse::PageSet = binds
@@ -2991,6 +3002,10 @@ impl MemRelease {
             let mut pool = lock_pool(&self.sparse);
             let handed = pool.handed();
             stamp_unpinned(&mut pool, &unpinned, handed);
+            pool.note_taken(
+                (reclaimed.iter().chain(&bypassed).map(|&(_, b)| b))
+                    .chain(moved.iter().map(|m| m.from)),
+            );
             pool.bind_release(
                 &binds,
                 &changes,
@@ -5362,8 +5377,7 @@ pub(crate) mod tests {
     #[test]
     fn vk_cpu_the_pool_takes_idle_pages_back_before_it_grows_into_free_room() {
         let early = parse_early(None, None);
-        assert_eq!(early, Some((0.89, 600)));
-        let early = Some((0.8, 600));
+        assert_eq!(early, Some((0.8, 600)));
         let rule = |fill, early| reclaim_rule(fill, 0.9, early, 30, 0.84);
         assert_eq!(rule(0.7, early), None, "room for all");
         assert_eq!(rule(0.8, early), None);
@@ -5430,16 +5444,19 @@ pub(crate) mod tests {
         }
         // No remap queued, free list not low: the release is not the one.
         assert_eq!(
-            reclaim_chunk(&e, 100, 30, trigger / 2, trigger, 3),
+            reclaim_chunk(&e, 100, 30, trigger, trigger, 3),
             Some(vec![])
         );
         assert_eq!(lock_chunk_cache().pages.len(), 7);
-        // Low free list: a chunk goes anyway.
-        let got = reclaim_chunk(&e, 100, 30, trigger / 8, trigger, 3).expect("kept");
+        // Low free list: a chunk goes anyway, under the whole reserve when no
+        // batch waits for its zero binds.
+        let held = crate::mem::sparse::hold::sparse_hold_on();
+        let low = if held { trigger - PAGE } else { trigger / 8 };
+        let got = reclaim_chunk(&e, 100, 30, low, trigger, 3).expect("kept");
         assert_eq!(got.len(), 3);
         // Its zero binds are remaps: the next chunk rides them.
         assert!(e.remap_queued());
-        let got = reclaim_chunk(&e, 101, 30, trigger / 2, trigger, 3).expect("kept");
+        let got = reclaim_chunk(&e, 101, 30, trigger, trigger, 3).expect("kept");
         assert_eq!(got.len(), 3);
         let binds = e.take_binds();
         assert_eq!(
@@ -5697,6 +5714,170 @@ pub(crate) mod tests {
         assert_eq!(held as u64, GONE);
         same(&rig.pool_read(rig.va(0), 64), &zero, "gone too");
         assert_eq!(lock_pool(&rig.pool).owed_bytes(), 0, "all free again");
+        lock_pool(&rig.pool).set_hold(false);
+        rig.finish();
+    }
+
+    /// `VICTORY_VK_SPARSE_REMAP_EXACT_WAIT` on the card: the title unmaps a page
+    /// and maps another there at once. With graphics still running a list that
+    /// names the address only weakly, and a descriptor on it, the bind lands; with
+    /// one that names it, it waits. The old backing is not handed out before
+    /// that work is done, whether or not the bind waited for it.
+    #[test]
+    fn vk_gpu_a_page_that_the_title_replaced_waits_for_exact_readers_only() {
+        use crate::mem::sparse::hold::remap_exact_on;
+        const SHORT: u64 = 100_000_000;
+        let Some(k) = Kit::for_test() else { return };
+        // (Weakly named: exact waits, and as if switched off. Then strongly.)
+        for (slot, weak, exact) in [(54, true, true), (55, true, false), (56, false, true)] {
+            if !remap_exact_on() {
+                return;
+            }
+            let rig = Rig::new(k, slot, RING, false);
+            lock_pool(&rig.pool).set_hold(true);
+            lock_pool(&rig.pool).set_exact_wait(exact);
+            let gone = PhysPage {
+                section: SectionId(9200 + slot as u32),
+                page: 0,
+            };
+            rig.bytes.put(gone, pattern(7, PAGE as usize));
+            rig.engine.map(rig.va(0), gone);
+            let view = Range::new(rig.va(0), 0x40);
+            let names = recorded(&[view], &[]);
+            let e = rig.release(&[&names]).epoch;
+            rig.retire_through(e);
+            let old = rig.engine.pages.backing(gone).expect("backed");
+            // Graphics 5 runs: a view of 64 MiB, or one of the page.
+            let mut reads = recorded(&[], &[]);
+            if weak {
+                reads.named_weak = vec![Range::new(rig.va(0), 1024 * PAGE)];
+                rig.engine.pin(view);
+            } else {
+                reads.named = vec![view];
+            }
+            rig.rel.stamp_given(0, 5, None, &[&reads], [5, 0]);
+            // The title replaces the page.
+            rig.engine.unmap(rig.va(0));
+            rig.engine.drop_section(gone.section);
+            rig.page_at(0, 1, 8);
+            rig.frame.set(rig.frame.get() + 1);
+            let mut inner = rig.reserve();
+            let mut reserve = || TransferSlot {
+                readers: [(rig.g.semaphore, 5), (rig.c.semaphore, 0)],
+                ..inner()
+            };
+            let p = rig
+                .rel
+                .before(&k.dev, &[&names], rig.frame.get(), &mut reserve)
+                .expect("before");
+            drop(inner);
+            let at = p.binds_at.expect("the new page is bound");
+            let landed = rig.t.wait(&k.dev, at, SHORT).unwrap();
+            assert_eq!(landed, weak && exact, "weak {weak} exact {exact}");
+            let what = p.binds_sent.unwrap().1;
+            assert_eq!(what == BindWhat::Remap, landed, "{what:?}");
+            // In the free list?
+            let free = || {
+                let mut pool = lock_pool(&rig.pool);
+                let n = (pool.bytes().1 / PAGE) as u32;
+                let probe: Vec<PhysPage> = (0..n).map(|i| rig.phys(1000 + i)).collect();
+                let got = pool.back(&k.dev, &probe).unwrap();
+                let got: Vec<Backing> = got.into_iter().map(|(_, b)| b).collect();
+                pool.reclaim(&got);
+                got.contains(&old)
+            };
+            if !landed {
+                rig.signal_graphics(5);
+            }
+            rig.submit(&p);
+            let new = rig.engine.pages.backing(rig.phys(1)).expect("backed");
+            assert_ne!(new, old);
+            same(
+                &rig.pool_read(rig.va(0), 64),
+                &pattern(8, 64),
+                "the new page",
+            );
+            // The batch is graphics 6; both are done in order.
+            let done = GpuEpoch([6, 0, 0]);
+            rig.after_at(p, &[&names], done, done);
+            for v in 1..6 {
+                rig.retire_through(GpuEpoch([v, 0, 0]));
+                assert!(!free(), "graphics is at {v}");
+            }
+            rig.retire_through(done);
+            assert!(free(), "nothing can read it");
+            if landed {
+                rig.signal_graphics(5);
+            }
+            if weak {
+                rig.engine.unpin(view);
+            }
+            lock_pool(&rig.pool).set_hold(false);
+            rig.finish();
+        }
+    }
+
+    /// `VICTORY_VK_SPARSE_HOLD_BATCH_MB` on the card: pages dropped a few at a
+    /// time go in a few drains, all come back, and the pool stays as large as it
+    /// was.
+    #[test]
+    fn vk_gpu_batched_drains_give_every_backing_back() {
+        use crate::mem::sparse::hold::{Lanes, sparse_hold_on};
+        let Some(k) = Kit::for_test() else { return };
+        if !sparse_hold_on() {
+            return;
+        }
+        let rig = Rig::new(k, 57, RING, false);
+        lock_pool(&rig.pool).set_hold(true);
+        lock_pool(&rig.pool).set_hold_split(true);
+        // 48 frames of 16 pages in, 16 out: what is out at once is worth a
+        // drain at 128 (the card may be near its budget: that is its least).
+        lock_pool(&rig.pool).set_hold_batch(128);
+        let (mut drains, mut most, mut blocks) = (0, 0, 0);
+        for f in 0..300u64 {
+            rig.rel.note_lanes(Lanes {
+                binds_done: rig.t.completed(&k.dev).unwrap(),
+                ..Lanes::default()
+            });
+            let list = if f < 48 {
+                let s = SectionId(9300 + f as u32);
+                for i in 0..16u64 {
+                    let p = PhysPage {
+                        section: s,
+                        page: i as u32,
+                    };
+                    rig.bytes.put(p, pattern(f as u8, PAGE as usize));
+                    rig.engine.map(rig.va(f * 16 + i), p);
+                }
+                if f > 0 {
+                    rig.engine.drop_section(SectionId(9300 + f as u32 - 1));
+                }
+                recorded(&[Range::new(rig.va(f * 16), 16 * PAGE)], &[])
+            } else {
+                if f == 48 {
+                    rig.engine.drop_section(SectionId(9347));
+                }
+                recorded(&[], &[])
+            };
+            let p = rig.before(&[&list]);
+            if let (Some((_, _)), Some(last)) = (p.binds_sent, p.binds_last) {
+                drains += usize::from(p.binds_at != Some(last));
+                assert!(rig.t.wait(&k.dev, last, SECOND).unwrap());
+            }
+            rig.submit(&p);
+            let e = rig.after(p, &[&list]);
+            rig.retire_through(e);
+            let pool = lock_pool(&rig.pool);
+            most = most.max(pool.owed_bytes() / PAGE);
+            if f == 47 {
+                blocks = pool.bytes().0;
+            }
+            assert!(blocks == 0 || pool.bytes().0 <= blocks, "it grew");
+        }
+        assert!((1..=8).contains(&drains), "{drains} drains");
+        assert!(most <= 160, "{most} pages owed");
+        assert_eq!(lock_pool(&rig.pool).owed_bytes(), 0, "all free again");
+        same(&rig.pool_read(rig.va(0), 64), &[0; 64], "the zero page");
         lock_pool(&rig.pool).set_hold(false);
         rig.finish();
     }

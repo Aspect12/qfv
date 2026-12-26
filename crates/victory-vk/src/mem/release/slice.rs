@@ -39,13 +39,27 @@ fn parse(v: Option<&str>) -> Option<Duration> {
     (us > 0).then_some(Duration::from_micros(us))
 }
 
+/// The card's fill, per mille of its budget, from which no frame's pages are
+/// limited: just under the reclaim's high mark (90 %).
+const TIGHT_PERMILLE: u64 = 880;
+
+/// Whether the reclaim must keep up, whatever its pages cost a frame: the pool
+/// has less than `reserve` bytes free (`pool_free`) or the card is nearly full.
+pub(super) fn tight(pool_free: u64, reserve: u64, fill: Option<u64>) -> bool {
+    pool_free < reserve || fill.is_some_and(|f| f >= TIGHT_PERMILLE)
+}
+
 /// `VICTORY_VK_RECLAIM_FRAME_PAGES` (default 128, 8 MiB; `0` / `off`: a chunk a
-/// release, as before): how many of its `have` cold pages a release of `frame`
-/// may take, `chunk` at most. A frame has ten releases, and ten chunks were
-/// 1,280 pages: their protects, their zero binds, and as many backings that
-/// come back at one epoch. `urgent` (the free list is nearly dry): twice that,
-/// so that the reclaim keeps up. A larger chunk is a frame's whole share.
-pub(super) fn frame_pages(frame: u32, chunk: usize, urgent: bool, have: usize) -> usize {
+/// release): how many of its `have` cold pages a release of `frame` may take,
+/// `chunk` at most. A frame has ten releases, and ten chunks were 1,280 pages:
+/// their protects, their zero binds, and as many backings that come back at one
+/// epoch. A larger chunk is a frame's whole share.
+///
+/// Not while the pool is `tight` ([`tight`]): then the pages are needed. Run 2888
+/// had the limit there too (twice it with the list nearly dry). The free list was
+/// mostly under 50 MB, so the releases made new blocks instead, and the pool
+/// went from 3.3 GB to 5.1.
+pub(super) fn frame_pages(frame: u32, chunk: usize, tight: bool, have: usize) -> usize {
     static CAP: OnceLock<usize> = OnceLock::new();
     static TAKEN: Pages = Pages::new();
     let cap = *CAP.get_or_init(|| {
@@ -60,7 +74,7 @@ pub(super) fn frame_pages(frame: u32, chunk: usize, urgent: bool, have: usize) -
     if cap == 0 || cfg!(test) {
         return n;
     }
-    TAKEN.take(frame, cap.max(chunk) << u32::from(urgent), n)
+    TAKEN.pages(frame, cap.max(chunk), tight, n)
 }
 
 fn parse_pages(v: Option<&str>) -> usize {
@@ -83,6 +97,12 @@ impl Pages {
             frame: AtomicU64::new(0),
             n: AtomicU64::new(0),
         }
+    }
+
+    /// [`frame_pages`] for a cap.
+    fn pages(&self, frame: u32, cap: usize, tight: bool, want: usize) -> usize {
+        // (Those count too, for the frame's next release once it has enough.)
+        self.take(frame, if tight { usize::MAX } else { cap }, want)
     }
 
     /// Up to `want` of what `frame` has left of `cap`. (Releases are one at a
@@ -180,11 +200,21 @@ mod tests {
         assert_eq!(p.take(0, 128, 100), 100);
         assert_eq!(p.take(0, 128, 100), 28);
         assert_eq!(p.take(0, 128, 100), 0);
-        // The free list runs dry in the same frame: the rest of twice the cap.
-        assert_eq!(p.take(0, 256, 100), 100);
+        // The free list falls short in the same frame: all that is asked for.
+        assert_eq!(p.pages(0, 128, true, 1000), 1000);
+        assert_eq!(p.pages(0, 128, false, 5), 0, "and enough again");
         assert_eq!(p.take(1, 128, 128), 128, "the next frame");
         assert_eq!(p.take(0, 128, 128), 0, "a late release");
         assert_eq!(p.take(2, 128, 5), 5);
+    }
+
+    #[test]
+    fn vk_cpu_reclaim_pages_have_no_limit_while_the_pool_is_short() {
+        const MB: u64 = 1 << 20;
+        assert!(tight(127 * MB, 128 * MB, None));
+        assert!(!tight(128 * MB, 128 * MB, None));
+        assert!(!tight(200 * MB, 128 * MB, Some(879)));
+        assert!(tight(200 * MB, 128 * MB, Some(880)));
     }
 
     #[test]

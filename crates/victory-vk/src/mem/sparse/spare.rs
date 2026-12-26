@@ -1,4 +1,4 @@
-//! `VICTORY_VK_SPARSE_SPARES` (blocks, 8; `0`: none): blocks of the sparse pool
+//! `VICTORY_VK_SPARSE_SPARES` (blocks, 4; `0`: none): blocks of the sparse pool
 //! made ahead of need, on a thread of their own.
 //!
 //! **Why.** A pool that grows made each block with `vkAllocateMemory` in the
@@ -9,15 +9,27 @@
 //!
 //! **How.** The first block that the pool lacks is made in place, as before, and
 //! starts the thread `vk-sparse-spare`, which keeps this many in stock. Each
-//! block taken asks for another. Near the budget none are made, and those in
-//! stock go back to the driver
+//! block taken asks for another. From [`SHORT_PERMILLE`] of the budget on none
+//! are made, and those in stock go back to the driver: by the thread, which looks
+//! every [`LOOK`] while it has any, or with the pool's own empty blocks
 //! ([`reclaim_and_take`](super::SparsePool::reclaim_and_take)).
 
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock, PoisonError};
 
 use ash::vk;
 
-use crate::mem::VramPressure;
+/// The card's fill, per mille of its budget, from which none are kept.
+const SHORT_PERMILLE: u64 = 850;
+const LOOK: std::time::Duration = std::time::Duration::from_millis(500);
+
+fn short(fill: Option<u64>) -> bool {
+    fill.is_some_and(|f| f >= SHORT_PERMILLE)
+}
+
+/// Whether the card is too full to keep blocks that nothing uses.
+pub(super) fn short_now() -> bool {
+    short(crate::mem::last_device_fill_permille())
+}
 
 /// The stock. None in tests: a thread that is still making one as the process
 /// ends would crash it.
@@ -35,7 +47,7 @@ fn target() -> usize {
 fn parse(v: Option<&str>) -> usize {
     match v.map(str::trim) {
         Some("off") => 0,
-        v => v.and_then(|v| v.parse().ok()).unwrap_or(8).min(64),
+        v => v.and_then(|v| v.parse().ok()).unwrap_or(4).min(64),
     }
 }
 
@@ -57,19 +69,39 @@ impl Shared {
         self.stock.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// The thread: makes blocks up to `target` whenever some are wanted.
-    fn run(&self, target: usize, make: impl Fn() -> Option<vk::DeviceMemory>) {
+    /// The thread: makes blocks up to `target` whenever some are wanted, and
+    /// gives all to `free` once the card is `short`.
+    fn run(
+        &self,
+        target: usize,
+        short: impl Fn() -> bool,
+        make: impl Fn() -> Option<vk::DeviceMemory>,
+        free: impl Fn(vk::DeviceMemory),
+    ) {
         let mut s = self.lock();
         while !s.stop {
+            if short() {
+                s.want = false;
+                if !s.blocks.is_empty() {
+                    let all = std::mem::take(&mut s.blocks);
+                    drop(s);
+                    all.into_iter().for_each(&free);
+                    s = self.lock();
+                    continue;
+                }
+            }
             if !s.want || s.blocks.len() >= target {
                 s.want = false;
-                s = self.wake.wait(s).unwrap_or_else(PoisonError::into_inner);
+                s = if s.blocks.is_empty() {
+                    self.wake.wait(s).unwrap_or_else(PoisonError::into_inner)
+                } else {
+                    let w = self.wake.wait_timeout(s, LOOK);
+                    w.unwrap_or_else(PoisonError::into_inner).0
+                };
                 continue;
             }
             drop(s);
-            let made = (crate::mem::vram_pressure() < VramPressure::High)
-                .then(&make)
-                .flatten();
+            let made = make();
             s = self.lock();
             match made {
                 Some(m) => s.blocks.push(m),
@@ -78,6 +110,14 @@ impl Shared {
             }
         }
     }
+}
+
+/// Gives a block that nothing was ever bound to back to the driver.
+fn free_block(device: &ash::Device, m: vk::DeviceMemory) {
+    crate::vram::mem_freed(m);
+    crate::vram::freed(crate::vram::Site::Sparse, super::block_bytes());
+    // SAFETY: made by `new_block_memory`, never bound, and in no one's hands.
+    unsafe { device.free_memory(m, None) };
 }
 
 struct Maker {
@@ -98,23 +138,28 @@ impl Spares {
         if target() == 0 {
             return;
         }
-        let device = device.clone();
-        self.want_with(target(), move || {
-            super::new_block_memory(&device, memory_type).ok()
-        });
+        let (device, its) = (device.clone(), device.clone());
+        self.want_with(
+            target(),
+            short_now,
+            move || super::new_block_memory(&device, memory_type).ok(),
+            move |m| free_block(&its, m),
+        );
     }
 
     fn want_with(
         &mut self,
         target: usize,
+        short: impl Fn() -> bool + Send + 'static,
         make: impl Fn() -> Option<vk::DeviceMemory> + Send + 'static,
+        free: impl Fn(vk::DeviceMemory) + Send + 'static,
     ) {
         if self.0.is_none() {
             let shared = Arc::<Shared>::default();
             let its = shared.clone();
             self.0 = std::thread::Builder::new()
                 .name("vk-sparse-spare".into())
-                .spawn(move || its.run(target, make))
+                .spawn(move || its.run(target, short, make, free))
                 .ok()
                 .map(|thread| Maker { shared, thread });
         }
@@ -156,8 +201,9 @@ mod tests {
 
     #[test]
     fn vk_cpu_sparse_spares_values() {
-        assert_eq!(parse(None), 8);
-        assert_eq!(parse(Some("x")), 8);
+        assert_eq!(parse(None), 4);
+        assert_eq!(parse(Some("x")), 4);
+        assert!(!short(None) && !short(Some(849)) && short(Some(850)));
         assert_eq!(parse(Some("0")), 0);
         assert_eq!(parse(Some("off")), 0);
         assert_eq!(parse(Some(" 3 ")), 3);
@@ -172,13 +218,13 @@ mod tests {
         let made = Arc::new(AtomicU64::new(0));
         let (its, n) = (shared.clone(), made.clone());
         let thread = std::thread::spawn(move || {
-            its.run(4, || {
+            let make = || {
                 let i = n.fetch_add(1, Relaxed) + 1;
                 (i != 3).then(|| vk::DeviceMemory::from_raw(i))
-            });
+            };
+            its.run(4, || false, make, |_| unreachable!("the card has room"));
         });
         let spares = Spares(Some(Maker { shared, thread }));
-        // (With another test holding the card at its budget nothing is made.)
         let end = std::time::Instant::now() + std::time::Duration::from_secs(10);
         while made.load(Relaxed) < 3 && std::time::Instant::now() < end {
             spares.0.as_ref().unwrap().shared.wake.notify_one();
@@ -195,6 +241,47 @@ mod tests {
         assert!(Spares::default().close().is_empty());
     }
 
+    #[test]
+    fn vk_cpu_sparse_spares_go_back_once_the_card_is_short() {
+        use std::sync::atomic::AtomicBool;
+        let is_short = Arc::new(AtomicBool::new(false));
+        let (made, freed) = (Arc::new(AtomicU64::new(0)), Arc::new(AtomicU64::new(0)));
+        let mut s = Spares::default();
+        let (a, b, c) = (is_short.clone(), made.clone(), freed.clone());
+        let ask = |s: &mut Spares| {
+            let (a, b, c) = (a.clone(), b.clone(), c.clone());
+            s.want_with(
+                2,
+                move || a.load(Relaxed),
+                move || Some(vk::DeviceMemory::from_raw(b.fetch_add(1, Relaxed) + 1)),
+                move |_| {
+                    c.fetch_add(1, Relaxed);
+                },
+            )
+        };
+        let until = |n: &AtomicU64, want: u64| {
+            let end = std::time::Instant::now() + std::time::Duration::from_secs(10);
+            while n.load(Relaxed) < want && std::time::Instant::now() < end {
+                std::thread::yield_now();
+            }
+            assert_eq!(n.load(Relaxed), want);
+        };
+        ask(&mut s);
+        until(&made, 2);
+        // Nobody asks for one or gives one back: the thread sees it.
+        is_short.store(true, Relaxed);
+        until(&freed, 2);
+        // Wanted while the card is short: none.
+        ask(&mut s);
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        assert!(s.take().is_none());
+        assert_eq!(made.load(Relaxed), 2);
+        is_short.store(false, Relaxed);
+        ask(&mut s);
+        until(&made, 4);
+        assert_eq!(s.close().len(), 2);
+    }
+
     /// On the card: the thread's blocks are real, are all handed back, and the
     /// thread is gone by the time the device could be.
     #[test]
@@ -205,11 +292,15 @@ mod tests {
         let local = vk::MemoryPropertyFlags::DEVICE_LOCAL;
         let ty = k.dev.memory_type(!0, local).expect("card memory");
         let mut s = Spares::default();
-        let device = k.dev.device.clone();
-        s.want_with(2, move || super::super::new_block_memory(&device, ty).ok());
+        let (device, its) = (k.dev.device.clone(), k.dev.device.clone());
+        s.want_with(
+            2,
+            || false,
+            move || super::super::new_block_memory(&device, ty).ok(),
+            move |m| free_block(&its, m),
+        );
         let mut got = Vec::new();
         let end = std::time::Instant::now() + std::time::Duration::from_secs(10);
-        // (Near the budget none are made: another test may say it is.)
         while got.len() < 3 && std::time::Instant::now() < end {
             got.extend(s.take());
             s.0.as_ref().unwrap().shared.lock().want = true;
@@ -220,10 +311,7 @@ mod tests {
         got.extend(s.close());
         assert!(got.len() >= 3, "{} made", got.len());
         for m in got {
-            crate::vram::mem_freed(m);
-            crate::vram::freed(crate::vram::Site::Sparse, super::super::block_bytes());
-            // SAFETY: made above, never bound.
-            unsafe { k.dev.device.free_memory(m, None) };
+            free_block(&k.dev.device, m);
         }
         k.vvl_check().unwrap();
     }

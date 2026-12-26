@@ -4,8 +4,8 @@ use victory_mem::{Backing, Bind, PAGE, Range};
 use super::super::tests::cpu_pool;
 use super::super::{BindWhat, POOL_BASE, POOL_SIZE, SparsePool};
 use super::{
-    Change, DRAIN_MIN, DRAIN_RUNS, FULL_RUNS, HOLD_FRAMES, Hold, Lanes, QUIET_FRAMES, hold_cap,
-    sparse_hold_on,
+    Change, DRAIN_MIN, DRAIN_RUNS, DRY_MIN, FULL_RUNS, HOLD_FRAMES, Hold, IDLE_FRAMES, Lanes,
+    QUIET_FRAMES, hold_cap, parse_batch, sparse_hold_on,
 };
 use crate::mem::release::TransferSlot;
 
@@ -29,6 +29,7 @@ fn pool(n: u32) -> SparsePool {
     let mut p = cpu_pool();
     p.hold = Hold::new(true);
     p.hold.split = true;
+    p.hold.batch = 0;
     let binds: Vec<Bind> = (0..n).map(|i| to(u64::from(i), Some(bk(i)))).collect();
     p.bind_release(&binds, &[], &[], &|_| false, 0);
     let (what, wait) = flush(&mut p, 1, [0, 0]).expect("fresh binds");
@@ -58,7 +59,7 @@ fn flush(p: &mut SparsePool, value: u64, readers: [u64; 2]) -> Option<(BindWhat,
         return None;
     }
     let done = p.hold.lanes.done;
-    let w = p.remap_waits(readers, done, false, &|_, _| 0);
+    let w = p.remap_waits(readers, done, None, &|_, _| 0);
     let null = vk::Semaphore::null();
     let slot = TransferSlot {
         queue: vk::Queue::null(),
@@ -203,6 +204,7 @@ fn vk_cpu_an_unmap_freezes_the_readers_of_a_page() {
         return;
     }
     let mut p = pool(4);
+    p.set_exact_wait(false);
     p.note_handed([7, 5]);
     p.stamp_weak(0, 5, 0, 4 * PAGE);
     // 0: unmapped. 1: unmapped while pinned. 2: unmapped, named strongly
@@ -233,7 +235,7 @@ fn vk_cpu_an_unmap_freezes_the_readers_of_a_page() {
         p.bind_release(&[to(page, Some(bk(20 + page as u32)))], &[], &[], NO_PIN, 3);
         p.prune();
         assert_eq!(p.remap_pinned(all_pinned), page == 3, "page {page}");
-        let w = p.remap_waits([20, 9], [0, 0], false, &|_, _| 0);
+        let w = p.remap_waits([20, 9], [0, 0], None, &|_, _| 0);
         assert_eq!(w.wait, want, "page {page}");
         assert!(p.hold.frozen.contains_key(&(page * PAGE)) == (page != 3));
         flush(&mut p, value, [20, 9]);
@@ -404,4 +406,195 @@ fn vk_cpu_drains_grow_with_what_is_held() {
     let mut p = scattered(5 * cap);
     p.bind_release(&[], &[], &[], NO_PIN, 2);
     assert_eq!(drain(&mut p, 2, true).len(), FULL_RUNS, "never all at once");
+}
+
+fn mapped(page: u64) -> Change {
+    Change {
+        va: va(page),
+        mapped: true,
+        pinned: false,
+    }
+}
+
+#[test]
+fn vk_cpu_a_page_the_title_replaced_waits_for_strong_names_only() {
+    if !sparse_hold_on() {
+        return;
+    }
+    // A name of GiBs at graphics 9 and, on page 1, a list's own at 6 and one
+    // of compute's at 2. Page 2 is pinned, with 11 and 4 handed out.
+    let make = |exact: bool| {
+        let mut p = pool(5);
+        p.set_exact_wait(exact);
+        p.note_handed([11, 4]);
+        p.stamp_weak(0, 9, 0, POOL_SIZE);
+        p.stamp(0, 6, PAGE, 4);
+        p.stamp(1, 2, PAGE, 4);
+        p
+    };
+    let cases = [
+        // (page, changes, waits by exact names, by all)
+        (0, vec![unmap(0, false), mapped(0)], [0, 0], [9, 0]),
+        (1, vec![unmap(1, false), mapped(1)], [6, 2], [9, 2]),
+        (2, vec![unmap(2, true), mapped(2)], [0, 0], [11, 4]),
+        // Mapped over, with no unmap.
+        (3, vec![mapped(3)], [0, 0], [9, 0]),
+        // The title did nothing (a page the reclaim took, backed again).
+        (4, vec![], [9, 0], [9, 0]),
+    ];
+    for (page, changes, exact, all) in cases {
+        for (on, want) in [(true, exact), (false, all)] {
+            let mut p = make(on);
+            let new = [to(page, Some(bk(20)))];
+            p.bind_release(&new, &changes, &[], NO_PIN, 1);
+            let what = if want == [0, 0] {
+                BindWhat::Remap
+            } else {
+                BindWhat::RemapWaits
+            };
+            assert_eq!(flush(&mut p, 2, [11, 4]), Some((what, want)), "page {page}");
+        }
+    }
+    // Together: the page with a strong reader holds the batch, no longer.
+    let mut p = make(true);
+    let both = [to(0, Some(bk(20))), to(1, Some(bk(21)))];
+    p.bind_release(&both, &[unmap(0, false), unmap(1, false)], &[], NO_PIN, 1);
+    let got = flush(&mut p, 2, [11, 4]);
+    assert_eq!(got, Some((BindWhat::RemapWaits, [6, 2])));
+}
+
+#[test]
+fn vk_cpu_a_page_that_we_took_waits_for_every_name() {
+    if !sparse_hold_on() {
+        return;
+    }
+    // The title maps the same page again as the reclaim takes its backing.
+    let mut p = pool(2);
+    p.set_exact_wait(true);
+    p.stamp_weak(0, 9, 0, POOL_SIZE);
+    p.note_taken([bk(0)].into_iter());
+    p.bind_release(&[to(0, None)], &[mapped(0)], &[], NO_PIN, 1);
+    assert_eq!(flush(&mut p, 2, [9, 0]), None, "held");
+    // Nothing of this release's, but the next one's backing.
+    p.note_taken([].into_iter());
+    p.bind_release(&[to(0, Some(bk(20)))], &[], &[], NO_PIN, 2);
+    let got = flush(&mut p, 2, [9, 0]);
+    assert_eq!(got, Some((BindWhat::RemapWaits, [9, 0])));
+    // Held by us, then unmapped by the title: its readers are done.
+    p.note_taken([bk(1)].into_iter());
+    p.bind_release(&[to(1, None)], &[], &[], NO_PIN, 3);
+    assert_eq!(flush(&mut p, 3, [9, 0]), None, "held");
+    p.note_taken([].into_iter());
+    let new = [to(1, Some(bk(21)))];
+    p.bind_release(&new, &[unmap(1, false)], &[], NO_PIN, 4);
+    let got = flush(&mut p, 3, [9, 0]);
+    assert_eq!(got, Some((BindWhat::Remap, [0, 0])));
+}
+
+/// Frame `f` of a pool with `free` pages in its list, `freed` let go.
+fn frame(p: &mut SparsePool, f: u32, free: usize, freed: &[u64]) {
+    p.free_count = free;
+    let zero: Vec<Bind> = freed.iter().map(|&i| to(i, None)).collect();
+    p.bind_release(&zero, &[], &[], NO_PIN, f);
+    assert_eq!(flush(p, 1000, [0, 0]), None);
+    let back = freed.iter().map(|&i| bk(i as u32)).collect();
+    assert_eq!(p.settle_free(back), []);
+}
+
+#[test]
+fn vk_cpu_a_batched_drain_waits_until_it_is_worth_a_flush() {
+    if !sparse_hold_on() {
+        return;
+    }
+    assert_eq!(parse_batch(None), 512);
+    assert_eq!(parse_batch(Some("0")), 0);
+    assert_eq!(parse_batch(Some("off")), 0);
+    assert_eq!(parse_batch(Some(" 48 ")), 768);
+    // (128: the same at any memory pressure another test sets.)
+    const PLENTY: usize = 1 << 20;
+    let make = || {
+        let mut p = pool(1200);
+        p.set_hold_batch(128);
+        p
+    };
+    let list = |r: std::ops::Range<u64>| r.collect::<Vec<u64>>();
+    // Few freed pages: not for long, then all of them.
+    let mut p = make();
+    frame(&mut p, 1, PLENTY, &list(0..100));
+    for f in [2, 1 + HOLD_FRAMES, IDLE_FRAMES] {
+        frame(&mut p, f, PLENTY, &[]);
+        assert_eq!(drain(&mut p, 2, false), [], "frame {f}");
+    }
+    frame(&mut p, 1 + IDLE_FRAMES, PLENTY, &[]);
+    assert_eq!(drain(&mut p, 2, false).len(), 100);
+    // Enough of them: behind a release with no bind of its own, or any soon.
+    let mut p = make();
+    frame(&mut p, 1, PLENTY, &list(0..128));
+    assert_eq!(drain(&mut p, 2, false), list(0..128));
+    let mut p = make();
+    frame(&mut p, 1, PLENTY, &list(0..128));
+    assert_eq!(drain(&mut p, 2, true), []);
+    frame(&mut p, 1 + QUIET_FRAMES, PLENTY, &[]);
+    assert_eq!(drain(&mut p, 2, true).len(), 128);
+    // A list nearly dry: at once, but one at a time.
+    let mut p = make();
+    p.set_hold_batch(512);
+    frame(&mut p, 1, 0, &list(0..DRY_MIN as u64 - 1));
+    assert_eq!(drain(&mut p, 2, true), []);
+    frame(&mut p, 2, 0, &list(200..203));
+    assert_eq!(drain(&mut p, 2, true).len(), DRY_MIN + 2);
+    frame(&mut p, 3, 0, &list(300..310));
+    assert_eq!(drain(&mut p, 3, true), [], "one is on its way");
+    // Pages that free nothing stay behind, and the longest runs go first.
+    let mut p = make();
+    let zero: Vec<Bind> = (0..64).map(|i| to(i, None)).collect();
+    p.bind_release(&zero, &[], &[], NO_PIN, 1);
+    assert_eq!(flush(&mut p, 2, [0, 0]), None);
+    p.zero_span = 1 << 30;
+    let mut some: Vec<u64> = (0..FULL_RUNS as u64).map(|i| 100 + 2 * i).collect();
+    some.extend(700..732);
+    frame(&mut p, 2, PLENTY, &some);
+    let got = drain(&mut p, 2, false);
+    assert_eq!(got.len(), FULL_RUNS - 1 + 32);
+    assert_eq!((got[0], got.last()), (100, Some(&731)));
+}
+
+/// What freed pages cost the queue in a drive: 8 freed a frame, scattered, as
+/// each drain lands two frames later.
+#[test]
+fn vk_cpu_batched_drains_are_few_and_what_they_owe_is_bounded() {
+    if !sparse_hold_on() {
+        return;
+    }
+    const FRAMES: u32 = 2000;
+    let run = |batch: usize| {
+        let mut p = pool(8 * FRAMES * 2);
+        p.set_hold_batch(batch);
+        let (mut n, mut value, mut most, mut came) = (0, 1, 0, 0);
+        let mut sent = std::collections::VecDeque::new();
+        for f in 1..FRAMES {
+            while sent.front().is_some_and(|&(at, _)| at + 2 <= f) {
+                done(&mut p, 0, sent.pop_front().unwrap().1);
+            }
+            p.free_count = 1 << 20;
+            let at = |i: u32| u64::from((f * 8 + i) * 2);
+            let zero: Vec<Bind> = (0..8).map(|i| to(at(i), None)).collect();
+            p.bind_release(&zero, &[], &[], NO_PIN, f);
+            assert_eq!(flush(&mut p, value + 1, [0, 0]), None);
+            if !drain(&mut p, value + 1, f % 3 != 0).is_empty() {
+                value += 1;
+                n += 1;
+                sent.push_back((f, value));
+            }
+            let free = (0..8).map(|i| bk(at(i) as u32)).collect();
+            came += p.settle_free(free).len();
+            most = most.max(p.owed_bytes() / PAGE);
+        }
+        assert!(came as u64 + most >= u64::from(FRAMES - 1) * 8);
+        (n, most)
+    };
+    let (each, _) = run(0);
+    let (batched, most) = run(512);
+    assert!(batched * 3 <= each, "{batched} drains, {each} before");
+    assert!(most <= 1024, "{most} pages owed");
 }

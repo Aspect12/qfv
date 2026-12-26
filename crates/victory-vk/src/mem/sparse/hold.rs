@@ -24,9 +24,17 @@
 //! needs, and [`SparsePool::queue_held`] drains the rest behind it. The binds
 //! share one queue, which runs them in order: a drain still holds up the next
 //! needed bind while it runs. Hence few and short ones: at most one a frame,
-//! none while another is on its way, [`DRAIN_RUNS`] runs each, and only once
-//! the pages are [`HOLD_FRAMES`] old or half of [`hold_cap`]. Past the cap they
-//! are longer ([`FULL_RUNS`]), so what freed pages hold stays bounded.
+//! and none while another is on its way unless [`hold_cap`] is reached.
+//!
+//! **A drain waits until it is worth a flush** (`VICTORY_VK_SPARSE_HOLD_BATCH_MB`,
+//! 32; `=0`: once a page is [`HOLD_FRAMES`] old, [`DRAIN_RUNS`] runs). Run 2888
+//! sent 1,622 drains in 170 s, 5.8 ms each on the queue, and one needed bind in
+//! ten was behind one. All that a drain is for is the memory of freed pages, so
+//! that is what it is measured by: it goes once the held pages keep that much
+//! from the free list, once they keep some and the list is nearly dry, or after
+//! [`IDLE_FRAMES`]. It takes the runs that free the most first ([`FULL_RUNS`]).
+//! A page that waits longer is also likelier to be mapped again, and then costs
+//! no zero bind at all.
 //!
 //! Until it lands the card shows the old bytes at the address, so a backing
 //! that was freed meanwhile stays out of the free list
@@ -43,6 +51,21 @@
 //! batch: a drain. The title must be done with a page when it unmaps it (as
 //! under D3D12), so the stamp is frozen there: later weak names and pins of
 //! the address say nothing about the old bytes. A strong name still counts.
+//!
+//! **Nor do the weak names and pins before the unmap**
+//! (`VICTORY_VK_SPARSE_REMAP_EXACT_WAIT`, on; `=0` off). A page unmapped and
+//! mapped again within a few frames still had the newest batch in its frozen
+//! stamp, from a view that names GiBs or from a descriptor that some list might
+//! use: 1,319 binds of run 2888 waited 9.6 ms each. By the rule above nothing
+//! reads the page through those any more, so a page that the *title* took away
+//! or replaced ([`Readers::gone`]) waits only for work that names it strongly
+//! ([`SparsePool::exact`]: lists' own ranges and the releases' copies). A page
+//! that only we took (the reclaim, the texture bypass, packing) is still the
+//! title's to read: its remap waits for every reader, as before.
+//!
+//! What the old backing holds is safe either way: it is freed at the epoch of
+//! the release that unbinds it, or a later one, which covers every value handed
+//! to both queues by then, weak readers included. No one can write to it before.
 
 use std::collections::BTreeMap;
 use std::sync::OnceLock;
@@ -63,6 +86,13 @@ const DRAIN_RUNS: usize = 128;
 /// The same past [`hold_cap`]: 2.6 ms, one a frame. There is no point at which
 /// all go at once: runs 2885 and 2886 held some 75 pages a frame.
 const FULL_RUNS: usize = 256;
+/// With a batch size: held pages that free nothing, or too little, go after
+/// this many frames, and such drains are [`IDLE_GAP`] frames apart.
+const IDLE_FRAMES: u32 = 240;
+const IDLE_GAP: u32 = 30;
+/// Freed pages held (8 MiB) that are worth a drain when the free list is
+/// nearly dry.
+const DRY_MIN: usize = 128;
 /// The grain of [`Hold::near`].
 const NEAR: u64 = 4 << 20;
 /// A drain of fewer pages waits until they are old.
@@ -101,6 +131,32 @@ fn hold_split_on() -> bool {
     *ON.get_or_init(|| on_unless_off("VICTORY_VK_SPARSE_HOLD_SPLIT"))
 }
 
+/// `VICTORY_VK_SPARSE_REMAP_EXACT_WAIT` (module notes). Needs the unmap stamps.
+pub fn remap_exact_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| on_unless_off("VICTORY_VK_SPARSE_REMAP_EXACT_WAIT") && unmap_stamp_on())
+}
+
+/// `VICTORY_VK_SPARSE_HOLD_BATCH_MB` in pages (module notes).
+fn hold_batch() -> usize {
+    static N: OnceLock<usize> = OnceLock::new();
+    *N.get_or_init(|| {
+        parse_batch(
+            std::env::var("VICTORY_VK_SPARSE_HOLD_BATCH_MB")
+                .ok()
+                .as_deref(),
+        )
+    })
+}
+
+fn parse_batch(v: Option<&str>) -> usize {
+    let mb = match v.map(str::trim) {
+        Some("off") => 0,
+        v => v.and_then(|v| v.parse::<usize>().ok()).unwrap_or(32),
+    };
+    mb.min(1024) * ((1 << 20) / PAGE as usize)
+}
+
 /// The pages held before the ones whose readers are done go out alone at
 /// once: 64 MiB, 16 MiB on a card near its budget. Without the split all go
 /// at twice this, with their waits.
@@ -134,6 +190,17 @@ pub struct Change {
     pub pinned: bool,
 }
 
+/// Who may still read what the card shows at a page: `[graphics, compute]`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) struct Readers {
+    /// By any name, a weak one and a pin included.
+    pub all: [u64; 2],
+    /// By a strong name, or a copy of ours.
+    pub exact: [u64; 2],
+    /// The title unmapped the page or mapped another there.
+    pub gone: bool,
+}
+
 struct Held {
     /// What the card shows there.
     was: Backing,
@@ -153,6 +220,15 @@ pub(super) struct Hold {
     on: bool,
     /// Held binds never share a needed flush (`hold_split_on`).
     split: bool,
+    /// `remap_exact_on`.
+    pub(super) exact_wait: bool,
+    /// `hold_batch`, and the frame of the last drain.
+    batch: usize,
+    drained: u32,
+    /// The first frame in which a drain was due, until it goes.
+    due: Option<u32>,
+    /// Backings that this release took from pages the title still has.
+    taken: FxHashSet<Backing>,
     /// The release's frame, and the last one that looked for a drain.
     frame: u32,
     looked: Option<u32>,
@@ -164,9 +240,9 @@ pub(super) struct Hold {
     /// where the backing under a held page went (`sparse::SRC_TITLE`..).
     fresh: Vec<(u64, Backing)>,
     srcs: PageMap<usize>,
-    /// The readers of a page that the title can no longer reach: `[graphics,
-    /// compute]`, by pool offset. For pages with real backing on the card.
-    pub(super) frozen: BTreeMap<u64, [u64; 2]>,
+    /// The readers of a page that the title can no longer reach, by pool
+    /// offset. For pages with real backing on the card.
+    pub(super) frozen: BTreeMap<u64, Readers>,
     /// The zero binds held, by pool offset.
     held: BTreeMap<u64, Held>,
     /// How many of them are in each [`NEAR`] bytes of the pool: a release asks
@@ -202,10 +278,11 @@ fn stat(i: usize, n: u64) {
 pub fn take_hold_report() -> String {
     let s: [u64; 13] = std::array::from_fn(|i| STATS[i].swap(0, Relaxed));
     format!(
-        "hold={} split={} unmap_stamp={} held={} taken_back={} rode={} alone={}/{} not_held={} \
+        "hold={} split={} batch={} unmap_stamp={} held={} taken_back={} rode={} alone={}/{} not_held={} \
          frozen={} frozen_saved={} item_waits={} held_peak={} owed_peak={} named={} runs_max={}",
         sparse_hold_on(),
         hold_split_on(),
+        hold_batch(),
         unmap_stamp_on(),
         s[0],
         s[1],
@@ -278,6 +355,8 @@ impl Hold {
         Hold {
             on,
             split: hold_split_on(),
+            exact_wait: remap_exact_on(),
+            batch: hold_batch(),
             ..Hold::default()
         }
     }
@@ -308,7 +387,7 @@ impl Hold {
     }
 
     fn ready(&self, off: u64) -> bool {
-        let s = self.frozen.get(&off).copied().unwrap_or([u64::MAX; 2]);
+        let s = self.frozen.get(&off).map_or([u64::MAX; 2], |r| r.all);
         s[0] <= self.lanes.done[0]
             && s[1] <= self.lanes.done[1]
             // (A bind that waits for a copy-back holds up those behind it.)
@@ -319,7 +398,12 @@ impl Hold {
     /// addresses from the cursor on, and their runs. `busy`: this release has
     /// sent a bind of its own. `span`: the zero page's size, past which a run
     /// ends.
-    fn drain(&mut self, busy: bool, span: u64) -> (Vec<u64>, usize) {
+    ///
+    /// `free`: the pages in the pool's free list.
+    fn drain(&mut self, busy: bool, span: u64, free: usize) -> (Vec<u64>, usize) {
+        if self.batch > 0 {
+            return self.batch_drain(busy, span, free);
+        }
         let n = self.held.len();
         let frame = self.frame;
         let looked = |f: u32| frame.wrapping_sub(f) as i32 <= 0;
@@ -357,36 +441,122 @@ impl Hold {
             // Too few to be worth a flush yet.
             go.clear();
         }
-        // The next look asks for the age of what is left.
-        let left = self.held.iter().filter(|(off, _)| {
-            // (`go` goes up but for one step down, at the cursor.)
-            let cut = go.partition_point(|&g| g >= from);
-            go[..cut].binary_search(off).is_err() && go[cut..].binary_search(off).is_err()
-        });
-        self.oldest = left
-            .map(|(_, h)| h.since)
-            .min_by_key(|&s| s.wrapping_sub(frame) as i32)
-            .unwrap_or(frame);
+        self.oldest = self.oldest_but(&go);
         if let Some(&last) = go.last() {
             self.cursor = last + PAGE;
         }
         (go, runs)
     }
+
+    /// Since when the oldest held page but those of `go` is held: what the next
+    /// look asks.
+    fn oldest_but(&self, go: &[u64]) -> u32 {
+        let go: super::PageSet = go.iter().copied().collect();
+        let left = self.held.iter().filter(|(off, _)| !go.contains(off));
+        left.map(|(_, h)| h.since)
+            .min_by_key(|&s| s.wrapping_sub(self.frame) as i32)
+            .unwrap_or(self.frame)
+    }
+
+    /// How many freed pages (`owed`) make a drain worth its flush.
+    fn worth(&self) -> usize {
+        self.batch
+            .min(hold_cap(crate::mem::vram_pressure()) / 2)
+            .max(1)
+    }
+
+    /// [`drain`](Self::drain) with `VICTORY_VK_SPARSE_HOLD_BATCH_MB`.
+    fn batch_drain(&mut self, busy: bool, span: u64, free: usize) -> (Vec<u64>, usize) {
+        let (n, frame) = (self.held.len(), self.frame);
+        let since = |f: u32| frame.wrapping_sub(f) as i32;
+        if !self.split || n == 0 || self.looked.is_some_and(|f| since(f) <= 0) {
+            return (Vec::new(), 0);
+        }
+        let cap = hold_cap(crate::mem::vram_pressure());
+        let owed = self.owed.len();
+        // (`owed` also counts what is on its way: those drains end first.)
+        let full = owed >= cap || n >= 4 * cap;
+        let dry = owed >= DRY_MIN && free < super::free_cushion_pages() / 4;
+        let idle =
+            since(self.oldest) >= IDLE_FRAMES as i32 && since(self.drained) >= IDLE_GAP as i32;
+        if !(full || dry || idle || owed >= self.worth()) {
+            self.due = None;
+            return (Vec::new(), 0);
+        }
+        if !full {
+            if !self.flights.is_empty() {
+                return (Vec::new(), 0);
+            }
+            let due = *self.due.get_or_insert(frame);
+            if busy && !dry && since(due) < QUIET_FRAMES as i32 {
+                return (Vec::new(), 0);
+            }
+        }
+        self.looked = Some(frame);
+        // The runs of the held pages whose readers are done: the first page,
+        // the pages, and how many free their backing.
+        let backs: FxHashSet<Backing> = self.owed.iter().copied().collect();
+        let mut runs: Vec<(u64, u64, usize)> = Vec::new();
+        for (&off, h) in &self.held {
+            if !self.ready(off) {
+                continue;
+            }
+            let frees = usize::from(backs.contains(&h.was));
+            match runs.last_mut() {
+                Some(r) if r.0 + r.1 * PAGE == off && off % span != 0 => {
+                    r.1 += 1;
+                    r.2 += frees;
+                }
+                _ => runs.push((off, 1, frees)),
+            }
+        }
+        if !idle && n < 4 * cap {
+            // The rest costs a bind and frees nothing: it may be mapped again.
+            runs.retain(|r| r.2 > 0);
+        }
+        runs.sort_by_key(|r| std::cmp::Reverse((r.2, r.1)));
+        runs.truncate(FULL_RUNS);
+        let frees: usize = runs.iter().map(|r| r.2).sum();
+        if frees < DRAIN_MIN && !idle && n < 4 * cap {
+            // Too few to be worth a flush yet: the others are read still.
+            return (Vec::new(), 0);
+        }
+        let go: Vec<u64> = (runs.iter())
+            .flat_map(|r| (0..r.1).map(move |i| r.0 + i * PAGE))
+            .collect();
+        (self.drained, self.due) = (frame, None);
+        self.oldest = self.oldest_but(&go);
+        (go, runs.len())
+    }
 }
 
 impl SparsePool {
-    /// Turns the hold on or off (tests: the pool is shared). Nothing may be
-    /// held or in flight.
+    /// Turns the hold on or off (tests: the pool is shared), with drains as
+    /// soon as pages are old ([`set_hold_batch`](Self::set_hold_batch)).
+    /// Nothing may be held or in flight.
     #[cfg(test)]
     pub(crate) fn set_hold(&mut self, on: bool) {
         assert!(self.hold.held.is_empty(), "binds are held");
         self.hold = Hold::new(on);
+        self.hold.batch = 0;
     }
 
     /// As `VICTORY_VK_SPARSE_HOLD_SPLIT` (tests of either way).
     #[cfg(test)]
     pub(crate) fn set_hold_split(&mut self, on: bool) {
         self.hold.split = on;
+    }
+
+    /// As `VICTORY_VK_SPARSE_HOLD_BATCH_MB`, in pages (tests).
+    #[cfg(test)]
+    pub(crate) fn set_hold_batch(&mut self, pages: usize) {
+        self.hold.batch = pages;
+    }
+
+    /// As `VICTORY_VK_SPARSE_REMAP_EXACT_WAIT` (tests of either way).
+    #[cfg(test)]
+    pub(crate) fn set_exact_wait(&mut self, on: bool) {
+        self.hold.exact_wait = on;
     }
 
     /// Forgets what is held (tests, at their end: the pool is shared, and
@@ -423,6 +593,25 @@ impl SparsePool {
         self.hold.copied.insert(off / PAGE * PAGE, u64::MAX);
     }
 
+    /// The backings that this release took from pages the title still has where
+    /// they were (the reclaim, the bypass, packing), before its
+    /// [`bind_release`](Self::bind_release): a page that loses one of these was
+    /// not replaced by the title, though it mapped there as well.
+    pub fn note_taken(&mut self, backings: impl Iterator<Item = Backing>) {
+        self.hold.taken.clear();
+        self.hold.taken.extend(backings);
+    }
+
+    /// The live stamps of the page at `off`.
+    fn live_readers(&self, off: u64) -> Readers {
+        let page = (off / PAGE) as usize;
+        Readers {
+            all: self.stamps.get(page),
+            exact: self.exact.get(page),
+            gone: false,
+        }
+    }
+
     /// Queues a release's `binds` ([`bind`](Self::bind)), and decides which
     /// zero binds wait for later and which held ones go with this release.
     /// Before any copy target is chosen: what is held now stays so until the
@@ -442,26 +631,37 @@ impl SparsePool {
     ) {
         let off_of = |va: u64| va.checked_sub(POOL_BASE).filter(|&o| o < POOL_SIZE);
         for c in changes.iter().filter(|c| !c.mapped) {
-            if let Some(off) = off_of(c.va)
-                && self.bound.at.contains_key(&off)
-                && !self.hold.frozen.contains_key(&off)
-            {
-                let s = if c.pinned {
-                    self.hold.handed
-                } else {
-                    self.stamps.get((off / PAGE) as usize)
-                };
-                self.hold.frozen.insert(off, s);
+            let Some(off) = off_of(c.va) else { continue };
+            if let Some(r) = self.hold.frozen.get_mut(&off) {
+                // (Held since the reclaim took its bytes, say.)
+                r.gone = true;
+            } else if self.bound.at.contains_key(&off) {
+                let mut r = self.live_readers(off);
+                if c.pinned {
+                    r.all = self.hold.handed;
+                }
+                r.gone = true;
+                self.hold.frozen.insert(off, r);
             }
         }
         // (Which zero binds are queued at all is decided below.)
         self.bind_all(binds, self.hold.on);
-        // Mapped again with the backing the card has there: reachable again.
         for c in changes.iter().filter(|c| c.mapped) {
-            if let Some(off) = off_of(c.va)
-                && !self.hold.held.contains_key(&off)
-                && !self.changes_page(off)
-            {
+            let Some(off) = off_of(c.va) else { continue };
+            let was = self.queue.before.get(&off).copied().flatten();
+            if self.changes_page(off) {
+                // Another page mapped over it, with no unmap between.
+                if let Some(was) = was
+                    && !self.hold.taken.contains(&was)
+                {
+                    let mut r = self.live_readers(off);
+                    if c.pinned {
+                        r.all = self.hold.handed;
+                    }
+                    self.hold.frozen.entry(off).or_insert(r).gone = true;
+                }
+            } else if !self.hold.held.contains_key(&off) {
+                // The backing that the card has there: reachable again.
                 self.hold.frozen.remove(&off);
             }
         }
@@ -494,8 +694,8 @@ impl SparsePool {
                 continue;
             }
             self.queue.before.remove(&off);
-            let s = self.stamps.get((off / PAGE) as usize);
-            self.hold.frozen.entry(off).or_insert(s);
+            let r = self.live_readers(off);
+            self.hold.frozen.entry(off).or_insert(r);
             self.hold.put(off, was, frame);
             self.hold.fresh.push((off, was));
             stat(0, 1);
@@ -595,7 +795,7 @@ impl SparsePool {
         if !self.queue.is_empty() || !self.queue.before.is_empty() {
             return false;
         }
-        let (go, runs) = self.hold.drain(busy, self.zero_span);
+        let (go, runs) = self.hold.drain(busy, self.zero_span, self.free_count);
         if go.is_empty() {
             return false;
         }
@@ -669,12 +869,12 @@ impl SparsePool {
     }
 
     /// The readers of a remapped page: its frozen stamp, else its live one.
-    pub(super) fn readers_of(&self, off: u64) -> [u64; 2] {
-        let live = self.stamps.get((off / PAGE) as usize);
+    pub(super) fn readers_of(&self, off: u64) -> Readers {
+        let live = self.live_readers(off);
         match self.hold.frozen.get(&off) {
             Some(&f) => {
                 stat(6, 1);
-                stat(7, u64::from(f != live));
+                stat(7, u64::from(f.all != live.all));
                 f
             }
             None => live,
@@ -718,10 +918,17 @@ impl SparsePool {
         ready
     }
 
-    /// Bytes in freed backings that wait for their address's bind: free soon,
-    /// so the budget's reclaim counts them as free.
+    /// Bytes in freed backings that wait for their address's bind.
     pub fn owed_bytes(&self) -> u64 {
         self.hold.owed.len() as u64 * PAGE
+    }
+
+    /// Those that are free soon, so the budget's reclaim counts them as free:
+    /// not the ones that a drain leaves until there are more.
+    pub fn owed_soon_bytes(&self) -> u64 {
+        let h = &self.hold;
+        let rest = if h.batch > 0 && h.split { h.worth() } else { 0 };
+        h.owed.len().saturating_sub(rest) as u64 * PAGE
     }
 }
 
