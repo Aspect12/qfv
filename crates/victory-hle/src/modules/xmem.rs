@@ -13,6 +13,7 @@ use std::ffi::c_void;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, LazyLock, Mutex, MutexGuard};
 
+use victory_gpu::title_timeline::{self, Title};
 use victory_mem::ceiling::{self, Ceiling};
 use windows_sys::Win32::Foundation::{
     CloseHandle, ERROR_COMMITMENT_LIMIT, HANDLE, INVALID_HANDLE_VALUE,
@@ -1053,7 +1054,7 @@ struct Section(
     std::sync::OnceLock<usize>,
     CommittedBits,
     /// Pages of the section committed by a title view's mapping (`map`),
-    /// with [`map_cuts`].
+    /// with [`map_cuts`], or by a write or read of ours ([`alias_cuts`]).
     CommittedBits,
     /// The vk memory engine's id of the section (`engine`; 0: never told it).
     std::sync::atomic::AtomicU32,
@@ -1089,10 +1090,25 @@ impl Section {
         if self.2.all_set(pages.clone()) {
             return true;
         }
+        // A title view's mapping committed them: the section's, so ours too
+        // ([`map_cuts`]). No call, and no wait for the lock.
+        if alias_cuts() && self.3.all_set(pages.clone()) {
+            super::dstorage::prof::add(
+                super::dstorage::prof::Phase::AliasCommitSkipped,
+                std::time::Duration::ZERO,
+                last - first,
+            );
+            self.2.set_range(pages);
+            return true;
+        }
         let _g = self.2.lock.lock().unwrap_or_else(|e| e.into_inner());
         if !self.2.all_set(pages.clone()) {
             if !commit(first, last - first) {
                 return false;
+            }
+            // And a title view that shows them later need not.
+            if alias_cuts() {
+                self.3.set_range(pages.clone());
             }
             self.2.set_range(pages);
         }
@@ -1271,6 +1287,23 @@ fn map_cuts() -> bool {
             on
         }
     }
+}
+
+/// `VICTORY_ALIAS_CUTS` (on; `=0` off; needs [`map_cuts`]): the same between
+/// the title's views and our own view of the section ([`Section::alias`]): what
+/// one has committed the other does not commit again. A release read each new
+/// page of the title's through our view, and committed it there first, a call
+/// a page on `vk-pipe-submit` under the process's address-space lock, although
+/// the mapping of the page had done it.
+///
+/// Our view is older than most of those commits. A page committed through one
+/// view is committed in every other, whenever that was made
+/// (`serial_a_section_page_stays_committed_whatever_its_views_do` commits
+/// through one of two views that are there already).
+fn alias_cuts() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    map_cuts()
+        && *ON.get_or_init(|| std::env::var("VICTORY_ALIAS_CUTS").map_or(true, |v| v.trim() != "0"))
 }
 
 /// `VICTORY_MAP_CUTS`: 0 not read yet, 1 off, 2 on (tests set it).
@@ -2232,6 +2265,7 @@ pub extern "system" fn XMemMapPhysicalPages(
         return std::ptr::null_mut();
     };
     let _up = ceiling::raise();
+    let _title = title_timeline::span(Title::XmemRemap);
     timed(Phase::MapPhysCall, bytes, || {
         map_physical_pages(address, n, pages)
     })
@@ -2305,6 +2339,7 @@ pub extern "system" fn XMemMapPhysicalPagesScatter(
     use super::dstorage::prof::{Phase, timed};
     // Once for the call, not twice a page.
     let _up = ceiling::raise();
+    let _title = title_timeline::span(Title::XmemRemap);
     timed(Phase::ScatterCall, n * PAGE, || {
         map_scatter(addresses, n, pages)
     })
@@ -2344,6 +2379,7 @@ fn map_scatter(addresses: *const *mut c_void, n: usize, pages: *const usize) -> 
 pub fn map_alias(to: u64, from: u64, len: u64) -> bool {
     use super::dstorage::prof::{Phase, timed};
     let _up = ceiling::raise();
+    let _title = title_timeline::span(Title::XmemRemap);
     timed(Phase::AliasCall, len as usize, || {
         map_alias_now(to, from, len)
     })
@@ -3601,6 +3637,82 @@ mod tests {
             assert_ne!(UnmapViewOfFile(c), 0);
             CloseHandle(section);
         }
+    }
+
+    /// A page that either the title's view or ours has committed counts as
+    /// committed for both, and no other page does.
+    #[test]
+    fn a_commit_counts_for_the_titles_views_and_ours() {
+        let bits = |p: usize| {
+            let slice = physical().pages.get(&p).cloned().unwrap();
+            let s = &slice.section;
+            (s.2.is_set(slice.index), s.3.is_set(slice.index))
+        };
+        let pages = allocate(4);
+        let at = XMemVirtualAlloc(
+            std::ptr::null_mut(),
+            4 * PAGE,
+            MEM_RESERVE | PAGES_64K,
+            0,
+            PAGE_READWRITE,
+        );
+        // Written through our view first, then mapped.
+        assert!(write_physical(&pages[..1], 0, &[7; 16]));
+        // (Unless another test has the switch elsewhere just now.)
+        if alias_cuts() {
+            assert_eq!(bits(pages[0]), (true, true));
+        }
+        assert_eq!(bits(pages[1]), (false, false));
+        assert_eq!(XMemMapPhysicalPages(at, 1, pages.as_ptr()), at);
+        // SAFETY: mapped read-write.
+        assert_eq!(unsafe { at.cast::<u8>().read() }, 7);
+        // Mapped first, then written through ours.
+        let two = at.wrapping_byte_add(PAGE);
+        assert_eq!(XMemMapPhysicalPages(two, 1, pages[1..].as_ptr()), two);
+        assert!(write_physical(&pages[1..2], PAGE - 16, &[9; 16]));
+        assert_eq!(bits(pages[1]), (true, true));
+        // SAFETY: as above.
+        unsafe {
+            assert_eq!(two.cast::<u8>().add(PAGE - 1).read(), 9);
+            assert_eq!(two.cast::<u8>().read(), 0);
+        }
+        assert_eq!(bits(pages[2]), (false, false));
+        assert_eq!(XMemMapPhysicalPages(at, 4, std::ptr::null()), at);
+        assert_eq!(XMemFreePhysicalPages(4, pages.as_ptr()), 1);
+    }
+
+    /// What a commit of ours costs of a page that a title view has committed,
+    /// against the look at its bit. On Windows only (wine commits a section
+    /// whole and makes no call): `--ignored --nocapture`, release build.
+    #[test]
+    #[ignore]
+    fn serial_alias_cuts_microbench() {
+        const N: usize = 512;
+        let pages = allocate(N);
+        let at = XMemVirtualAlloc(
+            std::ptr::null_mut(),
+            N * PAGE,
+            MEM_RESERVE | PAGES_64K,
+            0,
+            PAGE_READWRITE,
+        );
+        assert_eq!(XMemMapPhysicalPages(at, N, pages.as_ptr()), at);
+        let slices: Vec<Slice> = {
+            let physical = physical();
+            pages.iter().map(|p| physical.pages[p].clone()).collect()
+        };
+        let us = |f: &dyn Fn(&Slice, usize)| {
+            let t = std::time::Instant::now();
+            for s in &slices {
+                f(s, s.section.alias().unwrap());
+            }
+            t.elapsed().as_secs_f64() * 1e6 / N as f64
+        };
+        let cut = us(&|s, a| assert!(s.section.commit_in_alias(a, a + s.index * PAGE, PAGE)));
+        let call = us(&|s, a| assert!(commit(a + s.index * PAGE, PAGE)));
+        eprintln!("bench a page of our view: committed again {call:.2} us, by its bit {cut:.2} us");
+        assert_eq!(XMemMapPhysicalPages(at, N, std::ptr::null()), at);
+        assert_eq!(XMemFreePhysicalPages(N, pages.as_ptr()), 1);
     }
 
     /// Pages freed and allocated again are a new section's: committed anew.
