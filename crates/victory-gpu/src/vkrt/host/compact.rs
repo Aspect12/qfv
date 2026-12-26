@@ -126,32 +126,45 @@ impl VkRtManager {
     /// Drains a coalesced batch of queued static BLAS compaction candidates
     /// into `cb` via `vkCmdCopyAccelerationStructureKHR(COMPACT)`. The map
     /// takes the copies once the card has made them (`finish_moves`).
-    pub(super) fn drain_compact_batch(&self, cb: vk::CommandBuffer, keep: &RtKeep) {
+    /// `share`: at most so many. Whether it recorded any.
+    pub(super) fn drain_compact_batch(
+        &self,
+        cb: vk::CommandBuffer,
+        keep: &RtKeep,
+        share: Option<upkeep::Share>,
+    ) -> bool {
         const MIN_BATCH: usize = 24;
         const COMPACT_PER_OP: usize = 128;
         const MAX_DELAY_FRAMES: u64 = 15;
+        let share = share.unwrap_or(upkeep::Share {
+            copies: COMPACT_PER_OP,
+            bytes: u64::MAX,
+        });
         if !rt::compact_on() {
-            return;
+            return false;
         }
         let now = crate::frame::current();
         let mut cands = Vec::new();
         {
             let mut q = self.compact_queue.lock().unwrap_or_else(|e| e.into_inner());
             if q.is_empty() {
-                return;
+                return false;
             }
             let last = self.last_compact_frame.load(Ordering::Relaxed);
             if q.len() < MIN_BATCH && now.saturating_sub(last) < MAX_DELAY_FRAMES {
-                return;
+                return false;
             }
             self.last_compact_frame.store(now, Ordering::Relaxed);
-            while cands.len() < COMPACT_PER_OP {
+            // What a copy reads and writes is the compacted size.
+            let mut bytes = 0u64;
+            while cands.len() < share.copies && bytes < share.bytes {
                 let Some(c) = q.pop_front() else { break };
+                bytes += c.1;
                 cands.push(c);
             }
         }
         if cands.is_empty() {
-            return;
+            return false;
         }
         let mut live: Vec<(Candidate, u64)> = Vec::with_capacity(cands.len());
         {
@@ -165,7 +178,7 @@ impl VkRtManager {
             }
         }
         if live.is_empty() {
-            return;
+            return false;
         }
         let pairs: Vec<(&rt::Accel, u64)> = live
             .iter()
@@ -179,7 +192,7 @@ impl VkRtManager {
                 for (c, _) in live {
                     c.src.writes.release();
                 }
-                return;
+                return false;
             }
         };
         let mut moves = keep.moves.lock().unwrap_or_else(|e| e.into_inner());
@@ -192,5 +205,6 @@ impl VkRtManager {
                 compaction: true,
             });
         }
+        true
     }
 }

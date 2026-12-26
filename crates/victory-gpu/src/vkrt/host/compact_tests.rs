@@ -113,8 +113,15 @@ fn gpu_vk_a_blas_built_again_in_place_is_not_compacted_to_its_old_size() {
         .0
         .src
         .built_again();
-    // Any op compacts what is queued.
+    // Any op compacts what is queued, but not in the frame that built so much.
     drop(run(vec![request(va(N), flat)]));
+    for i in 0..N {
+        assert!(Arc::ptr_eq(&at(i), &before[i as usize]), "structure {i}");
+    }
+    // Still queued, and this op's own behind them.
+    assert_eq!(m.compact_queue.lock().unwrap().len() as u64, queued + 1);
+    crate::frame::pass_for_test(20);
+    drop(run(vec![request(va(N + 1), flat)]));
     for i in 0..2 {
         assert!(Arc::ptr_eq(&at(i), &before[i as usize]), "structure {i}");
     }

@@ -114,24 +114,27 @@ impl VkRtManager {
     /// The defrag (`VICTORY_VK_RT_DEFRAG`, on; `rt::defrag_on`): at the pace
     /// [`rt::defrag_pace`] sets, the BLASes of the slabs [`rt::defrag_plan`]
     /// names are cloned into fuller slabs. The map takes the clones once the
-    /// card has made them ([`Self::finish_moves`]).
-    pub(super) fn drain_defrag_batch(&self, cb: vk::CommandBuffer, keep: &RtKeep) {
-        if !rt::defrag_on() {
-            return;
-        }
+    /// card has made them ([`Self::finish_moves`]). `share`: at most so much.
+    /// Whether it recorded any.
+    pub(super) fn drain_defrag_batch(
+        &self,
+        cb: vk::CommandBuffer,
+        keep: &RtKeep,
+        share: Option<upkeep::Share>,
+    ) -> bool {
         let base = rt::defrag_base();
         let now = crate::frame::current();
-        let last = self.last_defrag_frame.load(Ordering::Relaxed);
-        if now.saturating_sub(last) < (base.every / rt::BURST).max(1) {
-            return;
+        if !self.defrag_due(now) {
+            return false;
         }
+        let last = self.last_defrag_frame.load(Ordering::Relaxed);
         let fills = rt::slab_fills(&self.b.dev);
         let (held, used) = fills
             .iter()
             .fold((0, 0), |(c, u), s| (c + s.cap, u + s.used));
         let pressure = victory_vk::mem::vram_pressure();
-        let Some(pace) = rt::defrag_pace(held, used, pressure, base) else {
-            return;
+        let Some(mut pace) = rt::defrag_pace(held, used, pressure, base) else {
+            return false;
         };
         if now.saturating_sub(last) < pace.every
             || self
@@ -139,7 +142,11 @@ impl VkRtManager {
                 .compare_exchange(last, now, Ordering::Relaxed, Ordering::Relaxed)
                 .is_err()
         {
-            return;
+            return false;
+        }
+        if let Some(share) = share {
+            pace.moves = pace.moves.min(share.copies);
+            pace.bytes = pace.bytes.min(share.bytes);
         }
         self.unpin_replaced(now);
         // What can move now, and how much of each slab that is.
@@ -162,7 +169,7 @@ impl VkRtManager {
             // Nothing to gain now: look again at the trickle's pace.
             self.last_defrag_frame
                 .store(now + base.every - pace.every, Ordering::Relaxed);
-            return;
+            return false;
         }
         // Slab by slab, so that a pass cut short empties whole ones.
         found.retain(|(_, slab, _)| victims.contains(slab));
@@ -200,9 +207,10 @@ impl VkRtManager {
                 for (_, src, _) in live {
                     src.writes.release();
                 }
-                return;
+                return false;
             }
         };
+        let any = dests.iter().any(Option::is_some);
         let mut moves = keep.moves.lock().unwrap_or_else(|e| e.into_inner());
         for ((va, src, stamp), dst) in live.into_iter().zip(dests) {
             match dst {
@@ -216,6 +224,14 @@ impl VkRtManager {
                 None => src.writes.release(),
             }
         }
+        any
+    }
+
+    /// Whether a defrag pass could run in frame `now` by its fastest pace.
+    pub(super) fn defrag_due(&self, now: u64) -> bool {
+        let last = self.last_defrag_frame.load(Ordering::Relaxed);
+        let least = (rt::defrag_base().every / rt::BURST).max(1);
+        rt::defrag_on() && now.saturating_sub(last) >= least
     }
 
     /// The kept remap table pins every BLAS it ever named since it was last
