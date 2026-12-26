@@ -2920,16 +2920,19 @@ impl MemRelease {
         }
         let engine = &self.engine;
         let named: Vec<Range> = lists.iter().flat_map(|l| l.named.iter().copied()).collect();
-        // The same for the pool's binds, which tell broad names apart.
-        let exact: Vec<Range> = (lists.iter())
-            .flat_map(|l| l.named_exact.as_ref().unwrap_or(&l.named).iter().copied())
-            .collect();
+        // The same for the pool's binds, which tell broad names apart (if a list
+        // has any).
+        let exact: Option<Vec<Range>> = lists.iter().any(|l| l.named_exact.is_some()).then(|| {
+            (lists.iter())
+                .flat_map(|l| l.named_exact.as_ref().unwrap_or(&l.named).iter().copied())
+                .collect()
+        });
         let weak: Vec<Range> = (lists.iter())
             .flat_map(|l| l.named_weak.iter().copied())
             .collect();
         let names = Names {
             all: &named,
-            exact: &exact,
+            exact: exact.as_deref().unwrap_or(&named),
             weak: &weak,
         };
         // Weak names first, as names: the take below guarantees only what

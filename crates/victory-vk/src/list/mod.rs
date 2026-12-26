@@ -3810,6 +3810,7 @@ impl Recorder {
     pub fn note_named_as(&mut self, r: victory_mem::Range, site: &'static str) {
         if crate::vram::named_sites_on() {
             crate::vram::note_named_site(r.start, r.end.saturating_sub(r.start), site);
+        crate::mem::sparse::strong::kinds::note(r, site);
         }
         self.note_named(r);
     }
@@ -3858,6 +3859,7 @@ impl Recorder {
         if crate::mem::copyback::verify_on() {
             crate::mem::copyback::note_write_site(r, site);
         }
+        crate::mem::sparse::strong::kinds::note(r, site);
         watch_write(r, site);
         self.note_gpu_write(r);
     }
