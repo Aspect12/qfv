@@ -369,6 +369,8 @@ pub fn attach(backend: &'static victory_vk::backend::Backend) {
     victory_vk::submit::set_ring_prefetch_hook(crate::vram_home::ring_prefetch_kick);
     // `VICTORY_VK_RING_EARLY`: and its DMA goes before the memory half.
     victory_vk::submit::set_ring_early_hook(crate::vk_arenas::take_ring_early);
+    #[cfg(windows)]
+    victory_vk::submit::set_ring_ready_hook(crate::vram_home::ring_prefetch_ready);
 }
 
 /// Registers [`attach`] with `on_vk_engine` once (the call-site functions

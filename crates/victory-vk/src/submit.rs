@@ -101,6 +101,7 @@ use crate::submit_present::PresentQueue;
 /// The glue's in-run A/B of `VICTORY_VK_PUMP_MEM` (`submit_pump`).
 pub use crate::submit_pump::set_pump_mem;
 use crate::submit_pump::{self as pump_mem, MemMode};
+use crate::submit_scratch::{Scratch, ScratchPools};
 use crate::sync::Prelude;
 
 /// Which queue (index into [`GpuEpoch`]).
@@ -714,6 +715,29 @@ pub enum RingEarly {
 /// Asked at the start of a release that syncs the ring
 /// (`vk_arenas::take_ring_early`).
 static RING_EARLY_HOOK: std::sync::OnceLock<fn(usize) -> RingEarly> = std::sync::OnceLock::new();
+
+/// Whether [`RING_EARLY_HOOK`] would find this release's drain done now, or
+/// need none (`vram_home::ring_prefetch_ready`). Never blocks.
+static RING_READY_HOOK: std::sync::OnceLock<fn() -> bool> = std::sync::OnceLock::new();
+
+/// Sets the [`RING_READY_HOOK`] (the first call wins).
+pub fn set_ring_ready_hook(f: fn() -> bool) {
+    let _ = RING_READY_HOOK.set(f);
+}
+
+/// `VICTORY_VK_RING_OVERLAP` (default on; `=0` off): a release whose ring drain
+/// is still under way begins its memory half, and sends the ring's DMA between
+/// two steps of it, as soon as the drain is done. It waited for the drain
+/// first, up to 0.6 ms, with nothing done meanwhile. A drain that outlasts the
+/// memory half is the release hook's, as one that outlasted the wait was.
+///
+/// Only with the ring's DMA on a queue and timeline of its own: there no value
+/// the memory half's binds take or wait for depends on when the DMA goes. The
+/// rest is as [`ring_early_on`] says of a DMA ahead of the memory half.
+pub fn ring_overlap_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("VICTORY_VK_RING_OVERLAP").map_or(true, |v| v.trim() != "0"))
+}
 
 /// Sets the [`RING_EARLY_HOOK`] (the first call wins).
 pub fn set_ring_early_hook(f: fn(usize) -> RingEarly) {
@@ -1541,6 +1565,55 @@ struct State {
     /// when the oldest flush job whose work it holds was pushed.
     hold_until: Option<std::time::Instant>,
     hold_from: Option<std::time::Instant>,
+    /// Batches handed out whose pages are not stamped yet ([`stamps_after_on`]).
+    owed: Vec<OwedStamps>,
+}
+
+/// `VICTORY_VK_STAMP_AFTER_SUBMIT` (on; `=0`: each batch's right behind it):
+/// the stamps of a pump's batches ([`MemRelease::stamp_given`]) once all of
+/// them, and their flips, are handed out.
+///
+/// A batch's stamps are for the remaps of later releases, and only a memory
+/// half reads them. In a merged pump there is one, in the lead, so the batches
+/// behind it waited half a millisecond each for nothing. [`Shared::pay_stamps`]
+/// runs before a memory half and at the end of each pump, under the same hold
+/// of the submitter's lock as the hand-outs, so whoever flushes binds finds
+/// every stamp. The values are the batches' own; the ranges unpinned meanwhile
+/// get what is handed out by then, which covers what was when the batch went.
+fn stamps_after_on() -> bool {
+    #[cfg(test)]
+    match FORCE_STAMPS_AFTER.load(Ordering::Relaxed) {
+        1 => return false,
+        2 => return true,
+        _ => {}
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        std::env::var("VICTORY_VK_STAMP_AFTER_SUBMIT").map_or(true, |v| v.trim() != "0")
+    })
+}
+
+/// Tests: `1` off, `2` on, `0` the environment's.
+#[cfg(test)]
+static FORCE_STAMPS_AFTER: AtomicU8 = AtomicU8::new(0);
+
+#[cfg(test)]
+thread_local! {
+    /// Each batch stamped on this thread: its queue, its value and what was
+    /// handed out by then.
+    static PAID: std::cell::RefCell<Vec<(usize, u64, [u64; 2])>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// A batch whose pages are to be stamped.
+struct OwedStamps {
+    q: usize,
+    /// Its last value.
+    v: u64,
+    /// What its prelude touches (`mem::release::stamps::own_spans`).
+    own: Vec<(u64, u64)>,
+    /// Its lists.
+    lists: Vec<Executable>,
 }
 
 /// H17a: where a release prelude is done, for the waits of other queues
@@ -1781,19 +1854,6 @@ fn epoch_with(st: &State, qi: usize, v: u64) -> GpuEpoch {
     GpuEpoch(st.core.epoch_with(qi, v))
 }
 
-/// A one-off command pool for the submitter's own command buffers (a
-/// release's prelude, fence stores, `run_item`), recycled through `Retire`.
-struct Scratch {
-    pool: vk::CommandPool,
-    cbs: Vec<vk::CommandBuffer>,
-    used: usize,
-    /// The pool's queue family: graphics; Wave 10D the copy lane's
-    /// (`Queues::transfer_family`) for items on the copy lane when that is
-    /// another family; Wave 17B the compute-only family's for preludes and
-    /// items on the compute timeline under `async_compute`.
-    family: u32,
-}
-
 /// Wave 10D: the Vulkan queue that runs work of a timeline, and the queue
 /// locks around each use of it (`Shared::lane`).
 #[derive(Clone, Copy, Debug)]
@@ -1824,33 +1884,6 @@ struct LaneGuard<'a> {
     _tq: Option<MutexGuard<'a, ()>>,
     _rq: Option<MutexGuard<'a, ()>>,
     _bq: Option<MutexGuard<'a, ()>>,
-}
-
-impl Scratch {
-    /// The next command buffer, begun (`ONE_TIME_SUBMIT`).
-    fn next(&mut self, d: &ash::Device) -> Result<vk::CommandBuffer> {
-        let cb = match self.cbs.get(self.used) {
-            Some(&cb) => cb,
-            None => {
-                let ci = vk::CommandBufferAllocateInfo::default()
-                    .command_pool(self.pool)
-                    .level(vk::CommandBufferLevel::PRIMARY)
-                    .command_buffer_count(1);
-                // SAFETY: our pool, used under the submitter's lock only.
-                let cb = unsafe { d.allocate_command_buffers(&ci) }
-                    .map_err(|r| Error::vk("vkAllocateCommandBuffers (submit)", r))?[0];
-                self.cbs.push(cb);
-                cb
-            }
-        };
-        self.used += 1;
-        let info = vk::CommandBufferBeginInfo::default()
-            .flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT);
-        // SAFETY: fresh or reset with the pool; not in use (retired).
-        unsafe { d.begin_command_buffer(cb, &info) }
-            .map_err(|r| Error::vk("vkBeginCommandBuffer (submit)", r))?;
-        Ok(cb)
-    }
 }
 
 fn end(d: &ash::Device, cb: vk::CommandBuffer) -> Result<()> {
@@ -2037,7 +2070,7 @@ struct Shared {
     /// Per queue: the highest completed value seen (stored by every
     /// `completed` query; `SubmitHandle::reached` reads it lock-free).
     done: [AtomicU64; 3],
-    scratch: Arc<Mutex<Vec<Scratch>>>,
+    scratch: Arc<ScratchPools>,
     /// The merged runs' barrier (`merge_barrier`): its pool and one command
     /// buffer recorded once with `SIMULTANEOUS_USE` (every queue is of one
     /// family), made at the first merge; `None` if that failed (no merging).
@@ -2547,11 +2580,12 @@ impl Shared {
         use crate::list::card_gap as cg;
         if !probes.is_empty() {
             let done = self.binds_done();
-            let mut free = lock(&self.scratch);
             let (landed, left): (Vec<_>, Vec<_>) = std::mem::take(probes)
                 .into_iter()
                 .partition(|p| p.0 <= done);
-            free.extend(landed.into_iter().map(|p| p.1));
+            for (_, s) in landed {
+                self.scratch.give_back(s);
+            }
             *probes = left;
         }
         let Some((lane, tl)) = self.bind_lane().filter(|_| cg::active()) else {
@@ -2982,32 +3016,7 @@ impl Shared {
     /// copy lane's, Wave 10D; the compute-only family's, Wave 17B): the
     /// family of the [`Lane`] its command buffers go to.
     fn scratch_on(&self, family: u32) -> Result<Scratch> {
-        let d = &self.dev.device;
-        let free = {
-            let mut l = lock(&self.scratch);
-            l.iter()
-                .rposition(|s| s.family == family)
-                .map(|i| l.swap_remove(i))
-        };
-        if let Some(mut s) = free {
-            // SAFETY: retired: nothing of it is pending on the card.
-            unsafe { d.reset_command_pool(s.pool, vk::CommandPoolResetFlags::empty()) }
-                .map_err(|r| Error::vk("vkResetCommandPool (submit)", r))?;
-            s.used = 0;
-            return Ok(s);
-        }
-        let ci = vk::CommandPoolCreateInfo::default()
-            .flags(vk::CommandPoolCreateFlags::TRANSIENT)
-            .queue_family_index(family);
-        // SAFETY: valid create info; destroyed by `Submitter::destroy`.
-        let pool = unsafe { d.create_command_pool(&ci, None) }
-            .map_err(|r| Error::vk("vkCreateCommandPool (submit)", r))?;
-        Ok(Scratch {
-            pool,
-            cbs: Vec::new(),
-            used: 0,
-            family,
-        })
+        self.scratch.take(family)
     }
 
     /// H18a: `zero`'s fills, then `copies`, in one command buffer on the
@@ -3022,12 +3031,12 @@ impl Shared {
     /// ring DMA (`ring_prev`, the caller's `State::ring_tx`) and signalling
     /// the next ring value; the transfer timeline and `core` are untouched.
     /// The caller then retires the scratch pool at its batch's epoch (that
-    /// batch waits for this value).
+    /// batch waits for this value). There `transfer` (`core` and what is sent)
+    /// may be `None`.
     fn ring_dma(
         &self,
         d: &ash::Device,
-        core: &mut Core,
-        sent: &mut [u64; 3],
+        transfer: Option<(&mut Core, &mut [u64; 3])>,
         ring_prev: u64,
         zero: &[(vk::Buffer, u64)],
         copies: Option<&crate::mem::release::RingCopies>,
@@ -3044,7 +3053,9 @@ impl Shared {
             lane.family,
             crate::list::card_gap::Kind::RingDma,
             TRANSFER,
-            sent[TRANSFER].saturating_sub(self.done[TRANSFER].load(Ordering::Acquire)),
+            transfer.as_ref().map_or(0, |(_, sent)| {
+                sent[TRANSFER].saturating_sub(self.done[TRANSFER].load(Ordering::Acquire))
+            }),
         );
         for &(buf, len) in zero {
             // SAFETY: recording; a live buffer of the copy lane's family.
@@ -3077,10 +3088,12 @@ impl Shared {
         end(d, cb)?;
         {
             use crate::list::card_gap::{note_signal, waits::Lane as L};
-            match ring_lane {
-                Some(_) => note_signal(cb, L::Ring, ring_prev + 1),
-                // `core.transfer_value()` below: the next one.
-                None => note_signal(cb, L::Title(2), core.reserved(TRANSFER) + 1),
+            match (&ring_lane, &transfer) {
+                (None, Some((core, _))) => {
+                    // `core.transfer_value()` below: the next one.
+                    note_signal(cb, L::Title(2), core.reserved(TRANSFER) + 1)
+                }
+                _ => note_signal(cb, L::Ring, ring_prev + 1),
             }
         }
         // H33: the ring lane, behind the previous ring DMA only.
@@ -3111,6 +3124,9 @@ impl Shared {
             RING_TX_DIAG[4].fetch_add(1, Ordering::Relaxed);
             return Ok((sc, value));
         }
+        let Some((core, sent)) = transfer else {
+            return Err(Error::Other("a ring DMA with no lane to go to".into()));
+        };
         let t = {
             let mut r = lock(&self.reserved_now);
             let t = core.transfer_value();
@@ -3195,7 +3211,7 @@ impl Shared {
     fn retire_scratch(&self, s: Scratch, after: GpuEpoch) {
         let free = self.scratch.clone();
         self.retire
-            .after(after, Box::new(move || lock(&free).push(s)));
+            .after(after, Box::new(move || free.give_back(s)));
     }
 
     fn now_ms(&self) -> u64 {
@@ -3266,6 +3282,18 @@ impl Shared {
     /// [`flip_presents`](Self::flip_presents). A failure is kept: every later
     /// call returns it.
     fn pump(&self, st: &mut State) -> Result<Vec<(usize, crate::device::present::PresentOp)>> {
+        let r = self.pump_out(st);
+        // Whether or not it went well: what was handed out is on its way.
+        if let Some(mem) = self.mem.as_ref().filter(|_| !st.owed.is_empty()) {
+            let t = std::time::Instant::now();
+            self.pay_stamps(st, mem);
+            use crate::list::card_gap::sub;
+            sub::note(sub::Sub::Release, "stamp", t, std::time::Instant::now());
+        }
+        r
+    }
+
+    fn pump_out(&self, st: &mut State) -> Result<Vec<(usize, crate::device::present::PresentOp)>> {
         crate::pipe::phase(crate::pipe::Phase::Pump);
         // Whoever pumps hands out what a hold kept back.
         st.hold_until = None;
@@ -3455,6 +3483,17 @@ impl Shared {
         Ok(())
     }
 
+    /// Stamps what the batches handed out may touch ([`stamps_after_on`]).
+    fn pay_stamps(&self, st: &mut State, mem: &MemRelease) {
+        let sent = [st.sent[0], st.sent[1]];
+        for o in st.owed.drain(..) {
+            #[cfg(test)]
+            PAID.with_borrow_mut(|p| p.push((o.q, o.v, sent)));
+            let lists: Vec<&Recorded> = o.lists.iter().map(Executable::rec).collect();
+            mem.stamp_batch(o.q, o.v, &o.own, &lists, sent);
+        }
+    }
+
     /// Stores each queue's "holds title work" for `SubmitHandle::held`.
     fn publish_held(&self, st: &State) {
         for (qi, f) in self.held_now.iter().enumerate() {
@@ -3569,7 +3608,7 @@ impl Shared {
             }
         };
         part("pre:begin", [0; 3]);
-        laps.lap("begin");
+        laps.lap("open");
         let mut binds_at = None;
         let mut prepared = None;
         let mut prep_wrote = false;
@@ -3584,6 +3623,9 @@ impl Shared {
         if let Some(mem) = &self.mem
             && !mem_lists.is_empty()
         {
+            // This half may flush binds.
+            self.pay_stamps(st, mem);
+            laps.lap("stamp");
             let ww_need = st.ww_seq_max;
             let State {
                 core,
@@ -3621,27 +3663,41 @@ impl Shared {
                 .then(|| crate::mem::release::hot_early::start(mem.engine()))
                 .flatten();
             laps.lap("kick");
-            let t_take = cg::stamping().then(std::time::Instant::now);
-            let took = ring_take.map(|take| take(qi));
-            if let Some(t) = t_take {
+            // Takes the ring's copies and sends their DMA: whether it was not
+            // too soon, and the DMA's pool and value.
+            let sync_ring = |take: fn(usize) -> RingEarly,
+                             transfer: Option<(&mut Core, &mut [u64; 3])>,
+                             ring_tx: &mut u64,
+                             dma: &mut Vec<(Scratch, u64)>|
+             -> Result<bool> {
+                let t = std::time::Instant::now();
+                let took = take(qi);
                 cg::sub::note(
                     cg::sub::Sub::Hook,
                     "ring_take",
                     t,
                     std::time::Instant::now(),
                 );
-            }
-            if let Some(RingEarly::Taken(copies)) = took {
-                ring_early = true;
+                let RingEarly::Taken(copies) = took else {
+                    return Ok(false);
+                };
                 let zero = crate::mem::host_import::take_ring_zero();
                 if !zero.is_empty() || copies.is_some() {
                     let t_dma = std::time::Instant::now();
-                    let (tsc, v) =
-                        self.ring_dma(d, core, sent, *ring_tx, &zero, copies.as_ref())?;
+                    let (tsc, v) = self.ring_dma(d, transfer, *ring_tx, &zero, copies.as_ref())?;
                     *ring_tx = v;
-                    ring_dma.push((tsc, v));
+                    dma.push((tsc, v));
                     cg::host(cg::Host::RingEarly, t_dma);
                 }
+                Ok(true)
+            };
+            // The drain is still under way: the memory half goes on beside it.
+            let ready = RING_READY_HOOK
+                .get()
+                .filter(|_| ring_overlap_on() && self.ring_lane().is_some());
+            let mut beside = ring_take.zip(ready).filter(|(_, ready)| !ready());
+            if let Some(take) = ring_take.filter(|_| beside.is_none()) {
+                ring_early = sync_ring(*take, Some((core, sent)), ring_tx, &mut ring_dma)?;
             }
             laps.skip();
             // The binds are flushed inside `before`, always signalling
@@ -3657,6 +3713,21 @@ impl Shared {
                 items_done: self.done[2].load(Ordering::Acquire),
                 binds_done: self.binds_done(),
             });
+            // (A DMA beside the memory half is on its own lane.)
+            let ring_first = ring_early || beside.is_some();
+            // The ring's DMA between two steps of the memory half: on its own
+            // lane it touches neither `core` nor `sent`.
+            let mut ring_failed = None;
+            let mut between = || {
+                let Some((take, _)) = beside.filter(|(_, ready)| ready()) else {
+                    return;
+                };
+                beside = None;
+                match sync_ring(*take, None, ring_tx, &mut ring_dma) {
+                    Ok(took) => ring_early = took,
+                    Err(e) => ring_failed = Some(e),
+                }
+            };
             let mut reserve = || {
                 // H24: the bind goes to the transfer queue directly, waiting
                 // on `given` and the transfer timeline's previous value:
@@ -3686,11 +3757,12 @@ impl Shared {
             let opts = crate::mem::release::BeforeOpts {
                 skip_hot,
                 defer_remap_flush: !early
-                    && !ring_early
+                    && !ring_first
                     && crate::mem::release::bind_after_dma_on()
                     && self.card_busy(&given),
                 early: early.then_some(&send),
                 hot,
+                between: Some(&mut between),
             };
             laps.lap("lanes");
             let t_before = std::time::Instant::now();
@@ -3705,6 +3777,9 @@ impl Shared {
             let posted = self.post_binds();
             let mut p = r?;
             posted?;
+            if let Some(e) = ring_failed {
+                return Err(e);
+            }
             cg::host(cg::Host::MemBefore, t_before);
             laps.skip();
             p.skip_ring_sync = skip_ring || ring_early;
@@ -3756,7 +3831,8 @@ impl Shared {
             let zero = crate::mem::host_import::take_ring_zero();
             let copies = p.ring_copies.take();
             if !zero.is_empty() || copies.is_some() {
-                let (tsc, v) = self.ring_dma(d, core, sent, *ring_tx, &zero, copies.as_ref())?;
+                let (tsc, v) =
+                    self.ring_dma(d, Some((core, sent)), *ring_tx, &zero, copies.as_ref())?;
                 *ring_tx = v;
                 ring_dma.push((tsc, v));
             }
@@ -4293,9 +4369,19 @@ impl Shared {
         if let Some(mem) = &self.mem
             && crate::mem::sparse::sparse_narrow_wait_on()
         {
-            let sent = [st.sent[0], st.sent[1]];
-            let refs: Vec<&Recorded> = seen.iter().map(|id| st.lists[id].rec.rec()).collect();
-            mem.stamp_given(qi, last, prepared.as_ref(), &refs, sent);
+            let own = prepared
+                .as_ref()
+                .map(crate::mem::release::stamps::own_spans);
+            let owed = OwedStamps {
+                q: qi,
+                v: last,
+                own: own.unwrap_or_default(),
+                lists: seen.iter().map(|id| st.lists[id].rec.clone()).collect(),
+            };
+            st.owed.push(owed);
+            if !stamps_after_on() {
+                self.pay_stamps(st, mem);
+            }
         }
         laps.lap("stamp");
         for p in &b.items {
@@ -4746,6 +4832,7 @@ impl Submitter {
         // H28: the card timeline's clock, when a timeline is asked for.
         crate::list::card_gap::init(&dev);
         let busy = crate::submit_busy::Stamps::new(&dev);
+        let scratch = ScratchPools::new(dev.clone());
         let sh = Arc::new(Shared {
             queues: dev.queues,
             dev,
@@ -4775,7 +4862,7 @@ impl Submitter {
             sent_now: Default::default(),
             reserved_now: Mutex::new([0; 3]),
             done: Default::default(),
-            scratch: Arc::new(Mutex::new(Vec::new())),
+            scratch,
             merge_bar: [std::sync::OnceLock::new(), std::sync::OnceLock::new()],
             stop: AtomicBool::new(false),
             slab: deps.slab,
@@ -5555,6 +5642,7 @@ impl Submitter {
         if let Some(p) = self.presenter.take() {
             let _ = p.join();
         }
+        self.sh.scratch.stop();
     }
 
     /// Stops the watcher and waits for every queue (device teardown). Held
@@ -5585,7 +5673,9 @@ impl Submitter {
         if let Some(t) = &sh.bind_tl {
             let _ = t.wait(dev, bind_tx, 10_000_000_000);
         }
-        lock(&sh.scratch).extend(probes.into_iter().map(|p| p.1));
+        for (_, s) in probes {
+            sh.scratch.give_back(s);
+        }
         let dead = {
             let mut st = lock(&sh.st);
             st.core.clear();
@@ -5597,10 +5687,7 @@ impl Submitter {
         // idle, waited above), outside the lock as in `execute`.
         drop(dead);
         sh.retire.run_all();
-        for s in std::mem::take(&mut *lock(&sh.scratch)) {
-            // SAFETY: idle (waited above); the pool owns its buffers.
-            unsafe { dev.device.destroy_command_pool(s.pool, None) };
-        }
+        sh.scratch.destroy();
         for m in &sh.merge_bar {
             if let Some(Some((pool, _))) = m.get() {
                 // SAFETY: idle (waited above); the pool owns the barrier's buffer.
@@ -8279,6 +8366,274 @@ mod tests {
         /// (`None`: `Later`), so that other tests' releases are left alone.
         static EARLY: std::cell::RefCell<Option<RingEarly>> =
             const { std::cell::RefCell::new(None) };
+    }
+
+    thread_local! {
+        /// Whether the drain that a release on this thread needs is done
+        /// (`None`: yes).
+        static READY: std::cell::RefCell<Option<Arc<AtomicBool>>> =
+            const { std::cell::RefCell::new(None) };
+    }
+
+    fn ready_from_test() -> bool {
+        READY.with_borrow(|r| r.as_ref().is_none_or(|r| r.load(Ordering::SeqCst)))
+    }
+
+    /// `VICTORY_VK_RING_OVERLAP`: a release whose drain is not done begins its
+    /// memory half; the drain ends in there, and the DMA goes from between two
+    /// of its steps. One whose drain outlasts it leaves the ring to the hook.
+    /// The list reads the new bytes either way. No validation message.
+    #[test]
+    fn vk_gpu_p99_ring_dma_goes_out_during_the_memory_half() {
+        use crate::mem::release::{RingCopies, tests as rt};
+        use std::sync::atomic::AtomicU32;
+        let Some(k) = crate::testkit::Kit::for_test() else {
+            return;
+        };
+        let dev = &k.dev;
+        let d = &dev.device;
+        set_ring_early_hook(early_from_test);
+        set_ring_ready_hook(ready_from_test);
+        FORCE_RING_TRANSFER.store(2, Ordering::Relaxed);
+        const LEN: u64 = 1 << 20;
+        let host = vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT;
+        let from = vk::BufferUsageFlags::TRANSFER_SRC;
+        let to = vk::BufferUsageFlags::TRANSFER_DST;
+        let src = dev.buffer_copy_lane(LEN, from, host).unwrap();
+        let dst = dev
+            .buffer_copy_lane(LEN, from | to, vk::MemoryPropertyFlags::DEVICE_LOCAL)
+            .unwrap();
+        let back = dev.buffer_copy_lane(LEN, to, host).unwrap();
+        let (sb, db, bb) = (src.buffer, dst.buffer, back.buffer);
+        let copies = move || RingCopies {
+            src: sb,
+            dst: db,
+            regions: vec![vk::BufferCopy::default().size(LEN)],
+        };
+        let told = Arc::new(AtomicU32::new(0));
+        let hook: ReleaseHook = {
+            let told = told.clone();
+            Box::new(move |_, _, p| {
+                told.store(1 + u32::from(p.skip_ring_sync), Ordering::SeqCst);
+                if !p.skip_ring_sync {
+                    p.ring_copies = Some(copies());
+                }
+            })
+        };
+        let mr = rt::Rig::new(k, 72, rt::RING, false);
+        let mem = MemRelease::new(mr.engine.clone(), mr.staging.clone(), mr.pool.clone());
+        let r = rig_with(k, Some(mem), Some(hook));
+        if r.s.sh.ring_tl.is_some() && ring_early_on() && ring_overlap_on() {
+            let read = |cb: vk::CommandBuffer| {
+                let region = [vk::BufferCopy::default().size(LEN)];
+                // SAFETY: recording; the test's buffers.
+                unsafe { d.cmd_copy_buffer(cb, db, bb, &region) };
+                dev.host_read_barrier(cb);
+            };
+            let words = (LEN / 4) as usize;
+            // Whether the drain ends while the memory half reads bytes.
+            for (round, ends) in [(1u32, true), (2, false), (3, true)] {
+                let salt = round.wrapping_mul(0x9E37_79B1);
+                (0..words).for_each(|i| src.words()[i] = i as u32 ^ salt);
+                let ready = Arc::new(AtomicBool::new(false));
+                READY.set(Some(ready.clone()));
+                EARLY.set(Some(RingEarly::Taken(Some(copies()))));
+                let before = lock(&r.s.sh.st).ring_tx;
+                mr.page_at(u64::from(round), round, round as u8);
+                let sent = Arc::new(AtomicU64::new(u64::MAX));
+                {
+                    let (sh, sent) = (r.s.sh.clone(), sent.clone());
+                    mr.bytes.on_next_read(move || {
+                        // Not sent while the drain was under way.
+                        let tl = sh.ring_tl.as_ref().unwrap();
+                        let early = tl.wait(&sh.dev, before + 1, SECOND / 50).unwrap();
+                        sent.store(u64::from(early), Ordering::SeqCst);
+                        ready.store(ends, Ordering::SeqCst);
+                    });
+                }
+                let mut l = r.list(dev, vec![(None, vec![], &read)]);
+                l.named = vec![victory_mem::Range::new(mr.va(u64::from(round)), 64)];
+                let e =
+                    r.s.submit(dev, QueueKind::Graphics, vec![l], round)
+                        .unwrap();
+                assert_eq!(sent.load(Ordering::SeqCst), 0, "round {round}");
+                let skip = told.load(Ordering::SeqCst) == 2;
+                assert_eq!(skip, ends, "round {round}: the hook is told");
+                assert!(r.h.wait_epoch(e, 5 * SECOND).unwrap());
+                let bad = (0..words).find(|&i| back.words()[i] != i as u32 ^ salt);
+                assert_eq!(bad, None, "round {round}");
+                let st = lock(&r.s.sh.st);
+                assert_eq!(st.ring_tx, before + 1, "one DMA");
+                assert_eq!(st.ring_waited[0], st.ring_tx, "and waited for");
+            }
+        } else {
+            eprintln!("note: no ring lane here, or a switch is off; nothing to test");
+        }
+        READY.set(None);
+        EARLY.set(None);
+        FORCE_RING_TRANSFER.store(0, Ordering::Relaxed);
+        r.end(dev);
+        for b in [&src, &dst, &back] {
+            dev.free(b);
+        }
+        mr.finish();
+        k.vvl_check().unwrap();
+    }
+
+    /// The submitting thread's time from a release's start to its hook (the
+    /// drain, the ring's DMA, the memory half), the ring's drain done 0.45 ms
+    /// after the start and 40 pages pushed to. The shorter of the two is saved. With `VICTORY_VK_RING_OVERLAP` as the environment has
+    /// it. Release build, `vk_gpu_p99_bench_ring_overlap --ignored --nocapture`.
+    #[test]
+    #[ignore]
+    fn vk_gpu_p99_bench_ring_overlap() {
+        use crate::mem::release::{RingCopies, tests as rt};
+        use std::time::{Duration, Instant};
+        const PAGES: u64 = 40;
+        static DRAIN: Mutex<Option<Instant>> = Mutex::new(None);
+        fn ready() -> bool {
+            lock(&DRAIN).is_none_or(|t| t <= Instant::now())
+        }
+        // As `vk_arenas::take_ring_early`: it waits for the drain.
+        fn early(q: usize) -> RingEarly {
+            while !ready() {
+                std::hint::spin_loop();
+            }
+            early_from_test(q)
+        }
+        let Some(k) = crate::testkit::Kit::for_test() else {
+            return;
+        };
+        let dev = &k.dev;
+        set_ring_early_hook(early);
+        set_ring_ready_hook(ready);
+        FORCE_RING_TRANSFER.store(2, Ordering::Relaxed);
+        let from = vk::BufferUsageFlags::TRANSFER_SRC;
+        let to = vk::BufferUsageFlags::TRANSFER_DST;
+        let local = vk::MemoryPropertyFlags::DEVICE_LOCAL;
+        let ring = dev.buffer_copy_lane(1 << 20, from | to, local).unwrap();
+        let mr = rt::Rig::new(k, 75, (16 << 20, 4), false);
+        let mem = MemRelease::new(mr.engine.clone(), mr.staging.clone(), mr.pool.clone());
+        let at_hook = Arc::new(Mutex::new(Instant::now()));
+        let hook: ReleaseHook = {
+            let at = at_hook.clone();
+            Box::new(move |_, _, _| {
+                // As the glue's, for a drain that outlasted the memory half.
+                while !ready() {
+                    std::hint::spin_loop();
+                }
+                *lock(&at) = Instant::now()
+            })
+        };
+        let r = rig_with(k, Some(mem), Some(hook));
+        for i in 0..PAGES {
+            mr.page_at(i, i as u32, i as u8);
+        }
+        let mut us = Vec::new();
+        for round in 1..=400u32 {
+            for i in 0..PAGES {
+                mr.bytes.patch(mr.phys(i as u32), 0, &round.to_le_bytes());
+                let written = victory_mem::Range::new(mr.va(i), 0x8000);
+                mr.engine.record(written, victory_mem::Producer::Hle);
+            }
+            let regions = vec![vk::BufferCopy::default().size(4096).dst_offset(4096)];
+            EARLY.set(Some(RingEarly::Taken(Some(RingCopies {
+                src: ring.buffer,
+                dst: ring.buffer,
+                regions,
+            }))));
+            let mut l = r.list(dev, vec![(None, vec![], &|_| {})]);
+            l.named = vec![victory_mem::Range::new(mr.va(0), PAGES * victory_mem::PAGE)];
+            let t = Instant::now();
+            *lock(&DRAIN) = Some(t + Duration::from_micros(450));
+            let e =
+                r.s.submit(dev, QueueKind::Graphics, vec![l], round)
+                    .unwrap();
+            us.push(lock(&at_hook).duration_since(t).as_secs_f64() * 1e6);
+            assert!(r.h.wait_epoch(e, 5 * SECOND).unwrap());
+            // (The rig's watcher does not know the ring.)
+            mr.staging.recycle(e);
+        }
+        us.sort_by(f64::total_cmp);
+        println!(
+            "bench a release and its ring drain, overlap {}: {:.0} us, p95 {:.0}, p99 {:.0}",
+            ring_overlap_on(),
+            us[200],
+            us[380],
+            us[396]
+        );
+        FORCE_RING_TRANSFER.store(0, Ordering::Relaxed);
+        r.end(dev);
+        dev.free(&ring);
+        mr.finish();
+    }
+
+    /// `VICTORY_VK_STAMP_AFTER_SUBMIT`: a pump of a graphics and a compute
+    /// batch, each naming a page. Both are handed out before either is stamped
+    /// (not so with the switch off); the stamps are the same, and none is owed when
+    /// the pump ends.
+    #[test]
+    fn vk_gpu_p99_a_pumps_stamps_come_after_its_batches() {
+        use crate::mem::release::tests as rt;
+        let Some(k) = crate::testkit::Kit::for_test() else {
+            return;
+        };
+        if !crate::mem::sparse::sparse_narrow_wait_on() {
+            return;
+        }
+        let dev = &k.dev;
+        let none = &|_: vk::CommandBuffer| {};
+        for (slot, after) in [(73, false), (74, true)] {
+            FORCE_STAMPS_AFTER.store(1 + u8::from(after), Ordering::Relaxed);
+            let mr = rt::Rig::new(k, slot, rt::RING, false);
+            let mem = MemRelease::new(mr.engine.clone(), mr.staging.clone(), mr.pool.clone());
+            let r = rig_with(k, Some(mem), None);
+            let f = r.slab.take(0).unwrap();
+            for i in 0..2 {
+                mr.page_at(i, i as u32, i as u8);
+            }
+            let named = |mut l: Recorded, i: u64| {
+                l.named = vec![victory_mem::Range::new(mr.va(i), 64)];
+                l
+            };
+            // Compute's list waits for the fence that graphics signals behind
+            // its own: one pump hands both out.
+            r.s.wait_title_fence(QueueKind::Compute, &f, 1).unwrap();
+            let c = r.list_on(dev, QueueKind::Compute, vec![(None, vec![], none)]);
+            let ec =
+                r.s.submit(dev, QueueKind::Compute, vec![named(c, 1)], 0)
+                    .unwrap();
+            assert!(r.s.held(QueueKind::Compute) > 0);
+            PAID.take();
+            let g = r.list(dev, vec![(None, vec![], none)]);
+            let g = r.s.executable(named(g, 0), None);
+            let (eg, sig) = r
+                .s
+                .execute_batches_then_signal(dev, QueueKind::Graphics, vec![(g, 1)], 0, &[(f, 1)])
+                .unwrap();
+            assert_eq!(r.s.held(QueueKind::Compute), 0, "one pump");
+            let paid = PAID.take();
+            let of = |q: usize| *paid.iter().find(|p| p.0 == q).expect("stamped");
+            assert_eq!(of(0).2[1] >= ec.0[1], after, "slot {slot}: {paid:?}");
+            assert!(lock(&r.s.sh.st).owed.is_empty());
+            let stamp = |i: u64| {
+                let pool = mr.pool.lock().unwrap();
+                pool.stamp_at(mr.va(i) - crate::mem::sparse::POOL_BASE)
+            };
+            // Its batch's last value (its signal is in it).
+            assert_eq!(stamp(0), [sig[0].0[0], 0], "slot {slot}");
+            assert!(sig[0].0[0] > eg.0[0]);
+            let [g1, c1] = stamp(1);
+            assert_eq!(c1, ec.0[1], "slot {slot}");
+            // (The lead's prelude filled it, on graphics.)
+            assert_eq!(g1, sig[0].0[0], "slot {slot}");
+            assert!(r.h.wait_epoch(ec, 5 * SECOND).unwrap());
+            assert!(r.h.wait_epoch(sig[0], 5 * SECOND).unwrap());
+            r.end(dev);
+            mr.finish();
+        }
+        FORCE_STAMPS_AFTER.store(0, Ordering::Relaxed);
+        k.vvl_check().unwrap();
     }
 
     fn early_from_test(_: usize) -> RingEarly {

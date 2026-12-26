@@ -216,7 +216,35 @@ pub(crate) fn run<F: Fn(usize, usize) + Sync>(shares: usize, f: F) -> Ran {
     let Ok(_busy) = p.busy.try_lock() else {
         return inline(&f);
     };
-    let fr: &(dyn Fn(usize, usize) + Sync) = &f;
+    job(p, shares, &f, || {}).0
+}
+
+/// [`run`] while the caller does `main`: the helpers that are running take
+/// shares meanwhile, and the caller takes what is left once `main` returns. A
+/// [`run`] inside `main` runs on the caller. With a busy pool, `f` first.
+pub(crate) fn beside<F, R>(shares: usize, f: F, main: impl FnOnce() -> R) -> (Ran, R)
+where
+    F: Fn(usize, usize) + Sync,
+{
+    let p = pool();
+    let Ok(_busy) = p.busy.try_lock() else {
+        (0..shares).for_each(|s| f(s, shares));
+        let ran = Ran {
+            inline: true,
+            ..Ran::default()
+        };
+        return (ran, main());
+    };
+    job(p, shares, &f, main)
+}
+
+/// One job on the pool, whose `busy` the caller holds.
+fn job<R>(
+    p: &'static Pool,
+    shares: usize,
+    fr: &(dyn Fn(usize, usize) + Sync),
+    main: impl FnOnce() -> R,
+) -> (Ran, R) {
     // SAFETY: a fat reference is two words; see the module doc for its life.
     let words: [usize; 2] = unsafe { std::mem::transmute(fr) };
     let job = Arc::new(Job {
@@ -262,20 +290,22 @@ pub(crate) fn run<F: Fn(usize, usize) + Sync>(shares: usize, f: F) -> Ran {
             *lock(&self.1.job) = None;
         }
     }
-    let entered = {
+    let (entered, out) = {
         let _close = Close(&job, p);
+        let out = main();
         job.work(fr);
-        job.state.load(Ordering::Acquire) & !CLOSED
+        (job.state.load(Ordering::Acquire) & !CLOSED, out)
     };
     assert!(
         !job.panicked.load(Ordering::Relaxed),
         "vk-rel: a release share panicked on a helper"
     );
-    Ran {
+    let ran = Ran {
         by_helpers: job.by_helpers.load(Ordering::Relaxed),
         entered: job.exited.load(Ordering::Relaxed).max(entered),
         inline: false,
-    }
+    };
+    (ran, out)
 }
 
 #[cfg(test)]
@@ -297,6 +327,55 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// Every share runs once and is over when `beside` returns, with shares
+    /// left for the caller and a job of `main`'s own; a panic in either is the
+    /// caller's, with no share still running.
+    #[test]
+    fn vk_cpu_p99_shares_beside_other_work_run_once() {
+        use std::panic::{AssertUnwindSafe, catch_unwind};
+        for shares in [1usize, 5, 40] {
+            for slow in [false, true] {
+                let hits: Vec<AtomicUsize> = (0..shares).map(|_| AtomicUsize::new(0)).collect();
+                let inner = AtomicUsize::new(0);
+                let nap = || std::thread::sleep(std::time::Duration::from_micros(300));
+                let (_, out) = beside(
+                    shares,
+                    |s, n| {
+                        assert_eq!(n, shares);
+                        if slow {
+                            nap();
+                        }
+                        hits[s].fetch_add(1, Ordering::Relaxed);
+                    },
+                    || {
+                        run(7, |_, _| _ = inner.fetch_add(1, Ordering::Relaxed));
+                        if !slow {
+                            nap();
+                        }
+                        11
+                    },
+                );
+                assert_eq!((out, inner.load(Ordering::Relaxed)), (11, 7));
+                assert!(hits.iter().all(|h| h.load(Ordering::Relaxed) == 1));
+            }
+        }
+        let running = AtomicUsize::new(0);
+        let share = |_: usize, _: usize| {
+            running.fetch_add(1, Ordering::SeqCst);
+            std::thread::sleep(std::time::Duration::from_micros(200));
+            running.fetch_sub(1, Ordering::SeqCst);
+        };
+        let main = || {
+            std::thread::sleep(std::time::Duration::from_micros(500));
+            panic!("main")
+        };
+        assert!(catch_unwind(AssertUnwindSafe(|| beside(30, share, main))).is_err());
+        assert_eq!(running.load(Ordering::SeqCst), 0);
+        let bad = |s: usize, _: usize| assert!(s != 3, "a share");
+        assert!(catch_unwind(AssertUnwindSafe(|| beside(30, bad, || {}))).is_err());
+        run(4, share);
     }
 
     #[test]

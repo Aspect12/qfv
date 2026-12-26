@@ -836,6 +836,13 @@ pub(crate) fn ring_prefetch_soon() -> bool {
     true
 }
 
+/// Whether [`ring_prefetch_soon`] is true without a wait.
+#[cfg(windows)]
+pub(crate) fn ring_prefetch_ready() -> bool {
+    let need = PREFETCH_NEED.load(Relaxed);
+    need == 0 || prefetch_lock().done_seq >= need
+}
+
 /// [`take_vk_ring_vram_dirty_spans_for`] for the release hook: waits (at most
 /// [`prefetch_wait`]) for a drain that covers this release's `need`, then
 /// takes the spans with no syscall of its own; with none asked (or the wait
@@ -1478,6 +1485,15 @@ mod tests {
                 std::thread::sleep(std::time::Duration::from_millis(3));
             }
             ring_prefetch_kick(RingPrefetch::Release { want, need });
+            // Half the takes come once the drain is said to be done.
+            if rnd(2) == 0 {
+                let t = std::time::Instant::now();
+                while !ring_prefetch_ready() {
+                    assert!(t.elapsed().as_secs() < 5, "round {round}: no drain");
+                    std::thread::yield_now();
+                }
+                assert!(ring_prefetch_soon(), "round {round}: ready, so no wait");
+            }
             // The title goes on past its ECL while the helper drains.
             let mut after = BTreeSet::new();
             for _ in 0..rnd(40) {

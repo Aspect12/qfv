@@ -66,10 +66,12 @@ use crate::mem::staging::{StagingRing, Ticket};
 use crate::submit::Retire;
 
 mod carve;
+mod fill;
 pub(crate) mod hot_early;
 mod scan;
 mod shrink;
 mod slice;
+pub(crate) mod stamps;
 
 /// A switch that is on unless `0` / `off`.
 fn unless_off(name: &str) -> bool {
@@ -1584,8 +1586,9 @@ fn take_rel_sub_report() -> String {
         a[2] as f64 / 1e6,
         a[3] as f64 / 1e6,
     ) + &format!(
-        " fill={:.0}ms reback={}/{} reback_age=[{}/{}/{}/{}] late={}",
+        " fill={:.0}ms fill_guards={:.1}ms reback={}/{} reback_age=[{}/{}/{}/{}] late={}",
         REL_FILL_NS.swap(0, Ordering::Relaxed) as f64 / 1e6,
+        FILL_GUARD_NS.swap(0, Ordering::Relaxed) as f64 / 1e6,
         REBACK[0].swap(0, Ordering::Relaxed),
         REBACK[1].swap(0, Ordering::Relaxed),
         REBACK_AGE[0].swap(0, Ordering::Relaxed),
@@ -1659,6 +1662,12 @@ fn par_run<F: Fn(usize, usize) + Sync>(w28: bool, threads: usize, items: usize, 
         run_parallel(threads, f);
         return;
     }
+    let shares = par_shares(threads, items);
+    note_ran(shares, super::claim_pool::run(shares, f));
+}
+
+/// The shares a claimed job of `items` is cut in for `threads`.
+fn par_shares(threads: usize, items: usize) -> usize {
     static PER: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
     let per = *PER.get_or_init(|| {
         std::env::var("VICTORY_VK_W28B_SHARES")
@@ -1667,13 +1676,19 @@ fn par_run<F: Fn(usize, usize) + Sync>(w28: bool, threads: usize, items: usize, 
             .unwrap_or(4)
             .clamp(1, 64)
     });
-    let shares = (threads * per).min(items).max(1);
-    let ran = super::claim_pool::run(shares, f);
+    (threads * per).min(items).max(1)
+}
+
+fn note_ran(shares: usize, ran: super::claim_pool::Ran) {
     W28B_POOL[0].fetch_add(1, Ordering::Relaxed);
     W28B_POOL[1].fetch_add(shares as u64, Ordering::Relaxed);
     W28B_POOL[2].fetch_add(ran.by_helpers, Ordering::Relaxed);
     W28B_POOL[3].fetch_add(u64::from(ran.inline), Ordering::Relaxed);
 }
+
+/// What the copying threads were at their pages' guards, all added up, while
+/// the card timeline's window is open: beside `fill`, which holds it.
+static FILL_GUARD_NS: AtomicU64 = AtomicU64::new(0);
 
 /// [`par_run`]'s claimed calls since the last report: calls, shares, shares
 /// the helpers ran, calls run inline (busy pool).
@@ -2585,6 +2600,9 @@ pub struct BeforeOpts<'a> {
     pub early: Option<SendBind<'a>>,
     /// The hot runs' hash, begun already ([`hot_early::start`]).
     pub(crate) hot: Option<hot_early::HotTicket>,
+    /// Called between two steps, with no lock held
+    /// (`crate::submit::ring_overlap_on`).
+    pub between: Option<&'a mut dyn FnMut()>,
 }
 
 /// `VICTORY_VK_BIND_EARLY` (on; `=0` / `off`): with a queue of their own
@@ -2631,104 +2649,6 @@ impl MemRelease {
             moved: Arc::default(),
             moving: std::sync::atomic::AtomicBool::new(false),
         }
-    }
-
-    /// H30: stamps the sparse pool's pages that the batch just handed to
-    /// Vulkan on queue `q` (0 graphics, 1 compute) may touch, with its last
-    /// value `v` (every command of the batch, its prelude included, is done
-    /// once `q` reaches `v`): `p`'s copies, zero fills and card reads through
-    /// pool offsets (the release prelude, if this batch carries it) and the
-    /// title ranges `lists` name (`named`, `named_exact`, `named_weak`: every
-    /// list with a segment in the batch). Also stamps the ranges unpinned since the last
-    /// take with `sent` (graphics and compute values handed out now). Call
-    /// under the submitter's lock, after the batch is handed out and before
-    /// any later sparse flush. A no-op with `VICTORY_VK_SPARSE_NARROW_WAIT`
-    /// off (every remap then waits for all readers).
-    pub fn stamp_given(
-        &self,
-        q: usize,
-        v: u64,
-        p: Option<&Prepared>,
-        lists: &[&Recorded],
-        sent: [u64; 2],
-    ) {
-        if !crate::mem::sparse::sparse_narrow_wait_on() {
-            return;
-        }
-        let unpinned = self.engine.take_unpinned();
-        let mut pool = lock_pool(&self.sparse);
-        stamp_unpinned(&mut pool, &unpinned, sent);
-        pool.note_handed(sent);
-        if q > 1 {
-            return;
-        }
-        if let Some(p) = p {
-            for c in &p.copies {
-                pool.stamp(q, v, c.dst_offset, c.len);
-            }
-            for &z in &p.zeros {
-                pool.stamp(q, v, z, PAGE);
-            }
-            for m in &p.moves {
-                pool.stamp(q, v, m.src_offset, PAGE);
-                pool.stamp(q, v, m.dst_offset, PAGE);
-            }
-            if let Some(b) = &p.base {
-                for &(_, o) in &b.pages {
-                    pool.stamp(q, v, o, PAGE);
-                }
-            }
-            if let Some(a) = &p.audit {
-                for &(_, o) in &a.pages {
-                    pool.stamp(q, v, o, PAGE);
-                }
-            }
-        }
-        std::thread_local! {
-            static NAMED_SCRATCH: std::cell::RefCell<Vec<(u64, u64)>> =
-                const { std::cell::RefCell::new(Vec::new()) };
-        }
-        NAMED_SCRATCH.with(|cell| {
-            let mut buf = cell.borrow_mut();
-            let hi_limit = crate::mem::sparse::POOL_BASE + crate::mem::sparse::POOL_SIZE;
-            // The weak names apart: they don't touch a frozen stamp
-            // (`mem::sparse::hold`). First, so that the strong ones inside
-            // them (most) find their chunks stamped. Then the names of the
-            // lists with a broad one (`mem::sparse::strong`), as broad, and
-            // last every one that is not.
-            for kind in 0..3 {
-                buf.clear();
-                for l in lists {
-                    let ranges = match (kind, &l.named_exact) {
-                        (0, _) => &l.named_weak,
-                        (1, None) => continue,
-                        (1, _) => &l.named,
-                        (_, exact) => exact.as_ref().unwrap_or(&l.named),
-                    };
-                    for &r in ranges {
-                        #[allow(clippy::unnecessary_min_or_max)]
-                        let s = r.start.max(crate::mem::sparse::POOL_BASE);
-                        let e = r.end.min(hi_limit);
-                        if s < e {
-                            let p0 = ((s - crate::mem::sparse::POOL_BASE) / PAGE) * PAGE;
-                            let p1 = (e - crate::mem::sparse::POOL_BASE).div_ceil(PAGE) * PAGE;
-                            buf.push((p0, p1));
-                        }
-                    }
-                }
-                coalesce_pool_ranges(&mut buf);
-                for &(s, e) in buf.iter() {
-                    match kind {
-                        0 => pool.stamp_weak(q, v, s, e - s),
-                        1 => pool.stamp_broad(q, v, s, e - s),
-                        _ => pool.stamp(q, v, s, e - s),
-                    }
-                }
-                if kind == 2 {
-                    pool.log_names(q, v, &buf);
-                }
-            }
-        });
     }
 
     /// Every release's [`MemCounters`] added up since this was made: what the
@@ -2910,7 +2830,10 @@ impl MemRelease {
             defer_remap_flush,
             early,
             hot,
+            between,
         } = opts;
+        let nothing: &mut dyn FnMut() = &mut || {};
+        let between = between.unwrap_or(nothing);
         let _t = Meter(&BEFORE_NS, std::time::Instant::now());
         // Wave 28B (`victory_mem::w28b`), read once for this release.
         let w28 = victory_mem::w28b::on();
@@ -2944,6 +2867,7 @@ impl MemRelease {
             let par = |items: usize, f: &(dyn Fn(usize, usize) + Sync)| {
                 par_run(w28, threads.min(items).max(1), items, f)
             };
+            between();
             let t = std::time::Instant::now();
             // The wait for a hash made ahead is `begin.hot`'s too.
             engine.set_hot_early(hot.and_then(hot_early::HotTicket::finish));
@@ -2953,6 +2877,7 @@ impl MemRelease {
             rel_span(13, t);
             plan
         };
+        between();
         // The budget's reclaim, before the binds are taken so its zero binds
         // go out in this release and its backings are freed at its epoch.
         let t_reclaim = std::time::Instant::now();
@@ -3016,6 +2941,7 @@ impl MemRelease {
         engine.backed_many(&backed);
         rel_sub(10, t_backed.elapsed().as_nanos() as u64);
         counters.backed_pages = backed.len() as u64;
+        between();
         // Guards before any byte is read: a CPU write after this point is
         // logged for the next release (module doc).
         let t_arm = std::time::Instant::now();
@@ -3042,6 +2968,7 @@ impl MemRelease {
             report_final_violations(engine);
         }
 
+        between();
         // The binds, queued into the pool before any copy target is chosen: a
         // title thread's `map`/`unmap` after `take_binds` waits for the next
         // release, and the pool's own record of what is bound (not the
@@ -3172,6 +3099,7 @@ impl MemRelease {
             flushed = Some(self.flush_binds(dev, names, reserve, early)?);
             early_ns = t_flush.elapsed().as_nanos() as u64;
         }
+        between();
         let t_prep2 = std::time::Instant::now();
         // Wave 33: `pushes` is already sorted by `run.page`. When `fills` is
         // empty (99% of submissions), build `pages` and `push_page_idx` in one
@@ -3243,8 +3171,9 @@ impl MemRelease {
         let mut copy_ns = 0u64;
         engine.with_page_bytes(&pages, &mut |ptrs| {
             let t_ph = std::time::Instant::now();
-            if threads > 1 && fills.len() >= 8 {
-                let mut jobs: Vec<(PhysPage, usize, usize)> = Vec::with_capacity(fills.len());
+            let mut jobs: Vec<(PhysPage, usize, usize)> = Vec::new();
+            if threads > 1 && fills.len() >= fill::MIN {
+                jobs.reserve(fills.len());
                 for (i, &(page, dst)) in fills.iter().enumerate() {
                     let k = pages.binary_search(&page).expect("listed page");
                     match ptrs[k] {
@@ -3267,38 +3196,6 @@ impl MemRelease {
                     let now = std::time::Instant::now();
                     sub::note(sub::Sub::MemBefore, "fill.stage", t_ph, now);
                 }
-                let nf = jobs.len();
-                if nf > 0 {
-                    // One more thread past 6 for every 256 KiB copied
-                    // (`cpu::par_threads`; up to 6: `threads.min(nf)`).
-                    let fill_threads = victory_mem::cpu::par_threads(
-                        (nf as u64 * PAGE) as usize,
-                        COPY_GRAIN,
-                        threads,
-                    )
-                    .min(nf);
-                    let armed = &armed;
-                    par_run(w28, fill_threads, nf, |tid, nthreads| {
-                        let step = nf.div_ceil(nthreads);
-                        let lo = tid * step;
-                        if lo >= nf {
-                            return;
-                        }
-                        let hi = (lo + step).min(nf);
-                        for &(page, src, dst) in &jobs[lo..hi] {
-                            armed.wait_fresh(page);
-                            // SAFETY: each `src` is a pinned `PAGE` title page,
-                            // each `dst` is a disjoint reserved staging slice.
-                            unsafe {
-                                std::ptr::copy_nonoverlapping(
-                                    src as *const u8,
-                                    dst as *mut u8,
-                                    PAGE as usize,
-                                );
-                            }
-                        }
-                    });
-                }
             } else {
                 for (i, &(page, dst)) in fills.iter().enumerate() {
                     let k = pages.binary_search(&page).expect("listed page");
@@ -3318,32 +3215,68 @@ impl MemRelease {
                     }
                 }
             }
+            let nf = jobs.len();
+            let armed = &armed;
+            let guard_ns = AtomicU64::new(0);
+            let fill = |share: usize, shares: usize| {
+                let step = nf.div_ceil(shares);
+                let lo = (share * step).min(nf);
+                for &(page, src, dst) in &jobs[lo..(lo + step).min(nf)] {
+                    let t = crate::list::card_gap::stamping().then(std::time::Instant::now);
+                    armed.wait_fresh(page);
+                    if let Some(t) = t {
+                        guard_ns.fetch_add(t.elapsed().as_nanos() as u64, Ordering::Relaxed);
+                    }
+                    // SAFETY: each `src` is a pinned `PAGE` title page,
+                    // each `dst` is a disjoint reserved staging slice.
+                    unsafe {
+                        std::ptr::copy_nonoverlapping(
+                            src as *const u8,
+                            dst as *mut u8,
+                            PAGE as usize,
+                        );
+                    }
+                }
+            };
+            // One more thread past 6 for every 256 KiB copied
+            // (`cpu::par_threads`; up to 6: `threads.min(nf)`).
+            let fill_threads =
+                victory_mem::cpu::par_threads((nf as u64 * PAGE) as usize, COPY_GRAIN, threads)
+                    .min(nf);
+            let hash_bytes: u64 = pushes.iter().map(|(r, _)| u64::from(r.len)).sum();
+            let beside = w28 && nf > 0 && fill::beside(hash_bytes);
+            if nf > 0 && !beside {
+                par_run(w28, fill_threads, nf, fill);
+            }
             fill_ns = t_ph.elapsed().as_nanos() as u64;
             rel_span(14, t_ph);
-            let t_ph = std::time::Instant::now();
-            for (k, ptr) in ptrs.iter().enumerate() {
-                if ptr.is_none() {
-                    gone[k] = true;
-                }
-            }
-            // Convert to `usize` so scoped worker threads can read the pinned
-            // title page bytes concurrently; every thread joins before this
-            // closure returns.
-            let raw_ptrs: Vec<usize> = ptrs
-                .iter()
-                .map(|p| p.map_or(0, |nn| nn.as_ptr() as usize))
-                .collect();
-            PREHASH_SCRATCH.with(|pre_cell| {
-                JUDGED_SCRATCH.with(|judged_cell| {
-                    let mut prehashed = pre_cell.borrow_mut();
-                    // Wave 49: grow lazily and never zero `0..n` on the main
-                    // thread — `hash_slice` writes every slot in `0..n`
-                    // (`None` when `base == 0`, `Some(...)` otherwise).
-                    if prehashed.len() < n {
-                        prehashed.resize(n, None);
+            let mut runs = || {
+                let t_ph = std::time::Instant::now();
+                for (k, ptr) in ptrs.iter().enumerate() {
+                    if ptr.is_none() {
+                        gone[k] = true;
                     }
-                    let hash_slice =
-                        |lo: usize, dst_slice: &mut [Option<victory_mem::guard::PrehashedRun>]| {
+                }
+                // Convert to `usize` so scoped worker threads can read the pinned
+                // title page bytes concurrently; every thread joins before this
+                // closure returns.
+                let raw_ptrs: Vec<usize> = ptrs
+                    .iter()
+                    .map(|p| p.map_or(0, |nn| nn.as_ptr() as usize))
+                    .collect();
+                PREHASH_SCRATCH.with(|pre_cell| {
+                    JUDGED_SCRATCH.with(|judged_cell| {
+                        let mut prehashed = pre_cell.borrow_mut();
+                        // Wave 49: grow lazily and never zero `0..n` on the main
+                        // thread — `hash_slice` writes every slot in `0..n`
+                        // (`None` when `base == 0`, `Some(...)` otherwise).
+                        if prehashed.len() < n {
+                            prehashed.resize(n, None);
+                        }
+                        let hash_slice = |lo: usize,
+                                          dst_slice: &mut [Option<
+                            victory_mem::guard::PrehashedRun,
+                        >]| {
                             for (j, slot) in dst_slice.iter_mut().enumerate() {
                                 let i = lo + j;
                                 let run = pushes[i].0;
@@ -3382,180 +3315,197 @@ impl MemRelease {
                                 *slot = Some(victory_mem::guard::GuardTable::hash_run(run, bytes));
                             }
                         };
-                    let hash_bytes: u64 = pushes.iter().map(|(r, _)| u64::from(r.len)).sum();
-                    if threads > 1
-                        && n >= 32
-                        && hash_bytes >= victory_mem::engine::p99::par_min_bytes()
-                    {
-                        let pre_ptr = prehashed.as_mut_ptr() as usize;
-                        // `VICTORY_VK_HASH_SPLIT_BYTES` (default on): each
-                        // thread takes an equal share of the bytes, not of the
-                        // runs (a run is 4 KiB to 64 KiB: by count, one thread
-                        // could get most of the bytes and the rest wait).
-                        let ends: Vec<u64> = if hash_split_bytes_on() {
-                            let mut acc = 0u64;
-                            pushes
-                                .iter()
-                                .map(|(r, _)| {
-                                    acc += u64::from(r.len);
-                                    acc
-                                })
-                                .collect()
-                        } else {
-                            Vec::new()
-                        };
-                        // One more thread past 6 for every 512 KiB hashed
-                        // (`cpu::par_threads`; up to 6: `threads`).
-                        let hash_threads =
-                            victory_mem::cpu::par_threads(hash_bytes as usize, HASH_GRAIN, threads);
-                        par_run(w28, hash_threads, n, |tid, nthreads| {
-                            let (lo, hi) = if ends.is_empty() {
-                                let step = n.div_ceil(nthreads);
-                                ((tid * step).min(n), ((tid + 1) * step).min(n))
+                        if threads > 1
+                            && n >= 32
+                            && hash_bytes >= victory_mem::engine::p99::par_min_bytes()
+                        {
+                            let pre_ptr = prehashed.as_mut_ptr() as usize;
+                            // `VICTORY_VK_HASH_SPLIT_BYTES` (default on): each
+                            // thread takes an equal share of the bytes, not of the
+                            // runs (a run is 4 KiB to 64 KiB: by count, one thread
+                            // could get most of the bytes and the rest wait).
+                            let ends: Vec<u64> = if hash_split_bytes_on() {
+                                let mut acc = 0u64;
+                                pushes
+                                    .iter()
+                                    .map(|(r, _)| {
+                                        acc += u64::from(r.len);
+                                        acc
+                                    })
+                                    .collect()
                             } else {
-                                let total = ends[n - 1];
-                                // Every slot of `0..n` is written by exactly
-                                // one share: the first starts at 0, the last
-                                // ends at `n`, and the cuts only go up.
-                                let cut = |t: usize| -> usize {
-                                    if t == 0 {
-                                        return 0;
-                                    }
-                                    if t >= nthreads {
-                                        return n;
-                                    }
-                                    let want = total * t as u64 / nthreads as u64;
-                                    // The first run that ends past `want`.
-                                    ends.partition_point(|&e| e <= want)
+                                Vec::new()
+                            };
+                            // One more thread past 6 for every 512 KiB hashed
+                            // (`cpu::par_threads`; up to 6: `threads`).
+                            let hash_threads = victory_mem::cpu::par_threads(
+                                hash_bytes as usize,
+                                HASH_GRAIN,
+                                threads,
+                            );
+                            par_run(w28, hash_threads, n, |tid, nthreads| {
+                                let (lo, hi) = if ends.is_empty() {
+                                    let step = n.div_ceil(nthreads);
+                                    ((tid * step).min(n), ((tid + 1) * step).min(n))
+                                } else {
+                                    let total = ends[n - 1];
+                                    // Every slot of `0..n` is written by exactly
+                                    // one share: the first starts at 0, the last
+                                    // ends at `n`, and the cuts only go up.
+                                    let cut = |t: usize| -> usize {
+                                        if t == 0 {
+                                            return 0;
+                                        }
+                                        if t >= nthreads {
+                                            return n;
+                                        }
+                                        let want = total * t as u64 / nthreads as u64;
+                                        // The first run that ends past `want`.
+                                        ends.partition_point(|&e| e <= want)
+                                    };
+                                    (cut(tid), cut(tid + 1))
                                 };
-                                (cut(tid), cut(tid + 1))
-                            };
-                            if lo >= hi {
-                                return;
-                            }
-                            let len = hi - lo;
-                            // SAFETY: each `tid` owns the disjoint slice `[lo..lo+len)` of `prehashed`.
-                            let dst_slice = unsafe {
-                                std::slice::from_raw_parts_mut(
-                                    (pre_ptr as *mut Option<victory_mem::guard::PrehashedRun>)
-                                        .add(lo),
-                                    len,
-                                )
-                            };
-                            hash_slice(lo, dst_slice);
-                        });
-                    } else {
-                        hash_slice(0, &mut prehashed[..n]);
-                    }
-                    par_hash_ns = t_ph.elapsed().as_nanos() as u64;
-                    rel_span(3, t_ph);
-
-                    let t_judge = std::time::Instant::now();
-                    let mut judged = judged_cell.borrow_mut();
-                    engine
-                        .guards
-                        .judge_prehashed_opt(&prehashed[..n], &mut judged);
-                    judge_ns = t_judge.elapsed().as_nanos() as u64;
-                    rel_span(4, t_judge);
-
-                    let t_copy = std::time::Instant::now();
-                    let mut budget: u64 = 0;
-                    for (i, &changed) in judged.iter().enumerate() {
-                        if prehashed[i].is_none() {
-                            continue;
-                        }
-                        let (run, _) = pushes[i];
-                        if changed {
-                            counters.pushed_bytes += u64::from(run.len);
-                            budget += u64::from(run.len).next_multiple_of(ALIGN);
+                                if lo >= hi {
+                                    return;
+                                }
+                                let len = hi - lo;
+                                // SAFETY: each `tid` owns the disjoint slice `[lo..lo+len)` of `prehashed`.
+                                let dst_slice = unsafe {
+                                    std::slice::from_raw_parts_mut(
+                                        (pre_ptr as *mut Option<victory_mem::guard::PrehashedRun>)
+                                            .add(lo),
+                                        len,
+                                    )
+                                };
+                                hash_slice(lo, dst_slice);
+                            });
                         } else {
-                            counters.unchanged_bytes += u64::from(run.len);
+                            hash_slice(0, &mut prehashed[..n]);
                         }
-                    }
-                    REL_HASH_STATS[0].fetch_add(1, Ordering::Relaxed);
-                    REL_HASH_STATS[1].fetch_add(n as u64, Ordering::Relaxed);
-                    REL_HASH_STATS[2].fetch_add(
-                        counters.pushed_bytes + counters.unchanged_bytes,
-                        Ordering::Relaxed,
-                    );
-                    REL_HASH_STATS[3].fetch_add(counters.pushed_bytes, Ordering::Relaxed);
-                    if budget > 0 {
-                        if threads > 1 && budget >= 256 * 1024 {
-                            let mut jobs: Vec<(usize, usize, usize)> = Vec::new();
-                            for (i, &changed) in judged.iter().enumerate() {
-                                if !changed {
-                                    continue;
-                                }
-                                let (run, dst) = pushes[i];
-                                let base = raw_ptrs[push_page_idx[i]];
-                                if base != 0 {
-                                    if let Some(dst_ptr) =
-                                        sink.reserve(dst, u64::from(run.len), budget)
-                                    {
-                                        jobs.push((
-                                            base + run.offset as usize,
-                                            dst_ptr as usize,
-                                            run.len as usize,
-                                        ));
-                                    }
-                                }
-                                budget -= u64::from(run.len).next_multiple_of(ALIGN);
+                        par_hash_ns = t_ph.elapsed().as_nanos() as u64;
+                        rel_span(3, t_ph);
+
+                        let t_judge = std::time::Instant::now();
+                        let mut judged = judged_cell.borrow_mut();
+                        engine
+                            .guards
+                            .judge_prehashed_opt(&prehashed[..n], &mut judged);
+                        judge_ns = t_judge.elapsed().as_nanos() as u64;
+                        rel_span(4, t_judge);
+
+                        let t_copy = std::time::Instant::now();
+                        let mut budget: u64 = 0;
+                        for (i, &changed) in judged.iter().enumerate() {
+                            if prehashed[i].is_none() {
+                                continue;
                             }
-                            let nc = jobs.len();
-                            if nc > 0 {
-                                // One more thread past 6 for every 256 KiB
-                                // copied (`cpu::par_threads`; up to 6:
-                                // `threads.min(nc)`).
-                                let copy_bytes: usize = jobs.iter().map(|j| j.2).sum();
-                                let copy_threads =
-                                    victory_mem::cpu::par_threads(copy_bytes, COPY_GRAIN, threads)
-                                        .min(nc);
-                                par_run(w28, copy_threads, nc, |tid, nthreads| {
-                                    let step = nc.div_ceil(nthreads);
-                                    let lo = tid * step;
-                                    if lo >= nc {
-                                        return;
+                            let (run, _) = pushes[i];
+                            if changed {
+                                counters.pushed_bytes += u64::from(run.len);
+                                budget += u64::from(run.len).next_multiple_of(ALIGN);
+                            } else {
+                                counters.unchanged_bytes += u64::from(run.len);
+                            }
+                        }
+                        REL_HASH_STATS[0].fetch_add(1, Ordering::Relaxed);
+                        REL_HASH_STATS[1].fetch_add(n as u64, Ordering::Relaxed);
+                        REL_HASH_STATS[2].fetch_add(
+                            counters.pushed_bytes + counters.unchanged_bytes,
+                            Ordering::Relaxed,
+                        );
+                        REL_HASH_STATS[3].fetch_add(counters.pushed_bytes, Ordering::Relaxed);
+                        if budget > 0 {
+                            if threads > 1 && budget >= 256 * 1024 {
+                                let mut jobs: Vec<(usize, usize, usize)> = Vec::new();
+                                for (i, &changed) in judged.iter().enumerate() {
+                                    if !changed {
+                                        continue;
                                     }
-                                    let hi = (lo + step).min(nc);
-                                    for &(src, dst, len) in &jobs[lo..hi] {
-                                        // SAFETY: `src` is a pinned title page slice,
-                                        // `dst` is a disjoint reserved staging slice.
-                                        unsafe {
-                                            std::ptr::copy_nonoverlapping(
-                                                src as *const u8,
-                                                dst as *mut u8,
-                                                len,
-                                            );
+                                    let (run, dst) = pushes[i];
+                                    let base = raw_ptrs[push_page_idx[i]];
+                                    if base != 0 {
+                                        if let Some(dst_ptr) =
+                                            sink.reserve(dst, u64::from(run.len), budget)
+                                        {
+                                            jobs.push((
+                                                base + run.offset as usize,
+                                                dst_ptr as usize,
+                                                run.len as usize,
+                                            ));
                                         }
                                     }
-                                });
-                            }
-                        } else {
-                            for (i, &changed) in judged.iter().enumerate() {
-                                if !changed {
-                                    continue;
+                                    budget -= u64::from(run.len).next_multiple_of(ALIGN);
                                 }
-                                let (run, dst) = pushes[i];
-                                let base = raw_ptrs[push_page_idx[i]];
-                                if base != 0 {
-                                    // SAFETY: `base` is valid for `PAGE` bytes for
-                                    // this call and `offset + len <= PAGE` was checked.
-                                    let bytes = unsafe {
-                                        std::slice::from_raw_parts(
-                                            (base as *const u8).add(run.offset as usize),
-                                            run.len as usize,
-                                        )
-                                    };
-                                    sink.put(dst, bytes, budget);
+                                let nc = jobs.len();
+                                if nc > 0 {
+                                    // One more thread past 6 for every 256 KiB
+                                    // copied (`cpu::par_threads`; up to 6:
+                                    // `threads.min(nc)`).
+                                    let copy_bytes: usize = jobs.iter().map(|j| j.2).sum();
+                                    let copy_threads = victory_mem::cpu::par_threads(
+                                        copy_bytes, COPY_GRAIN, threads,
+                                    )
+                                    .min(nc);
+                                    par_run(w28, copy_threads, nc, |tid, nthreads| {
+                                        let step = nc.div_ceil(nthreads);
+                                        let lo = tid * step;
+                                        if lo >= nc {
+                                            return;
+                                        }
+                                        let hi = (lo + step).min(nc);
+                                        for &(src, dst, len) in &jobs[lo..hi] {
+                                            // SAFETY: `src` is a pinned title page slice,
+                                            // `dst` is a disjoint reserved staging slice.
+                                            unsafe {
+                                                std::ptr::copy_nonoverlapping(
+                                                    src as *const u8,
+                                                    dst as *mut u8,
+                                                    len,
+                                                );
+                                            }
+                                        }
+                                    });
                                 }
-                                budget -= u64::from(run.len).next_multiple_of(ALIGN);
+                            } else {
+                                for (i, &changed) in judged.iter().enumerate() {
+                                    if !changed {
+                                        continue;
+                                    }
+                                    let (run, dst) = pushes[i];
+                                    let base = raw_ptrs[push_page_idx[i]];
+                                    if base != 0 {
+                                        // SAFETY: `base` is valid for `PAGE` bytes for
+                                        // this call and `offset + len <= PAGE` was checked.
+                                        let bytes = unsafe {
+                                            std::slice::from_raw_parts(
+                                                (base as *const u8).add(run.offset as usize),
+                                                run.len as usize,
+                                            )
+                                        };
+                                        sink.put(dst, bytes, budget);
+                                    }
+                                    budget -= u64::from(run.len).next_multiple_of(ALIGN);
+                                }
                             }
                         }
-                    }
-                    copy_ns = t_copy.elapsed().as_nanos() as u64;
-                    rel_span(5, t_copy);
+                        copy_ns = t_copy.elapsed().as_nanos() as u64;
+                        rel_span(5, t_copy);
+                    });
                 });
-            });
+            };
+            if beside {
+                let shares = par_shares(fill_threads, nf);
+                let (ran, left) = super::claim_pool::beside(shares, fill, || {
+                    runs();
+                    std::time::Instant::now()
+                });
+                note_ran(shares, ran);
+                fill_ns += left.elapsed().as_nanos() as u64;
+                rel_span(14, left);
+            } else {
+                runs();
+            }
+            FILL_GUARD_NS.fetch_add(guard_ns.into_inner(), Ordering::Relaxed);
         });
         armed.wait();
         let wpb_total = t_wpb.elapsed().as_nanos() as u64;
@@ -3589,6 +3539,7 @@ impl MemRelease {
             return Err(e);
         }
 
+        between();
         // The binds in one flush (the transfer queue is touched only here).
         // H29: a remap batch, when the caller asks, is left queued for its
         // `flush_deferred` (nothing below reads `binds_at`).
