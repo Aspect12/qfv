@@ -28,7 +28,7 @@ pub fn run(
     // (`prewarm`): a cold start never sits silent on a black screen.
     if execute {
         victory_gpu::splash::open("Starting...");
-        crate::prewarm::gate();
+        crate::prewarm::gate(exe);
         victory_gpu::splash::set("Starting the game...", "", None);
         victory_gpu::splash::follow_boot();
     }

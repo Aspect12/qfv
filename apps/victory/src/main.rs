@@ -339,6 +339,9 @@ fn main() -> Result<()> {
             }
         );
         vk_env::export_defaults(series_s);
+        if matches!(cli.command, Command::Run { execute: true, .. }) {
+            vk_env::export_fault_dump();
+        }
     }
     match cli.command {
         Command::Inspect {

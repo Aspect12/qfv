@@ -99,6 +99,7 @@ Common switches:
 | `VICTORY_CAPTURE=<dir>` | Save presented frames (powers of two, or `VICTORY_CAPTURE_FRAMES=<list>`) |
 | `VICTORY_DUMP_TARGETS=1` | With `VICTORY_CAPTURE`, save every render target of captured frames |
 | `VICTORY_VK_VVL=1` | Khronos Vulkan validation layer (`VICTORY_VK_VVL_SYNC=1` and `VICTORY_VK_VVL_GPUAV=1` add extra checks) |
+| `VICTORY_VK_FAULT_DUMP=<file>` | Where the driver's report of a GPU crash (device loss) is saved. On by default, in release builds too: `victory run --execute` and the launcher write `logs\vk-fault.bin` in the data directory. `0` turns it off |
 | `VICTORY_SHADER_LOOP_LIMIT=<n>` | Stop translated shader loops after `n` iterations per lane, those of ray queries too (no limit unless set) |
 | `VICTORY_SHADER_RECONVERGE=0` | Do not ask the driver to keep a pixel's helper lanes in loops that wait for the first lane (AMD's own driver is never asked: its compiler crashes on it) |
 | `VICTORY_SHADER_POINT_ROUND=0` | Cut the coordinates of point samples in compute programs as the card does, instead of rounding them as the console does |

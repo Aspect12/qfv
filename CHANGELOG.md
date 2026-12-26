@@ -2,8 +2,13 @@
 
 All notable changes to QFV are documented in this file.
 
-## Unreleased
+## v0.4.1 — unreleased
 
+- **No crash in AMD's own driver while shaders are compiled:** the driver's shader compiler crashed on pixel shaders that ask it to keep helper lanes in loops, which v0.4.0 began to do. It is no longer asked on AMD (`VICTORY_SHADER_RECONVERGE`), and on no card where the rules of SPIR-V do not allow it.
+- **Decoding textures on the card no longer uses pipeline robustness where the driver does not have it,** such as AMD's.
+- **`victory run` without a configured game folder prepares shaders again:** The shader preparation before the game starts now uses the `shaders.rpf` beside the executable you run. Before, it stopped with *"--all-compute needs the game's shaders.rpf"* and the shaders compiled while you played.
+- **GPU fault dumps are on by default (`VICTORY_VK_FAULT_DUMP`):** After a GPU crash, the launcher and `victory run --execute` save the driver's report as `logs\vk-fault.bin` in the data folder. It costs nothing until a crash. To turn it off, use *"Save GPU fault dump on crash"* in the launcher, or set `VICTORY_VK_FAULT_DUMP=0`. If you saved launcher settings with v0.4.0, the switch stays as it was saved there (off unless you had turned it on).
+- **Scrolled launcher pages no longer show ghost cards:** The lighting stayed at each card's unscrolled place, so the outlines of the cards were left behind when you scrolled. It now moves with the cards and stops at the edge of the page.
 - **Streaming VRAM budget no longer starves the title (`VICTORY_HOOK_VRAM_BUDGET`):** Unread memory that Windows leaves off the card counted as a shortage even with free VRAM beside it, which cut the streaming pool and kept it cut (pop-in, bare interiors, a mission scene that did not load). Only memory that really does not fit counts now, the cap always lets go once it fits, and it stays under half of the pool for five minutes at most.
 
 ### Frame pacing
@@ -26,7 +31,7 @@ All notable changes to QFV are documented in this file.
 - The card timeline says what the game's submitting thread sleeps on while the card is dry (`title:wait_obj`, `title:wait_multi`, `title:wait_addr`, `title:sleep`; `asleep on: semaphore:<handle>@<caller>=<ms>/<gaps>`), for waits of 0.2 ms and more.
 - `vk sync_heaps slow:` says how many of the pieces the submitting thread did itself (`mine=9/41`).
 - **A draw or dispatch looks only at what changed (`VICTORY_VK_REC_LEAN`):** the recorder's own part of a call takes about 25 to 45 % less time in a bench, and an unchanged vertex buffer is bound again only behind a new pipeline. A list also adds up its counters once, when it ends.
-- Two parts of the last wave are off again, since they cost more than they saved in a drive. `VICTORY_VK_SPARSE_DEFER=1` sends a sparse bind only with the first release that can reach its page. `VICTORY_VK_SPARSE_SPLIT_WAIT=1` sends a long bind flush in two.
+- Two more parts are there but off by default, since they cost more than they saved in a drive. `VICTORY_VK_SPARSE_DEFER=1` sends a sparse bind only with the first release that can reach its page. `VICTORY_VK_SPARSE_SPLIT_WAIT=1` sends a long bind flush in two.
 - `h30_sparse=` tells the names of 1 to 16 MB that remaps wait for apart by size (`strong_by=[buf1-4m= buf4-8m= buf8-16m=]`) and by the kind of view (`strong_kinds=[srv:1-4m= uav:4-8m= ...]`). `srv_unk:` are the root SRVs whose length is our guess; they show with `VICTORY_VK_SPARSE_SRV_UNKNOWN_BROAD=0` only.
 - The card timeline says how much of the time between a list's `Reset` and `Close` its thread had a processor (`title:record:`), for the whole window and for each long gap.
 - **Taking idle pages back from the sparse pool is spread over frames (`VICTORY_VK_RECLAIM_FRAME_PAGES`, 128 a frame) only while the pool has free pages and the card is under 88 % of its budget.** When it is short, the pages go as fast as the releases ask, and no longer wait for a release that rebinds something anyway.

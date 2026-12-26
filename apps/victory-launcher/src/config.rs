@@ -380,7 +380,8 @@ pub struct Settings {
     /// frame rate.
     pub stream_boost: bool,
     /// `VICTORY_VK_FAULT_DUMP`: the driver's report of a GPU crash, saved in
-    /// the logs folder.
+    /// the logs folder. On by default: it costs nothing until a crash.
+    #[serde(default = "yes")]
     pub fault_dump: bool,
     /// The sign-in in which the launcher gave the account the "Lock pages in
     /// memory" right (`lock_pages`); empty: never.
@@ -434,7 +435,7 @@ impl Default for Settings {
             fps_limit: FpsLimit::default(),
             generic_hid_pads: true,
             stream_boost: false,
-            fault_dump: false,
+            fault_dump: true,
             lock_pages_session: String::new(),
             compile_threads: 0,
             extra_env: String::new(),
@@ -672,7 +673,7 @@ mod tests {
             fps_limit: FpsLimit::Fps90,
             generic_hid_pads: false,
             stream_boost: true,
-            fault_dump: true,
+            fault_dump: false,
             lock_pages_session: "0:3e7a1".into(),
             compile_threads: 7,
             extra_env: "VICTORY_X=1\n# note\nVICTORY_Y = two words\n".into(),
@@ -757,8 +758,9 @@ mod tests {
         assert_eq!(s.present, PresentMode::Immediate);
         assert_eq!(s.fps_limit, FpsLimit::Uncapped);
         assert!(s.generic_hid_pads);
-        // The v0.4.0 opt-ins.
-        assert!(!s.stream_boost && !s.fault_dump);
+        // v0.4.0's switches: the streaming boost is an opt-in, the GPU fault
+        // dump is on.
+        assert!(!s.stream_boost && s.fault_dump);
         assert_eq!(s.lock_pages_session, "");
         // Shaders are prepared before Play unless turned off.
         assert!(s.auto_prepare);
