@@ -37,6 +37,7 @@
 //! [`stamping`]), and the extension is not enabled otherwise.
 
 pub(crate) mod sub;
+pub mod title;
 pub mod waits;
 
 use ash::vk;
@@ -635,6 +636,8 @@ pub(crate) struct Taken {
     pub(crate) dropped: u64,
     pub(crate) host: Vec<(Host, Instant, Instant)>,
     pub(crate) subs: Vec<sub::SubSpan<Instant>>,
+    /// The title's threads ([`title`]).
+    pub(crate) title: Vec<title::Thread<Instant>>,
     pub(crate) calib: Option<(u64, Instant)>,
     pub(crate) calib_close: Option<(u64, Instant)>,
     pub(crate) open: Option<Instant>,
@@ -687,6 +690,7 @@ pub(crate) fn take() -> Option<Taken> {
         dropped: std::mem::take(&mut s.dropped),
         host: std::mem::take(&mut s.host),
         subs: std::mem::take(&mut s.subs),
+        title: title::take(),
         calib: s.calib,
         calib_close: s.calib_close,
         open: s.open,

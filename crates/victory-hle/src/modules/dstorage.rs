@@ -25,6 +25,8 @@ use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicU64, AtomicUsize
 use std::sync::{Condvar, Mutex, MutexGuard, OnceLock};
 
 use victory_formats::bcpack::{self, Layout, Tables};
+use victory_gpu::title_timeline::{self, Title};
+use victory_mem::ceiling;
 use windows_sys::Win32::Storage::FileSystem::FILE_FLAG_OVERLAPPED;
 
 use super::xasync::{E_INVALIDARG, E_NOTIMPL, E_PENDING};
@@ -397,6 +399,7 @@ extern "system" fn status_result(this: Array, index: u32) -> HRESULT {
 extern "system" fn is_complete(this: Array, index: u32) -> bool {
     let done = status_result(this, index) != E_PENDING;
     if !done {
+        title_timeline::poll(Title::DstorageWait);
         title_waits();
     }
     done
@@ -737,22 +740,78 @@ fn scheduler() -> Option<&'static Scheduler> {
     Some(scheduler)
 }
 
+/// The lanes' lock, its holder at the ceiling (`victory_mem::ceiling`;
+/// `VICTORY_DSTORAGE_CEILING`, on; `=0` off).
+///
+/// The workers run below normal, under the title's job threads, which keep every
+/// processor of a 6-core PC busy, and each takes this lock four times or more a
+/// read. The title's streaming takes it for each request it enqueues and at
+/// each Submit. A worker that lost its processor with the lock held stopped all
+/// of them, the late workers too, until the job threads left it one.
+///
+/// A worker that waits for work keeps the ceiling while it sleeps: it wakes
+/// with the lock, and goes back to its own priority as it lets go.
+struct Held<'a> {
+    /// Let go first, then the priority.
+    held: MutexGuard<'a, Lanes>,
+    _up: Option<ceiling::Ceiling>,
+}
+
+impl<'a> Held<'a> {
+    fn raise() -> Option<ceiling::Ceiling> {
+        static ON: OnceLock<bool> = OnceLock::new();
+        let on = *ON.get_or_init(|| {
+            std::env::var("VICTORY_DSTORAGE_CEILING").map_or(true, |v| v.trim() != "0")
+        });
+        on.then(ceiling::raise)
+    }
+
+    /// Lets the lock go until `cv` is notified.
+    fn wait(self, cv: &Condvar) -> Held<'a> {
+        let Held { held, _up } = self;
+        Held {
+            held: cv.wait(held).unwrap_or_else(|e| e.into_inner()),
+            _up,
+        }
+    }
+}
+
+impl std::ops::Deref for Held<'_> {
+    type Target = Lanes;
+    fn deref(&self) -> &Lanes {
+        &self.held
+    }
+}
+
+impl std::ops::DerefMut for Held<'_> {
+    fn deref_mut(&mut self) -> &mut Lanes {
+        &mut self.held
+    }
+}
+
 impl Scheduler {
-    fn lock(&self) -> MutexGuard<'_, Lanes> {
+    fn lock(&self) -> Held<'_> {
+        let up = Held::raise();
         // Wave 27B's line: a worker's wait for the lanes' lock, when it had
         // to wait (tried first: an uncontended take costs no clock read).
         match self.lanes.try_lock() {
-            Ok(lanes) => return lanes,
-            Err(std::sync::TryLockError::Poisoned(e)) => return e.into_inner(),
+            Ok(held) => return Held { held, _up: up },
+            Err(std::sync::TryLockError::Poisoned(e)) => {
+                return Held {
+                    held: e.into_inner(),
+                    _up: up,
+                };
+            }
             Err(std::sync::TryLockError::WouldBlock) => {}
         }
+        let _title = (!prof::on_worker()).then(|| title_timeline::span(Title::DstorageWait));
         let started = std::time::Instant::now();
-        let lanes = self.lanes.lock().unwrap_or_else(|e| e.into_inner());
+        let held = self.lanes.lock().unwrap_or_else(|e| e.into_inner());
         if prof::on_worker() {
             w27b::add(w27b::C::LockNs, started.elapsed().as_nanos() as u64);
             w27b::add(w27b::C::LockWaits, 1);
         }
-        lanes
+        Held { held, _up: up }
     }
 
     /// Moves queue `id`'s enqueued commands to the workers and wakes them,
@@ -761,7 +820,7 @@ impl Scheduler {
     /// under the lock before it waits, a worker that finishes starts the
     /// next itself, and a start refused for staging sets `starved`, which
     /// wakes them all at the next finish. Otherwise all of them, as before.
-    fn submit_and_wake(&self, mut lanes: MutexGuard<'_, Lanes>, id: u64) {
+    fn submit_and_wake(&self, mut lanes: Held<'_>, id: u64) {
         let reads = lanes.submit(id);
         let lanes = self.settle(lanes, id);
         self.wake(lanes, reads);
@@ -780,7 +839,7 @@ impl Scheduler {
         result: Result<(), HRESULT>,
         written: super::xmem::Written,
         started: std::time::Instant,
-    ) -> MutexGuard<'_, Lanes> {
+    ) -> Held<'_> {
         // The engine hooks' streamed textures (`victory_gpu::mips_hooks`):
         // a read into a layer's region has landed, before the status entry
         // behind it is written.
@@ -814,7 +873,7 @@ impl Scheduler {
     /// status entries go in queue order, each after every write before it
     /// was told. Another thread's flush in progress picks up what this one
     /// readied. Takes and returns the lock.
-    fn settle<'a>(&'a self, mut lanes: MutexGuard<'a, Lanes>, id: u64) -> MutexGuard<'a, Lanes> {
+    fn settle<'a>(&'a self, mut lanes: Held<'a>, id: u64) -> Held<'a> {
         loop {
             let Some(lane) = lanes.lanes.get_mut(&id) else {
                 return lanes;
@@ -843,7 +902,7 @@ impl Scheduler {
     /// Wakes workers for `reads` reads just submitted (all of them when
     /// reads run one at a time, or there are as many reads as workers),
     /// letting the lock go first.
-    fn wake(&self, mut lanes: MutexGuard<'_, Lanes>, reads: usize) {
+    fn wake(&self, mut lanes: Held<'_>, reads: usize) {
         let workers = lanes.workers;
         // With `VICTORY_DSTORAGE_WAKE_TRIM`, no more than the bound leaves
         // room for.
@@ -991,10 +1050,7 @@ fn work(scheduler: &'static Scheduler) {
             lanes.capped += 1;
         }
         let Some(job) = (if bounded { None } else { lanes.start() }) else {
-            lanes = scheduler
-                .work
-                .wait(lanes)
-                .unwrap_or_else(|e| e.into_inner());
+            lanes = lanes.wait(&scheduler.work);
             continue;
         };
         lanes = run(scheduler, lanes, job);
@@ -1004,11 +1060,7 @@ fn work(scheduler: &'static Scheduler) {
 /// Runs a started read on this worker, to its end or until the card's batcher
 /// has it: outside the lanes' lock, counted in `active`. Takes and returns the
 /// lock.
-fn run<'a>(
-    scheduler: &'a Scheduler,
-    mut lanes: MutexGuard<'a, Lanes>,
-    job: Job,
-) -> MutexGuard<'a, Lanes> {
+fn run<'a>(scheduler: &'a Scheduler, mut lanes: Held<'a>, job: Job) -> Held<'a> {
     lanes.active += 1;
     drop(lanes);
     let started = std::time::Instant::now();
@@ -2372,10 +2424,7 @@ fn close_lane(id: u64) {
         .get(&id)
         .is_some_and(|l| !l.running.is_empty() || l.flushing)
     {
-        lanes = scheduler
-            .finished
-            .wait(lanes)
-            .unwrap_or_else(|e| e.into_inner());
+        lanes = lanes.wait(&scheduler.finished);
     }
     // What finished reads wrote is told, and status entries already
     // readied are written, as they would have been without batching.
@@ -2504,10 +2553,8 @@ fn queue(this: QueueRef, command: Command) {
             scheduler.work.notify_all();
             lanes = scheduler.settle(lanes, id);
         }
-        lanes = scheduler
-            .finished
-            .wait(lanes)
-            .unwrap_or_else(|e| e.into_inner());
+        let _title = title_timeline::span(Title::DstorageWait);
+        lanes = lanes.wait(&scheduler.finished);
     }
     let Some(lane) = lanes.lanes.get_mut(&id) else {
         return;

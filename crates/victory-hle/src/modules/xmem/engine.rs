@@ -72,6 +72,7 @@ use std::sync::{
     Weak,
 };
 
+use victory_gpu::title_timeline::{self, Title};
 use victory_mem::ceiling;
 use victory_mem::engine::{PageBytes, Protector, Touch};
 use victory_mem::guard::{GuardOp, Protect, UNIT};
@@ -1445,6 +1446,7 @@ unsafe extern "system" fn on_fault(info: *mut EXCEPTION_POINTERS) -> i32 {
     // The faulting thread (often the title's streaming thread, below its job
     // threads) takes locks the submitter wants.
     let _up = ceiling::raise();
+    let _title = title_timeline::span(Title::Fault);
     let touch = {
         let _at = shadow::fault_page(addr - offset as usize, page);
         s.engine.on_touch(page, offset, write)

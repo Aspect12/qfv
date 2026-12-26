@@ -288,6 +288,7 @@ extern "system" fn list_type(this: This) -> u32 {
 pub(crate) extern "system" fn close(this: This) -> HRESULT {
     // Under vk the recording is finished (P5); a failure stays on the list
     // and its Execute skips it.
+    crate::title_timeline::recording(false);
     #[cfg(windows)]
     if let Some(mut side) = vk_side(this) {
         side.close();
@@ -304,6 +305,7 @@ pub(crate) extern "system" fn reset(this: This, allocator: This, pipeline: This)
     // test's threads keep theirs).
     #[cfg(all(windows, not(test)))]
     crate::record_priority::on_reset();
+    crate::title_timeline::recording(true);
     // Under vk the old recording is dropped (its arena goes back) and a new
     // one begins (P5); the upload memory of the old one goes as it does
     // below.

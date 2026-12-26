@@ -69,9 +69,11 @@ pub(crate) enum Phase {
     MapCommit,
     MapUnmapView,
     MapCommitSkipped,
+    /// The same for our own view of a section (`VICTORY_ALIAS_CUTS`).
+    AliasCommitSkipped,
 }
 
-pub(crate) const PHASES: usize = 31;
+pub(crate) const PHASES: usize = 32;
 
 const NAMES: [&str; PHASES] = [
     "read",
@@ -105,6 +107,7 @@ const NAMES: [&str; PHASES] = [
     "map_commit",
     "map_unmap",
     "commit_skipped",
+    "alias_commit_skipped",
 ];
 
 /// Lock waits lie inside other phases.
@@ -450,7 +453,7 @@ mod tests {
 
     #[test]
     fn names_match_phases() {
-        assert_eq!(PHASES, Phase::MapCommitSkipped as usize + 1);
+        assert_eq!(PHASES, Phase::AliasCommitSkipped as usize + 1);
         assert_eq!(NAMES[Phase::RetrySleep as usize], "retry_sleep");
         assert_eq!(NAMES[Phase::PageNotify as usize], "page_notify");
         assert_eq!(NAMES[Phase::PhysicalLock as usize], "lock_physical");

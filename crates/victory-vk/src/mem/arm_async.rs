@@ -147,7 +147,7 @@ impl ArmTicket {
             return;
         };
         let t = std::time::Instant::now();
-        work.rearm_parts().for_each(|i| work.need(i));
+        work.need_all(work.rearm_parts());
         if !self.fresh.is_empty() {
             for p in pages {
                 if let Some(&k) = self.fresh.get(&p) {
@@ -166,7 +166,7 @@ impl ArmTicket {
         };
         match self.fresh.get(&page) {
             Some(&k) => work.need(work.part_of(k)),
-            None => work.all_parts().for_each(|i| work.need(i)),
+            None => work.need_all(work.all_parts()),
         }
     }
 
@@ -176,7 +176,7 @@ impl ArmTicket {
             return;
         };
         let t = std::time::Instant::now();
-        work.all_parts().for_each(|i| work.need(i));
+        work.need_all(work.all_parts());
         victory_mem::w28b::add_since(self.on, victory_mem::w28b::C_ARM_WAIT_NS, t);
     }
 }

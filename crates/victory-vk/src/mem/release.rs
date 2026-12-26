@@ -1377,6 +1377,16 @@ fn rel_sub_max(i: usize, ns: u64) {
     }
 }
 
+/// Phase `i` of the release under way ran from `from` until now: on the card
+/// timeline, inside its `sub:mem_before`.
+fn rel_span(i: usize, from: std::time::Instant) {
+    use crate::list::card_gap::sub;
+    if crate::list::card_gap::stamping() {
+        let now = std::time::Instant::now();
+        sub::note(sub::Sub::MemBefore, REL_SUB_NAMES[i], from, now);
+    }
+}
+
 /// Tells the card timeline this release's longest phase (`begin` by its part).
 fn note_longest_phase() {
     if !crate::list::card_gap::stamping() {
@@ -2940,6 +2950,7 @@ impl MemRelease {
             victory_mem::engine::note_begin_hot(t.elapsed().as_nanos() as u64);
             let plan = engine.begin_submission_opts(frame, &named, skip_hot, Some(&par));
             rel_sub_max(13, t.elapsed().as_nanos() as u64);
+            rel_span(13, t);
             plan
         };
         // The budget's reclaim, before the binds are taken so its zero binds
@@ -2980,6 +2991,7 @@ impl MemRelease {
             bypass: bypassed.iter().map(|&(_, b)| b).collect(),
         };
         rel_sub(8, t_reclaim.elapsed().as_nanos() as u64);
+        rel_span(8, t_reclaim);
         let mut counters = MemCounters {
             refused_runs: plan.push.refused.len() as u64,
             homeless_writes: plan.homeless.len() as u64,
@@ -2999,6 +3011,7 @@ impl MemRelease {
             (pool.buffer, backed)
         };
         rel_sub(9, t_back.elapsed().as_nanos() as u64);
+        rel_span(9, t_back);
         let t_backed = std::time::Instant::now();
         engine.backed_many(&backed);
         rel_sub(10, t_backed.elapsed().as_nanos() as u64);
@@ -3017,6 +3030,7 @@ impl MemRelease {
         engine.take_unkept(&mut plan);
         counters.unchanged_bytes += plan.hot_kept.iter().map(|r| u64::from(r.len)).sum::<u64>();
         rel_sub(0, t_arm.elapsed().as_nanos() as u64);
+        rel_span(0, t_arm);
         // VICTORY_VK_FINAL_CHECK: the final class's verifier (victory-mem
         // `final_class.rs`), outside the arm's time.
         if (victory_mem::final_class::final_chunks_on() || victory_mem::finals::hooked_on())
@@ -3071,6 +3085,7 @@ impl MemRelease {
         };
         let unpinned = engine.take_unpinned();
         rel_sub(1, t_binds.elapsed().as_nanos() as u64);
+        rel_span(1, t_binds);
         if super::copyback::verify_on() {
             armed.wait();
             super::copyback::note_claim_sources(engine, &writes, frame);
@@ -3208,6 +3223,7 @@ impl MemRelease {
         let t_armed = std::time::Instant::now();
         armed.wait_pushes(pushes.iter().map(|p| p.0.page));
         rel_sub(0, t_armed.elapsed().as_nanos() as u64);
+        rel_span(0, t_armed);
         // Wave 33: fused single `with_page_bytes` pass — parallel hash into a
         // reusable TLS scratch buffer (zero 800 KB alloc/zero per sub), batch
         // `judge_prehashed_opt` inside the same closure (`XPageBytes::with`
@@ -3244,6 +3260,12 @@ impl MemRelease {
                             zeros.push(dst);
                         }
                     }
+                }
+                // (Its staging, apart from the copies.)
+                if crate::list::card_gap::stamping() {
+                    use crate::list::card_gap::sub;
+                    let now = std::time::Instant::now();
+                    sub::note(sub::Sub::MemBefore, "fill.stage", t_ph, now);
                 }
                 let nf = jobs.len();
                 if nf > 0 {
@@ -3297,6 +3319,7 @@ impl MemRelease {
                 }
             }
             fill_ns = t_ph.elapsed().as_nanos() as u64;
+            rel_span(14, t_ph);
             let t_ph = std::time::Instant::now();
             for (k, ptr) in ptrs.iter().enumerate() {
                 if ptr.is_none() {
@@ -3425,6 +3448,7 @@ impl MemRelease {
                         hash_slice(0, &mut prehashed[..n]);
                     }
                     par_hash_ns = t_ph.elapsed().as_nanos() as u64;
+                    rel_span(3, t_ph);
 
                     let t_judge = std::time::Instant::now();
                     let mut judged = judged_cell.borrow_mut();
@@ -3432,6 +3456,7 @@ impl MemRelease {
                         .guards
                         .judge_prehashed_opt(&prehashed[..n], &mut judged);
                     judge_ns = t_judge.elapsed().as_nanos() as u64;
+                    rel_span(4, t_judge);
 
                     let t_copy = std::time::Instant::now();
                     let mut budget: u64 = 0;
@@ -3528,6 +3553,7 @@ impl MemRelease {
                         }
                     }
                     copy_ns = t_copy.elapsed().as_nanos() as u64;
+                    rel_span(5, t_copy);
                 });
             });
         });

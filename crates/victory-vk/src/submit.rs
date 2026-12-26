@@ -1374,6 +1374,8 @@ struct Waiter {
     wake: Wake,
     /// When it was registered (`Shared::now_ms`).
     at_ms: u64,
+    /// The thread that waits, for the card timeline.
+    asked: Option<crate::list::card_gap::title::Asked>,
 }
 
 /// T2.3 v2 (run 1670): a completion waiter that has waited long with the
@@ -3511,6 +3513,7 @@ impl Shared {
         use vk::AccessFlags2 as A;
         use vk::PipelineStageFlags2 as S;
         let t_release = std::time::Instant::now();
+        let mut laps = cg::sub::Laps::new();
         let qi = b.qi;
         let dev: &Device = &self.dev;
         let d = &dev.device;
@@ -3566,6 +3569,7 @@ impl Shared {
             }
         };
         part("pre:begin", [0; 3]);
+        laps.lap("begin");
         let mut binds_at = None;
         let mut prepared = None;
         let mut prep_wrote = false;
@@ -3616,6 +3620,7 @@ impl Shared {
             let hot = (ring_take.is_some() && !skip_hot)
                 .then(|| crate::mem::release::hot_early::start(mem.engine()))
                 .flatten();
+            laps.lap("kick");
             let t_take = cg::stamping().then(std::time::Instant::now);
             let took = ring_take.map(|take| take(qi));
             if let Some(t) = t_take {
@@ -3638,6 +3643,7 @@ impl Shared {
                     cg::host(cg::Host::RingEarly, t_dma);
                 }
             }
+            laps.skip();
             // The binds are flushed inside `before`, always signalling
             // (agreed 12-02), so the value is handed as soon as it is given.
             let given = *sent;
@@ -3686,6 +3692,7 @@ impl Shared {
                 early: early.then_some(&send),
                 hot,
             };
+            laps.lap("lanes");
             let t_before = std::time::Instant::now();
             let r = if qbinds {
                 crate::mem::sparse::with_bind_outbox(|| {
@@ -3699,6 +3706,7 @@ impl Shared {
             let mut p = r?;
             posted?;
             cg::host(cg::Host::MemBefore, t_before);
+            laps.skip();
             p.skip_ring_sync = skip_ring || ring_early;
             p.queue_idx = qi as u8;
             p.ring_transfer = ring_on_copy_lane(dev);
@@ -3725,6 +3733,7 @@ impl Shared {
             let made = if dump { self.prelude.pending() } else { 0 };
             prep_wrote |= self.prelude.record_any_on(d, pre, compute_only);
             part("pre:create", [made, 0, 0]);
+            laps.lap("record");
             let t_hook = std::time::Instant::now();
             if let Some(h) = self.on_release.get() {
                 let before = p.uploads.len();
@@ -3788,6 +3797,7 @@ impl Shared {
             SUBMIT_SUB_NS[0].fetch_add(t_hook.elapsed().as_nanos() as u64, Ordering::Relaxed);
             crate::pace::add_since(crate::pace::P::ReleaseHookNs, t_hook);
             cg::host(cg::Host::Hook, t_hook);
+            laps.skip();
             binds_at = p.binds_at;
             prepared = Some(p);
         }
@@ -3840,6 +3850,7 @@ impl Shared {
         part("pre:carrier", [0; 3]);
         cg::end(d, pre, pre_span);
         end(d, pre)?;
+        laps.lap("record2");
         // Per item: its hoisted clamps (a list's first segment) and a title
         // fence's store.
         let mut extra = vec![vk::CommandBuffer::null(); b.items.len()];
@@ -4192,6 +4203,7 @@ impl Shared {
             self.wait_pending(need)?;
             cg::host(cg::Host::WaitPending, t_wp);
         }
+        laps.lap("build");
         let t_qsub = std::time::Instant::now();
         for c in 0..chunk_at.len() - 1 {
             let gs = &groups[chunk_at[c]..chunk_at[c + 1]];
@@ -4266,6 +4278,7 @@ impl Shared {
         }
         SUBMIT_SUB_NS[1].fetch_add(t_qsub.elapsed().as_nanos() as u64, Ordering::Relaxed);
         crate::pipe::phase(crate::pipe::Phase::QueueSubmitted);
+        laps.lap("submit");
         let last = b.items[b.items.len() - 1].item.value;
         debug_assert_eq!(st.sent[qi], last);
         // H33: the ring-lane DMA's pool, once this batch (which waited for
@@ -4284,6 +4297,7 @@ impl Shared {
             let refs: Vec<&Recorded> = seen.iter().map(|id| st.lists[id].rec.rec()).collect();
             mem.stamp_given(qi, last, prepared.as_ref(), &refs, sent);
         }
+        laps.lap("stamp");
         for p in &b.items {
             if let Work::Segment { list, seg } = p.item.work {
                 st.lists[&list].rec.0.pend[seg][qi].fetch_max(p.item.value, Ordering::AcqRel);
@@ -4340,6 +4354,7 @@ impl Shared {
             SUBMIT_SUB_NS[2].fetch_add(t_after.elapsed().as_nanos() as u64, Ordering::Relaxed);
             maybe_log_submit_sub();
         }
+        laps.lap("after");
         self.retire_scratch(sc, epoch_with(st, qi, last));
         // Lists whose last segment went out: their command memory and
         // upload tickets wait for that segment's value (L18).
@@ -4360,6 +4375,7 @@ impl Shared {
         }
         st.kick = true;
         self.cv.notify_all();
+        laps.lap("retire");
         cg::host(cg::Host::Release, t_release);
         Ok((flips, did_mem, led))
     }
@@ -4444,7 +4460,13 @@ impl Shared {
                 .into_iter()
                 .partition(|w| w.slot.value() >= w.value);
             st.waiters = wait;
-            ready.into_iter().map(|w| w.wake).collect()
+            let wake = |w: Waiter| {
+                if let Some(a) = w.asked {
+                    a.met();
+                }
+                w.wake
+            };
+            ready.into_iter().map(wake).collect()
         };
         for w in ready {
             match w {
@@ -4472,6 +4494,7 @@ fn watch(sh: Arc<Shared>) {
     let mut was_done = [0u64; 3];
     // Pump hold: the card's ns per item, per queue.
     let mut rate = crate::submit_hold::RateMeter::new();
+    let mut spare = crate::mem::staging::spare::Maker::default();
     while !sh.stop.load(Ordering::Acquire) {
         // It wakes the title's fence waits and holds the submitter's lock.
         crate::feed_prio::apply_shared(crate::submit_thread_priority());
@@ -4480,6 +4503,7 @@ fn watch(sh: Arc<Shared>) {
                 sh.retire.reached(done);
                 if let Some(ring) = sh.staging.get() {
                     ring.recycle(done);
+                    spare.turn(ring);
                 }
                 done
             }
@@ -5375,6 +5399,10 @@ impl Submitter {
 
     fn waiter(&self, slot: FenceSlot, value: u64, wake: Wake) {
         let at_ms = self.sh.now_ms();
+        // (A callback is a wait of ours, which its caller times.)
+        let asked = matches!(wake, Wake::Event(_))
+            .then(crate::list::card_gap::title::ask)
+            .flatten();
         {
             let mut st = lock(&self.sh.st);
             st.waiters.push(Waiter {
@@ -5382,6 +5410,7 @@ impl Submitter {
                 value,
                 wake,
                 at_ms,
+                asked,
             });
             st.kick = true;
         }
