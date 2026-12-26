@@ -104,6 +104,7 @@ Common switches:
 | `VICTORY_SHADER_POINT_ROUND=0` | Cut the coordinates of point samples in compute programs as the card does, instead of rounding them as the console does |
 | `VICTORY_SHADER_RAY_GUARD=0` | Give ray queries rays that Vulkan has no meaning for (not a number, or between two ends the wrong way round) as they are; without it they miss |
 | `VICTORY_WAVE_IDLE_LOOPS=0` | Let a console wave without a live lane into loops that only scalars end, where a wave64 program is run as two host waves |
+| `VICTORY_VK_DRIVER_CACHE_RESET=0` | Keep an NVIDIA pipeline cache of 3.8 GB or more at startup (removed by default: past 4 GiB the driver finds no new pipeline in it) |
 | `VICTORY_VK_LOD_FADE=0` | Draw objects whole while the title fades them between levels of detail |
 | `VICTORY_VK_WEAK_UNION=0` | Back a page that several textures share in the sparse pool too |
 | `VICTORY_VK_SPARSE_COMPACT=0` | Do not move live pages out of thin blocks of the sparse pool when the card is nearly full |
