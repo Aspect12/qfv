@@ -17,6 +17,85 @@ pub(super) fn write_view(
     write_view_out(b, index, view, snap, None, None)
 }
 
+impl Heap {
+    /// [`mirror()`] of the record `words` that a call just stored at slot
+    /// `index`, which names `view`: nothing is read back.
+    pub(crate) fn mirror_made(&self, index: u32, words: [u32; 3], view: View) {
+        let samplers = self.samplers();
+        if samplers || view_split_on() {
+            return mirror_words(self, index, words);
+        }
+        let Some(b) = active() else { return };
+        if !claimed(self as *const Heap as usize, samplers) {
+            count(EXTRA_HEAP_WRITES, 1);
+            return;
+        }
+        if arch_a::gpu_owned(b, index) && arch_a::single(b, self, index, words) {
+            return;
+        }
+        let _ = write_view(b, index, Some(view), None);
+        if let Some(meta) = table(samplers).slots.get(index as usize) {
+            meta.seen.store(fingerprint(words), Relaxed);
+        }
+    }
+}
+
+std::thread_local! {
+    /// The address table this thread resolved a view in last ([`resolve_now`]).
+    static TABLE: std::cell::RefCell<Option<std::sync::Arc<victory_vk::addr::AddrTable>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// `VICTORY_VK_VIEW_ADDR_KEEP` (on; `=0`: a snapshot a view).
+#[inline]
+fn addr_keep() -> bool {
+    crate::toggled!("VICTORY_VK_VIEW_ADDR_KEEP", on)
+}
+
+/// [`resolve_with`] without a snapshot of the caller's: `Backend::addr` takes a
+/// lock and moves the counts of two tables, which every recording thread did
+/// for every view it made. The table this thread had last is as good while the
+/// engine's ranges are the ones it is of and no arena of the span has changed
+/// (`victory_vk::addr::epoch`, stamped before a changed table is published).
+fn resolve_now(b: &Backend, address: u64, len: u64) -> Option<(u64, victory_mem::Class)> {
+    use victory_vk::addr::epoch;
+    if !addr_keep() || !epoch::on() {
+        return resolve_with(b, None, address, len);
+    }
+    let kept = TABLE.try_with(|t| {
+        let mut t = t.try_borrow_mut().ok()?;
+        if let Some(t) = t.as_deref()
+            && std::ptr::eq(t.ranges(), &*b.engine.ranges())
+            && epoch::span_unchanged(address, len, t.seq())
+        {
+            return resolve_cached(t, address, len);
+        }
+        let now = b.addr();
+        let found = resolve_cached(&now, address, len);
+        *t = Some(now);
+        found
+    });
+    // Not there as it is: the resolver binds a missing arena, or counts a miss.
+    kept.ok()
+        .flatten()
+        .or_else(|| resolve_with(b, None, address, len))
+}
+
+/// The card address range of a view's memory, by the caller's snapshot or this
+/// thread's table.
+#[inline]
+fn resolve_view(
+    b: &Backend,
+    snap: Option<&mut std::sync::Arc<victory_vk::addr::AddrTable>>,
+    address: u64,
+    len: u64,
+) -> Option<(u64, victory_mem::Class)> {
+    match snap {
+        Some(s) => resolve_with(b, Some(s), address, len),
+        None => resolve_now(b, address, len),
+    }
+}
+
 /// [`write_view()`], telling `out` the slot's whole outcome when it is a plain
 /// buffer one ([`Xlat`]: a buffer descriptor, no pin, texel or
 /// acceleration structure), for the sync's translated-record cache, and
@@ -122,7 +201,7 @@ pub(super) fn write_view_out(
             let len = u64::from(size);
             let mut pinned = false;
             let wrote = len > 0
-                && resolve_with(b, snap, address, len).is_some_and(|(card_addr, class)| {
+                && resolve_view(b, snap, address, len).is_some_and(|(card_addr, class)| {
                     let desc = BufferDesc::Cbv {
                         address: card_addr,
                         len,
@@ -161,7 +240,7 @@ pub(super) fn write_view_out(
             };
             let mut pinned = false;
             let wrote = len > 0
-                && resolve_with(b, snap, address, len).is_some_and(|(card_addr, class)| {
+                && resolve_view(b, snap, address, len).is_some_and(|(card_addr, class)| {
                     let desc = match shape {
                         Shape::Texel(format) if both => {
                             texel = Some(BufferDesc::Texel {
