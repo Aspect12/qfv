@@ -2302,11 +2302,12 @@ impl CompilePool {
         }
         crate::pace::add(crate::pace::P::PipeDestroyed, due_fast.len() as u64);
         crate::pace::add(crate::pace::P::PipeEvicted, newly_evicted);
-        if !due_fast.is_empty() || !due_libs.is_empty() || newly_evicted > 0 {
-            let tf = sh
-                .trimmed_fast
-                .fetch_add(due_fast.len() as u64, Ordering::Relaxed)
-                + due_fast.len() as u64;
+        let tf = sh
+            .trimmed_fast
+            .fetch_add(due_fast.len() as u64, Ordering::Relaxed)
+            + due_fast.len() as u64;
+        // A sweep's are destroyed over many frames: a line when the last goes.
+        if (!due_fast.is_empty() && !fast_pending) || !due_libs.is_empty() || newly_evicted > 0 {
             let tl = sh
                 .trimmed_libs
                 .fetch_add(due_libs.len() as u64, Ordering::Relaxed)
