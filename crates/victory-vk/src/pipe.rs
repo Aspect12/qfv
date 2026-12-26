@@ -388,10 +388,16 @@ impl PipeQueue {
     /// before it waits for room: every ring byte its lists read is written
     /// by now, so the drain overlaps the flush ahead of it on the worker.
     pub fn push(&self, job: PipeJob, kind: JobKind) -> Pushed {
-        let stamp = if kind.heavy() {
-            crate::submit::ring_ww_mark()
-        } else {
-            0
+        self.push_stamped(job, kind, 0)
+    }
+
+    /// [`Self::push`] of a flush that was stamped already
+    /// (`submit::ring_kick_ecl_on`); `stamp` 0: it is stamped now.
+    pub fn push_stamped(&self, job: PipeJob, kind: JobKind, stamp: u64) -> Pushed {
+        let stamp = match (kind.heavy(), stamp) {
+            (false, _) => 0,
+            (true, 0) => crate::submit::ring_ww_mark(),
+            (true, s) => s,
         };
         if self.on_worker() {
             return self.inline(job, stamp);
@@ -413,8 +419,22 @@ impl PipeQueue {
     /// Pushes a flush job if there is room now; otherwise hands it back
     /// (never waits). `Ok`: an earlier job's failure not yet reported.
     pub fn try_push_flush(&self, job: PipeJob) -> Result<Option<String>, PipeJob> {
+        self.try_push_flush_stamped(job, 0)
+    }
+
+    /// [`Self::try_push_flush`] of a flush that was stamped already; `stamp` 0:
+    /// it is stamped once taken.
+    pub fn try_push_flush_stamped(
+        &self,
+        job: PipeJob,
+        stamp: u64,
+    ) -> Result<Option<String>, PipeJob> {
+        let stamped = || match stamp {
+            0 => crate::submit::ring_ww_mark(),
+            s => s,
+        };
         if self.on_worker() {
-            return Ok(self.inline(job, crate::submit::ring_ww_mark()).failed);
+            return Ok(self.inline(job, stamped()).failed);
         }
         let mut st = self.inner.lock();
         if st.heavy_out >= self.inner.depth {
@@ -422,8 +442,7 @@ impl PipeQueue {
             return Err(job);
         }
         // H26: stamped only once taken (a refused flush comes back later).
-        let stamp = crate::submit::ring_ww_mark();
-        Ok(self.enqueue(st, job, JobKind::Flush, stamp).failed)
+        Ok(self.enqueue(st, job, JobKind::Flush, stamped()).failed)
     }
 
     fn inline(&self, job: PipeJob, stamp: u64) -> Pushed {
@@ -1443,6 +1462,34 @@ mod tests {
             assert_eq!(p.outstanding(), 0);
             assert_eq!(p.heavy_out(), 0);
         }
+    }
+
+    // `VICTORY_VK_RING_KICK_ECL`: a flush stamped before it is pushed keeps that
+    // stamp, whatever is stamped meanwhile; a light job still has none, and a
+    // flush pushed with none gets a new one.
+    #[test]
+    fn vk_cpu_pipe_a_flush_keeps_the_stamp_it_came_with() {
+        let p = q(2);
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let job = || -> PipeJob {
+            let s = seen.clone();
+            Box::new(move || {
+                s.lock().unwrap().push(job_ring_stamp());
+                Ok(())
+            })
+        };
+        let first = crate::submit::ring_ww_mark();
+        let later = crate::submit::ring_ww_mark();
+        p.push_stamped(job(), JobKind::Flush, first);
+        assert_eq!(p.drain(), None);
+        assert!(p.try_push_flush_stamped(job(), later).is_ok());
+        p.push_stamped(job(), JobKind::Light, later);
+        assert_eq!(p.drain(), None);
+        p.push_stamped(job(), JobKind::Flush, 0);
+        assert_eq!(p.drain(), None);
+        let seen = seen.lock().unwrap().clone();
+        assert_eq!(seen[..3], [first, later, 0]);
+        assert!(first < later && later < seen[3], "{seen:?}");
     }
 
     // H26 Part 2: a flush job sees the ring write-watch stamp taken when it

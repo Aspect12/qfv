@@ -126,6 +126,9 @@ Common switches:
 | `VICTORY_VK_BIND_UNKNOWN=0` | A shader stage with a root view in no known title buffer is bound again at every draw or dispatch |
 | `VICTORY_VK_ROOT_HOMES=0` | Look every root view, vertex and index buffer up in the whole address table |
 | `VICTORY_VK_REC_TALLY=0` | One set of the recorder's barrier and pass counters for all recording threads |
+| `VICTORY_VK_REC_LEAN=0` | The recorder looks at every part of a pipeline and at the whole push block at each draw and dispatch, and binds all vertex buffers again when one changed |
+| `VICTORY_VK_RING_KICK_ECL=0` | The ring's write watch is asked for a flush once its descriptor sync is done, not when it begins |
+| `VICTORY_VK_RING_WW_UNLOCKED=0` | `vk-ring-ww` holds the lock of the ring's dirty pages while it asks the write watch |
 | `VICTORY_VK_BIND_EARLY=0` | Send a release's sparse binds after its hashes and copies, not before |
 | `VICTORY_VK_SPARSE_SPARES=<blocks>` | Blocks of the sparse pool made ahead of need on a thread of their own (4; none from 85 % of the budget); `0`: each in the release that needs it |
 | `VICTORY_VK_ARM_HELP=0` | Only the `vk-arm` helper sets a release's write guards; the submit thread and the copy pool wait for it |

@@ -292,7 +292,7 @@ pub(crate) enum Count {
     Calls,
 }
 
-static COUNTS: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
+static COUNTS: super::tally::Tally<5> = super::tally::Tally::new();
 
 #[inline]
 pub(crate) fn count(c: Count) {
@@ -301,8 +301,7 @@ pub(crate) fn count(c: Count) {
 
 /// The drain line's part (counts since the last call).
 pub(crate) fn report() -> String {
-    let [split, whole, paid, mid_pass, calls] =
-        std::array::from_fn(|i| COUNTS[i].swap(0, Ordering::Relaxed));
+    let [split, whole, paid, mid_pass, calls] = COUNTS.take();
     format!(
         "on={} split={split} whole={whole} paid={paid} mid_pass={mid_pass} calls={calls}",
         on()

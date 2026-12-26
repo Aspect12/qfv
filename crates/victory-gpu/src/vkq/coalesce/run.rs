@@ -18,6 +18,32 @@ pub(super) enum Push {
 /// once for `f`'s calls, then `f`'s parked signals in title order on
 /// the same queue (under `CO`; `tids`: the flush thread histogram).
 pub(super) fn run(tids: &mut TidHist, f: CoalesceFlush<Pend, SigPend>, how: Push) {
+    run_all(tids, [f], how);
+}
+
+/// [`run`] of `flushes` in order, all taken from what was parked before the
+/// first runs: one ring stamp, and one drain, does for all of them.
+pub(super) fn run_all(
+    tids: &mut TidHist,
+    flushes: impl IntoIterator<Item = CoalesceFlush<Pend, SigPend>>,
+    how: Push,
+) {
+    let mut stamp = 0;
+    for f in flushes {
+        // Every list of these has been executed: the ring's drain runs beside
+        // the title side, whose descriptor sync takes longer than it.
+        if stamp == 0
+            && !f.items.is_empty()
+            && victory_vk::submit::ring_kick_ecl_on()
+            && pipe::q().is_some()
+        {
+            stamp = victory_vk::submit::ring_ww_mark();
+        }
+        run_one(tids, f, how, stamp);
+    }
+}
+
+fn run_one(tids: &mut TidHist, f: CoalesceFlush<Pend, SigPend>, how: Push, stamp: u64) {
     tids.note();
     let kind = kind_of(f.qi);
     IN_FLUSH.with(|c| c.set(true));
@@ -103,7 +129,7 @@ pub(super) fn run(tids: &mut TidHist, f: CoalesceFlush<Pend, SigPend>, how: Push
         // this waits for: one in flight at most). Signals alone go
         // behind what is in flight, or at once when nothing is.
         Some(p) if heavy => {
-            pipe::push(p, JobKind::Flush, how, work);
+            pipe::push_stamped(p, JobKind::Flush, how, stamp, work);
         }
         Some(p) if p.outstanding() > 0 => {
             pipe::push(p, JobKind::Signal, how, work);

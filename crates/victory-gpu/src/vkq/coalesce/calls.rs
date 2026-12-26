@@ -54,9 +54,7 @@ pub(in crate::vkq) fn execute(b: &'static Backend, kind: QueueKind, lists: &[Thi
         .core
         .execute(kind as usize, pend, n, writes, force, clock());
     c.park_ns += t.elapsed().as_nanos() as u64;
-    for f in flushes {
-        run(&mut c.flush_tids, f, Push::Block);
-    }
+    run_all(&mut c.flush_tids, flushes, Push::Block);
     publish(c);
     drop(g);
     start_breaker();
@@ -126,9 +124,7 @@ pub(in crate::vkq) fn flush(reason: FlushReason) {
         let mut g = lock();
         let c = co(&mut g);
         // T1.5: one flush per queue with parked lists, oldest first.
-        for f in c.core.flush(reason) {
-            run(&mut c.flush_tids, f, Push::Block);
-        }
+        run_all(&mut c.flush_tids, c.core.flush(reason), Push::Block);
         publish(c);
     }
     // Outside `CO`: other title threads may park meanwhile; the drain
@@ -316,8 +312,7 @@ pub(in crate::vkq) fn poll(spin: bool) {
         return;
     }
     let c = co(&mut g);
-    for f in c.core.flush_if_older(FlushReason::Poll, age, clock()) {
-        run(&mut c.flush_tids, f, Push::Try);
-    }
+    let old = c.core.flush_if_older(FlushReason::Poll, age, clock());
+    run_all(&mut c.flush_tids, old, Push::Try);
     publish(c);
 }

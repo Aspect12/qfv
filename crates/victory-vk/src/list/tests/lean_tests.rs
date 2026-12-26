@@ -1,0 +1,393 @@
+//! `VICTORY_VK_REC_LEAN`: a list recorded with it leaves the same state on the
+//! command buffer at every draw and dispatch as one recorded without.
+
+use std::cell::{Cell, RefCell};
+use std::collections::BTreeMap;
+use std::ffi::{CStr, c_char, c_void};
+
+use super::*;
+
+/// The command buffer as the driver would have it.
+#[derive(Clone, Debug, Default, PartialEq)]
+struct Card {
+    pipeline: [u64; 2],
+    push: Vec<u8>,
+    heaps: Vec<u64>,
+    sets: BTreeMap<(i32, u32), (u64, u32, u64)>,
+    index: Option<(u64, u64, i32)>,
+    vertex: BTreeMap<u32, [u64; 4]>,
+    fixed: BTreeMap<&'static str, Vec<u32>>,
+}
+
+/// One call: what it is, and all it reads.
+type Seen = Vec<(&'static str, Card)>;
+
+thread_local! {
+    static CARD: RefCell<(Card, Seen)> = RefCell::default();
+    static BINDS: Cell<u32> = const { Cell::new(0) };
+}
+
+type Cb = vk::CommandBuffer;
+
+fn card(f: impl FnOnce(&mut Card)) {
+    CARD.with(|c| f(&mut c.borrow_mut().0));
+}
+
+fn fixed(what: &'static str, v: Vec<u32>) {
+    card(|c| {
+        c.fixed.insert(what, v);
+    });
+}
+
+fn call(what: &'static str) {
+    CARD.with(|c| {
+        let mut c = c.borrow_mut();
+        let now = c.0.clone();
+        c.1.push((what, now));
+    });
+}
+
+unsafe fn list<'a, T>(n: u32, p: *const T) -> &'a [T] {
+    // SAFETY: a Vulkan array argument.
+    unsafe { std::slice::from_raw_parts(p, n as usize) }
+}
+
+unsafe extern "system" fn bind_pipeline(_: Cb, b: vk::PipelineBindPoint, p: vk::Pipeline) {
+    use vk::Handle;
+    card(|c| c.pipeline[b.as_raw() as usize] = p.as_raw());
+}
+unsafe extern "system" fn push(
+    _: Cb,
+    _: vk::PipelineLayout,
+    _: vk::ShaderStageFlags,
+    at: u32,
+    n: u32,
+    p: *const c_void,
+) {
+    // SAFETY: the pushed bytes.
+    let v = unsafe { list(n, p.cast::<u8>()) };
+    card(|c| {
+        c.push.resize(PUSH_BLOCK, 0);
+        c.push[at as usize..][..v.len()].copy_from_slice(v);
+    });
+}
+unsafe extern "system" fn bind_index(_: Cb, b: vk::Buffer, at: u64, t: vk::IndexType) {
+    use vk::Handle;
+    card(|c| c.index = Some((b.as_raw(), at, t.as_raw())));
+}
+unsafe extern "system" fn bind_vertex(
+    _: Cb,
+    first: u32,
+    n: u32,
+    b: *const vk::Buffer,
+    at: *const u64,
+    size: *const u64,
+    stride: *const u64,
+) {
+    use vk::Handle;
+    BINDS.with(|x| x.set(x.get() + n));
+    for i in 0..n {
+        let k = i as usize;
+        // SAFETY: four arrays of `n`.
+        let v = unsafe {
+            [
+                (*b.add(k)).as_raw(),
+                *at.add(k),
+                *size.add(k),
+                *stride.add(k),
+            ]
+        };
+        card(|c| {
+            c.vertex.insert(first + i, v);
+        });
+    }
+}
+unsafe extern "system" fn viewport(_: Cb, n: u32, v: *const vk::Viewport) {
+    // SAFETY: a Vulkan array argument.
+    let v = unsafe { list(n, v) };
+    fixed("viewport", v.iter().map(|v| v.x.to_bits()).collect());
+}
+unsafe extern "system" fn scissor(_: Cb, n: u32, v: *const vk::Rect2D) {
+    // SAFETY: a Vulkan array argument.
+    let v = unsafe { list(n, v) };
+    fixed("scissor", v.iter().map(|v| v.offset.x as u32).collect());
+}
+unsafe extern "system" fn topology(_: Cb, t: vk::PrimitiveTopology) {
+    fixed("topology", vec![t.as_raw() as u32]);
+}
+unsafe extern "system" fn restart(_: Cb, on: vk::Bool32) {
+    fixed("restart", vec![on]);
+}
+unsafe extern "system" fn blend(_: Cb, v: *const [f32; 4]) {
+    // SAFETY: four floats.
+    fixed("blend", unsafe { *v }.map(f32::to_bits).to_vec());
+}
+unsafe extern "system" fn stencil(_: Cb, _: vk::StencilFaceFlags, v: u32) {
+    fixed("stencil", vec![v]);
+}
+unsafe extern "system" fn bounds(_: Cb, a: f32, b: f32) {
+    fixed("bounds", vec![a.to_bits(), b.to_bits()]);
+}
+unsafe extern "system" fn begin_pass(_: Cb, _: *const vk::RenderingInfo<'_>) {
+    call("pass");
+}
+unsafe extern "system" fn end_pass(_: Cb) {
+    call("end of pass");
+}
+unsafe extern "system" fn barrier(_: Cb, _: *const vk::DependencyInfo<'_>) {
+    call("barrier");
+}
+unsafe extern "system" fn draw(_: Cb, _: u32, _: u32, _: u32, _: u32) {
+    call("draw");
+}
+unsafe extern "system" fn draw_indexed(_: Cb, _: u32, _: u32, _: u32, _: i32, _: u32) {
+    call("indexed draw");
+}
+unsafe extern "system" fn dispatch(_: Cb, _: u32, _: u32, _: u32) {
+    call("dispatch");
+}
+unsafe extern "system" fn bind_heaps(
+    _: Cb,
+    n: u32,
+    v: *const vk::DescriptorBufferBindingInfoEXT<'_>,
+) {
+    // SAFETY: a Vulkan array argument.
+    let v = unsafe { list(n, v) };
+    card(|c| {
+        c.heaps = v.iter().map(|b| b.address).collect();
+        c.sets.clear();
+    });
+}
+unsafe extern "system" fn set_offsets(
+    _: Cb,
+    b: vk::PipelineBindPoint,
+    l: vk::PipelineLayout,
+    first: u32,
+    n: u32,
+    which: *const u32,
+    at: *const u64,
+) {
+    use vk::Handle;
+    for i in 0..n {
+        // SAFETY: two arrays of `n`.
+        let (w, o) = unsafe { (*which.add(i as usize), *at.add(i as usize)) };
+        card(|c| {
+            c.sets.insert((b.as_raw(), first + i), (l.as_raw(), w, o));
+        });
+    }
+}
+
+/// The command `name`, logged; `None`: not one a recorder's calls use.
+fn logged(name: &CStr) -> Option<*const c_void> {
+    Some(match name.to_str().unwrap() {
+        "vkCmdBindPipeline" => bind_pipeline as *const () as _,
+        "vkCmdPushConstants" => push as *const () as _,
+        "vkCmdBindIndexBuffer" => bind_index as *const () as _,
+        "vkCmdBindVertexBuffers2" => bind_vertex as *const () as _,
+        "vkCmdSetViewportWithCount" => viewport as *const () as _,
+        "vkCmdSetScissorWithCount" => scissor as *const () as _,
+        "vkCmdSetPrimitiveTopology" => topology as *const () as _,
+        "vkCmdSetPrimitiveRestartEnable" => restart as *const () as _,
+        "vkCmdSetBlendConstants" => blend as *const () as _,
+        "vkCmdSetStencilReference" => stencil as *const () as _,
+        "vkCmdSetDepthBounds" => bounds as *const () as _,
+        "vkCmdBeginRendering" => begin_pass as *const () as _,
+        "vkCmdEndRendering" => end_pass as *const () as _,
+        "vkCmdPipelineBarrier2" => barrier as *const () as _,
+        "vkCmdDraw" => draw as *const () as _,
+        "vkCmdDrawIndexed" => draw_indexed as *const () as _,
+        "vkCmdDispatch" => dispatch as *const () as _,
+        "vkCmdBindDescriptorBuffersEXT" => bind_heaps as *const () as _,
+        "vkCmdSetDescriptorBufferOffsetsEXT" => set_offsets as *const () as _,
+        _ => return None,
+    })
+}
+
+static REAL: OnceLock<vk::PFN_vkGetDeviceProcAddr> = OnceLock::new();
+
+/// `vkGetDeviceProcAddr`: the logged commands, and the driver's own rest.
+unsafe extern "system" fn proc_addr(d: vk::Device, name: *const c_char) -> vk::PFN_vkVoidFunction {
+    // SAFETY: a function name; a pointer of the kind that was asked for.
+    unsafe {
+        match logged(CStr::from_ptr(name)) {
+            Some(f) => Some(std::mem::transmute::<
+                *const c_void,
+                unsafe extern "system" fn(),
+            >(f)),
+            None => REAL.get()?(d, name),
+        }
+    }
+}
+
+/// Records the calls that `seed` gives: what each saw, the recorder's own
+/// counts, and the vertex buffers bound.
+fn record(
+    (w, dev): (&World, &Device),
+    pipes: (&[Pipeline], &[Pipeline]),
+    b: vk::Buffer,
+    lean: bool,
+    seed: u64,
+) -> (Seen, ListCounters, u32) {
+    let real = dev.instance.fp_v1_0().get_device_proc_addr;
+    REAL.get_or_init(|| real);
+    let mut fns = dev.instance.fp_v1_0().clone();
+    fns.get_device_proc_addr = proc_addr;
+    let mut r = w.recorder(dev);
+    // SAFETY: the driver's instance and device, some commands logged instead.
+    unsafe {
+        let d = ash::Device::load(&fns, dev.device.handle());
+        let inst = ash::Instance::from_parts_1_3(
+            dev.instance.handle(),
+            fns,
+            dev.instance.fp_v1_1().clone(),
+            dev.instance.fp_v1_3().clone(),
+        );
+        r.dbuf = ash::ext::descriptor_buffer::Device::new(&inst, &d);
+        r.dev = d;
+    }
+    r.lean = lean;
+    CARD.with(|c| *c.borrow_mut() = Default::default());
+    BINDS.with(|n| n.set(0));
+    let mut s = seed | 1;
+    let mut rnd = |n: u64| {
+        s ^= s << 13;
+        s ^= s >> 7;
+        s ^= s << 17;
+        (s >> 11) % n
+    };
+    setup(&mut r, w, 0);
+    r.set_index_buffer(b, 0, 65536, vk::IndexType::UINT16);
+    r.set_pipeline(&pipes.1[0]);
+    let uav = ConsoleBarrier::Uav {
+        image: None,
+        buffer: None,
+    };
+    for _ in 0..600 {
+        match rnd(18) {
+            0 => r.set_pipeline(&pipes.0[rnd(pipes.0.len() as u64) as usize]),
+            1 => r.set_pipeline(&pipes.1[rnd(pipes.1.len() as u64) as usize]),
+            2 => r.set_user_data(
+                Bind::Graphics,
+                Stage::Pixel,
+                rnd(4) as u32,
+                &[rnd(3) as u32],
+            ),
+            3 => r.set_user_data(Bind::Graphics, Stage::Vertex, 0, &[rnd(3) as u32; 2]),
+            4 => r.set_user_data(Bind::Compute, Stage::Compute, 0, &[rnd(3) as u32]),
+            5 => r.set_root_view(
+                Bind::Compute,
+                Stage::Compute,
+                rnd(2) as u32,
+                0x1000 * (1 + rnd(3)),
+            ),
+            6 => r.set_root_view_range(
+                Bind::Compute,
+                Stage::Compute,
+                rnd(2) as u32,
+                0x1000 * (1 + rnd(3)),
+                16 * rnd(3),
+            ),
+            7 => r.set_index_buffer(b, rnd(3) * 2, 64, vk::IndexType::UINT16),
+            8 | 9 => {
+                let views: Vec<_> = (0..1 + rnd(3))
+                    .map(|_| (b, rnd(4) * 16, rnd(2) * 64, 16))
+                    .collect();
+                r.set_vertex_buffers([0, 2, 5, 29][rnd(4) as usize], &views);
+            }
+            10 => r.set_scissors(&[half(rnd(3) as i32)]),
+            11 => match rnd(4) {
+                0 => r.set_stencil_ref(rnd(3) as u32),
+                1 => r.set_blend_factor([rnd(3) as f32; 4]),
+                2 => r.set_depth_bounds(0.0, rnd(3) as f32),
+                _ => r.set_topology(
+                    [
+                        vk::PrimitiveTopology::TRIANGLE_LIST,
+                        vk::PrimitiveTopology::TRIANGLE_STRIP,
+                    ][rnd(2) as usize],
+                ),
+            },
+            12 => r.barrier_scoped(&[uav], false),
+            13 if rnd(8) == 0 => {
+                // As a new command buffer, or a library's commands.
+                r.end_pass(PassEnd::External);
+                r.st.reemit_all();
+                card(|c| *c = Card::default());
+            }
+            13 if rnd(4) == 0 => {
+                // As a helper program of the recorder's own.
+                r.st.pipe_dirty[CMP] = true;
+                r.st.heap_layout[CMP] = None;
+                r.st.push_owner = None;
+                card(|c| {
+                    c.pipeline[1] = 1;
+                    c.push.fill(0xEE);
+                });
+            }
+            14 | 15 => r.dispatch(1, 1, 1),
+            16 => r.draw(3, 1, 0, 0),
+            _ => r.draw_indexed(3, 1, 0, 0, 0),
+        }
+    }
+    r.end_pass(PassEnd::Segment);
+    let counts = r.counters;
+    drop(r);
+    let seen = CARD.with(|c| std::mem::take(&mut c.borrow_mut().1));
+    (seen, counts, BINDS.with(Cell::get))
+}
+
+#[test]
+fn vk_gpu_p99_a_lean_list_leaves_the_same_state_at_every_call() {
+    let Some(k) = Kit::for_test() else { return };
+    let dev = &k.dev;
+    // (With one layout for every program, and with one for each push size.)
+    for one in [true, false] {
+        let w = world_with(dev, if one { "lean-one" } else { "lean-each" }, one);
+        let mut cut = w.tri;
+        cut.strip_cut = true;
+        cut.uav_writes = true;
+        let graphics = [w.tri, cut];
+        // (The driver never sees it: room words behind two views.)
+        let mut rooms = counter_pipeline(&w);
+        let part = &mut rooms.push[Stage::Compute as usize];
+        (part.root_views, part.user_words) = (2, 1);
+        (part.rooms, part.rooms_at) = (0b11, part.base + 20);
+        rooms.push_bytes = rooms.push_bytes.max(u32::from(part.base) + 36);
+        let compute = [
+            rooms,
+            counter_pipeline(&w),
+            bounded_pipeline(&w, 0),
+            bounded_pipeline(&w, 9),
+        ];
+        let buf = args_buffer(dev);
+        let (mut calls, mut binds) = (0, [0; 2]);
+        for seed in 1..60u64 {
+            let seed = seed.wrapping_mul(0x9E37_79B9_7F4A_7C15);
+            let on = |lean| record((&w, dev), (&graphics, &compute), buf.buffer, lean, seed);
+            let (was, now) = (on(false), on(true));
+            assert_eq!(was.0.len(), now.0.len(), "seed {seed:#x}");
+            for (i, (a, b)) in was.0.iter().zip(&now.0).enumerate() {
+                // The set-2 records lie in chunks of their own.
+                assert_eq!(a.0, b.0, "seed {seed:#x} call {i}");
+                let strip = |c: &Card| {
+                    let mut c = c.clone();
+                    for ((_, set), v) in &mut c.sets {
+                        if *set == 2 {
+                            v.2 = 0;
+                        }
+                    }
+                    c
+                };
+                assert_eq!(strip(&a.1), strip(&b.1), "seed {seed:#x} call {i} {}", a.0);
+            }
+            assert_eq!(was.1, now.1, "seed {seed:#x}: the counters");
+            calls += was.0.len();
+            binds[0] += was.2;
+            binds[1] += now.2;
+        }
+        assert!(calls > 5000, "{calls} calls");
+        assert!(binds[1] < binds[0], "fewer vertex buffers bound: {binds:?}");
+        dev.free(&buf);
+        w.end(dev);
+    }
+    k.vvl_check().unwrap();
+}

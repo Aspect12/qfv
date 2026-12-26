@@ -802,9 +802,30 @@ pub fn ring_ww_stamp() -> u64 {
     RING_WW_SEQ.fetch_add(1, Ordering::SeqCst) + 1
 }
 
+/// `VICTORY_VK_RING_KICK_ECL` (default on; `=0`: as the flush goes to the
+/// pipe): a flush is stamped, and its drain begins, at the start of its title
+/// side and not at the end ([`ring_ww_mark`],
+/// [`crate::pipe::PipeQueue::push_stamped`]).
+///
+/// Why (run 2903): the drain takes 0.28 ms, and it began at the moment that
+/// `vk-pipe-submit` woke up to use it, which then waited for it, 0.5 s in 10 s.
+/// Between the two places stands the descriptor sync, 0.2 to 1 ms.
+///
+/// Why it is sound: a stamp says that every ring byte the lists read is
+/// written. The title calls `ExecuteCommandLists` with those bytes written, and
+/// each list of the flush has been executed when its title side begins. Nothing
+/// there writes ring bytes for them: the sync reads the title's records and
+/// writes the card's descriptors. A byte written meanwhile is a later list's,
+/// has its kernel bit set again, and is taken by that list's drain.
+pub fn ring_kick_ecl_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("VICTORY_VK_RING_KICK_ECL").map_or(true, |v| v.trim() != "0"))
+}
+
 /// H26: a stamp for a flush on its way to the pipe, and the early drain
-/// ([`RingPrefetch::Early`]).
-pub(crate) fn ring_ww_mark() -> u64 {
+/// ([`RingPrefetch::Early`]). Only once every ring byte its lists read is
+/// written ([`ring_ww_stamp`]).
+pub fn ring_ww_mark() -> u64 {
     let stamp = ring_ww_stamp();
     if let Some(kick) = RING_PREFETCH_HOOK.get() {
         kick(RingPrefetch::Early { stamp });
