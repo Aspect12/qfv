@@ -81,22 +81,13 @@ pub(super) fn drain_bg_batch_held(batch: &std::sync::Arc<BgBatch>, is_bg: bool) 
     use std::sync::atomic::Ordering;
     batch.active.fetch_add(1, Ordering::AcqRel);
     let len = batch.pages.len();
-    let mut done_here = 0u64;
     let t = std::time::Instant::now();
     let c0 = crate::sync_join::thread_cycles();
     // vk-xlat2-1200cyc: the chunk (`vkdesc::sync_chunk`) and the batch's
     // A/B variant for this thread's runs.
     let chunk = crate::vkdesc::sync_chunk(batch.call);
     let _ab = crate::vkdesc::ab_force(batch.call);
-    loop {
-        let lo = batch.cursor.fetch_add(chunk, Ordering::Relaxed);
-        if lo >= len {
-            break;
-        }
-        let hi = (lo + chunk).min(len);
-        sync_pages(&batch.pages[lo..hi]);
-        done_here += (hi - lo) as u64;
-    }
+    let done_here = sync_pull::drain(&batch.pages, &batch.cursor, chunk);
     if done_here != 0 {
         let at = if is_bg { PS_BG } else { PS_HELP };
         PAR_SPLIT[at].fetch_add(t.elapsed().as_nanos() as u64, Ordering::Relaxed);
@@ -146,6 +137,7 @@ pub(super) fn ensure_vk_sync_thread() {
                         })
                     });
                     let mut last_take: Option<std::time::Instant> = None;
+                    let mut last_pages = 0;
                     loop {
                         // A flush waits for this thread's batch under way:
                         // the card-feeding priority (`VICTORY_VK_FEED_PRIO`,
@@ -172,7 +164,9 @@ pub(super) fn ensure_vk_sync_thread() {
                                     // hammers the Windows kernel working-set
                                     // lock alongside title SEH faults.
                                     if let Some(prev) = last_take
-                                        && let Some(rem) = min_poll.checked_sub(prev.elapsed())
+                                        && let Some(rem) =
+                                            sync_pull::next_take_after(min_poll, last_pages)
+                                                .checked_sub(prev.elapsed())
                                     {
                                         let _ = BG_SYNC.wake_bg.wait_timeout(st, rem);
                                         None
@@ -181,6 +175,7 @@ pub(super) fn ensure_vk_sync_thread() {
                                         drop(st);
                                         last_take = Some(std::time::Instant::now());
                                         let pages = take_ring_write_watch_pages();
+                                        last_pages = pages.len();
                                         let mut st =
                                             BG_SYNC.state.lock().unwrap_or_else(|e| e.into_inner());
                                         st.taking = false;

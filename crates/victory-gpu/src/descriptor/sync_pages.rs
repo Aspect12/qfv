@@ -4,7 +4,7 @@
 
 use super::*;
 
-/// One page (or part) of a claimed heap to sync.
+/// One piece of a page of a claimed heap to sync ([`piece`]).
 #[cfg(windows)]
 pub(super) struct SyncPage {
     pub(super) at: usize,
@@ -17,7 +17,7 @@ pub(super) struct SyncPage {
     pub(super) kind: u8,
 }
 
-/// Fewest pages a sync splits over threads.
+/// Fewest pieces a sync splits over threads.
 #[cfg(windows)]
 pub(super) const SYNC_SPLIT_MIN: usize = 12;
 
@@ -60,8 +60,17 @@ const LOOKS: usize = 4;
 /// title's builders mark a ring page after its bytes.
 #[cfg(windows)]
 fn in_ring(p: &SyncPage) -> bool {
+    #[cfg(test)]
+    if ALL_IN_RING.load(std::sync::atomic::Ordering::Relaxed) {
+        return true;
+    }
     crate::vram_home::vk_ring_bounds().is_some_and(|(start, end)| p.from >= start && p.to <= end)
 }
+
+/// Every page counts as the ring's (a test process has no ring).
+#[cfg(test)]
+pub(crate) static ALL_IN_RING: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
 
 /// The second look at page `p`, whose records the heaps now show as `synced`
 /// (its bytes, frozen before they were written one by one).
@@ -75,19 +84,23 @@ fn in_ring(p: &SyncPage) -> bool {
 /// record before its descriptor: one this look still misses gets its
 /// descriptor after everything written here.
 #[cfg(windows)]
-fn look_again(p: &SyncPage, mut synced: Vec<u8>) {
+fn look_again(p: &SyncPage, synced: &mut [u8], now: &mut Vec<u8>) {
     // SAFETY: as in `sync_pages`, whose caller holds the heap list.
     let heap = unsafe { &*(p.at as *const Heap) };
-    let mut now = vec![0u8; synced.len()];
+    now.resize(synced.len(), 0);
     for _ in 0..LOOKS {
         // What was written here is out before the bytes are read.
         std::sync::atomic::fence(std::sync::atomic::Ordering::SeqCst);
-        if !read_heap_bytes(p.from, &mut now) {
+        if !read_heap_bytes(p.from, now) {
             break;
+        }
+        // As a rule nobody wrote meanwhile.
+        if *synced == now[..] {
+            return;
         }
         let slots = changed_slots(p.from, p.to, p.start as usize, p.step, heap.desc.count);
         let mut n = 0;
-        for (index, words) in overtaken(&synced, &now, p, slots) {
+        for (index, words) in overtaken(synced, now, p, slots) {
             crate::vkdesc::mirror_words(heap, index, words);
             n += 1;
         }
@@ -95,8 +108,8 @@ fn look_again(p: &SyncPage, mut synced: Vec<u8>) {
             return;
         }
         OVERTAKEN.fetch_add(n, std::sync::atomic::Ordering::Relaxed);
-        crate::vkdesc::bindless::mirror_page(p.from, &now);
-        std::mem::swap(&mut synced, &mut now);
+        crate::vkdesc::bindless::mirror_page(p.from, now);
+        synced.copy_from_slice(now);
     }
     // Unreadable now, or written faster than read: the next sync's.
     keep_for_retry(p.at, p.from, p.to);
@@ -134,6 +147,17 @@ pub(crate) static MEANWHILE: std::sync::Mutex<Option<Box<dyn FnOnce() + Send>>> 
 /// The records of `pages` handed to [`crate::vkdesc::sync_page_fast`].
 #[cfg(windows)]
 pub(super) fn sync_pages(pages: &[SyncPage]) {
+    let mut pages = pages.iter();
+    sync_pages_from(&mut || pages.next());
+}
+
+/// [`sync_pages`] of the pages that `next` gives, each asked for when the one
+/// before it is written. How many there were.
+#[cfg(windows)]
+pub(super) fn sync_pages_from<'a>(next: &mut dyn FnMut() -> Option<&'a SyncPage>) -> u64 {
+    let Some(first) = next() else {
+        return 0;
+    };
     // vk-desc-micro-opt: one write-combined batch over the run's pages
     // (`VICTORY_VK_DESC_WC_RUN`), settled when this returns.
     let wc_run = crate::vkdesc::wc_run();
@@ -163,8 +187,22 @@ pub(super) fn sync_pages(pages: &[SyncPage]) {
         (0u64, 0u64, 0u64, 0u64, 0u64);
     let mut mirrored = false;
     // The pages to look at again ([`look_again`]), as they were read.
-    let mut again: Vec<(&SyncPage, Vec<u8>)> = Vec::new();
-    for p in pages {
+    let mut again: Vec<(&SyncPage, std::ops::Range<usize>)> = Vec::new();
+    let [mut again_bytes, mut now] = LOOK_BUFS
+        .try_with(std::cell::Cell::take)
+        .unwrap_or_default();
+    let (mut done, mut longest) = (0u64, 0u64);
+    let mut began = std::time::Instant::now();
+    let mut first = Some(first);
+    while let Some(p) = first.take().or_else(&mut *next) {
+        if done != 0 {
+            let t = std::time::Instant::now();
+            longest = longest.max((t - began).as_nanos() as u64);
+            began = t;
+        }
+        done += 1;
+        #[cfg(test)]
+        sync_pull::tests::held_up();
         // SAFETY: registered heaps are live (removed when dropped); the
         // caller holds the list's read lock until every page is done.
         let heap = unsafe { &*(p.at as *const Heap) };
@@ -193,7 +231,9 @@ pub(super) fn sync_pages(pages: &[SyncPage]) {
             continue;
         }
         if !in_ring(p) {
-            again.push((p, page_bytes.to_vec()));
+            let at = again_bytes.len();
+            again_bytes.extend_from_slice(page_bytes);
+            again.push((p, at..again_bytes.len()));
         }
         #[cfg(test)]
         if let Some(f) = MEANWHILE.lock().unwrap_or_else(|e| e.into_inner()).take() {
@@ -307,16 +347,31 @@ pub(super) fn sync_pages(pages: &[SyncPage]) {
     }
     // The run's batched stores land first: a second look is at what is out.
     drop(wc_run);
-    for (p, synced) in again {
-        look_again(p, synced);
+    for (p, bytes) in again {
+        look_again(p, &mut again_bytes[bytes], &mut now);
     }
+    if again_bytes.capacity() <= LOOK_KEEP {
+        again_bytes.clear();
+        let _ = LOOK_BUFS.try_with(|c| c.set([again_bytes, now]));
+    }
+    // (With the settling of the stores and the second looks.)
+    longest = longest.max(began.elapsed().as_nanos() as u64);
+    sync_slow::pieces_done(done, unch_n + chg_n, chg_n, longest);
+    done
 }
+
+/// Bytes of pages to look at again whose room a thread keeps.
+#[cfg(windows)]
+const LOOK_KEEP: usize = 256 << 10;
 
 #[cfg(windows)]
 std::thread_local! {
     /// Wave 31: this thread's [`sync_pages`] page buffer between runs.
     static SYNC_BUF: std::cell::Cell<Option<Box<[u8; crate::watch::PAGE]>>> =
         const { std::cell::Cell::new(None) };
+    /// The pages to look at again as they were read, and the later read.
+    static LOOK_BUFS: std::cell::Cell<[Vec<u8>; 2]> =
+        const { std::cell::Cell::new([const { Vec::new() }; 2]) };
 }
 
 /// B1 (Neon 12-03): a heap range a sync could not read, kept for the next
@@ -324,7 +379,7 @@ std::thread_local! {
 #[cfg(windows)]
 static RETRY: std::sync::Mutex<Vec<(usize, usize, usize)>> = std::sync::Mutex::new(Vec::new());
 #[cfg(windows)]
-const RETRY_KEPT: usize = 4096;
+const RETRY_KEPT: usize = 16 << 10;
 
 /// `[first reads failed, read through the engine instead, kept for a retry,
 /// retries dropped because the list was full]` (the per-600 line).

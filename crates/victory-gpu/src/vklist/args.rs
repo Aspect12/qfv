@@ -26,7 +26,7 @@ pub(super) fn resolve_view(
     if address == 0 || len == 0 {
         return None;
     }
-    match b.resolve(snap, address, Some(len)) {
+    match homes::resolve(b, snap, address, Some(len)) {
         Ok(r) => Some(r),
         Err(_) => {
             count(C::ViewMisses, 1);
@@ -47,6 +47,11 @@ pub(super) struct Args<'a> {
     /// with no address): what it gave may differ at the next bind with the
     /// same roots, so that stage is not kept ([`BindMemo`]).
     pub(super) missed: std::cell::Cell<bool>,
+    /// The root views of the stage that lie in no known title buffer: it is
+    /// kept while that is so ([`Unknown`]).
+    pub(super) unknown: std::cell::Cell<Unknown>,
+    /// Room for the stage's user-data words.
+    pub(super) words: &'a std::cell::RefCell<Words>,
     /// Wave 12B: the recording's [`record_opt_on`] (the shader's
     /// [`StageFacts`] are read, not its translation walked).
     pub(super) opt: bool,
@@ -174,7 +179,9 @@ impl Args<'_> {
                 victory_vk::list::card_time::name_with(tag, || shader.program_name());
             }
         }
-        let words = user_words(
+        let mut words = self.words.borrow_mut();
+        user_words_into(
+            &mut words,
             &host.user_data,
             layout.user_data_words as usize,
             self.roots,
@@ -389,7 +396,7 @@ impl Args<'_> {
             null(rec);
             return;
         };
-        let Ok(r) = self.b.resolve(snap, address, None) else {
+        let Ok(r) = homes::resolve(self.b, snap, address, None) else {
             count(C::ViewMisses, 1);
             self.missed.set(true);
             null(rec);
@@ -420,7 +427,12 @@ impl Args<'_> {
         let known = extent.is_some();
         if !known {
             // T2.7: a buffer made later may hold it.
-            self.missed.set(true);
+            let mut unknown = self.unknown.get();
+            if unknown.add(address) {
+                self.unknown.set(unknown);
+            } else {
+                self.missed.set(true);
+            }
         }
         let left = match kind {
             RootViewKind::Cbv => left.min(1 << 16),

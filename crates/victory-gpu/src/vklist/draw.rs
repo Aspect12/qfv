@@ -124,6 +124,7 @@ impl Side {
             bake_pipe,
             rec_opt,
             split_marks,
+            words,
             ..
         } = self;
         let b = *b;
@@ -371,6 +372,8 @@ impl Side {
                 heaps,
                 bind: Bind::Graphics,
                 missed: Default::default(),
+                unknown: Default::default(),
+                words: &*words,
                 opt,
                 w28a,
             };
@@ -405,7 +408,7 @@ impl Side {
                     skip(Skip::NoPipeline, "a stage without its shader");
                     return;
                 };
-                if memo.keeps(partial, i) {
+                if memo.keeps(partial, i) && memo.still_unknown(i) {
                     pend.kept += 1;
                     continue;
                 }
@@ -415,14 +418,17 @@ impl Side {
                 // as a bind would have found it.
                 if keep_on
                     && let Some(mask) = memo.stage_keeps(p.stage, shader, &p.root, *heaps_gen)
+                    && let Some(unknown) = memo.still_unknown_at(p.stage)
                 {
                     pend.split[SP_KEPT_X] += 1;
+                    memo.unknown_views(i, None, unknown);
                     if i < MEMO_STAGES {
                         masks[i] = Some(mask);
                     }
                     continue;
                 }
                 args.missed.set(false);
+                args.unknown.set(Unknown::default());
                 if let Err(why) = args.bind_stage(snap, rec, p.stage, shader, &p.root) {
                     // (Nothing was given to the recorder; forgotten anyway.)
                     memo.stage_forget(p.stage);
@@ -439,6 +445,7 @@ impl Side {
                 if i < MEMO_STAGES {
                     masks[i] = mask;
                 }
+                memo.unknown_views(i, Some(p.stage), args.unknown.get());
                 // H23: what the recorder now holds for the stage. Taken at
                 // every bind of the recording (with `rec_opt`, fixed for it),
                 // not only when `keep_on`: `bind_memo_on` can flip inside a

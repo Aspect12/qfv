@@ -37,14 +37,23 @@ pub(crate) struct UserWords {
 impl UserWords {
     /// `len` words of 0.
     pub(crate) fn zeroed(len: usize) -> Self {
-        UserWords {
-            len,
+        let mut words = UserWords {
+            len: 0,
             inline: [0; INLINE_USER_WORDS],
-            heap: if len > INLINE_USER_WORDS {
-                vec![0; len]
-            } else {
-                Vec::new()
-            },
+            heap: Vec::new(),
+        };
+        words.reset(len);
+        words
+    }
+
+    /// `len` words of 0 in its place: only those are written.
+    fn reset(&mut self, len: usize) {
+        self.len = len;
+        if len > INLINE_USER_WORDS {
+            self.heap.clear();
+            self.heap.resize(len, 0);
+        } else {
+            self.inline[..len].fill(0);
         }
     }
 }
@@ -103,6 +112,7 @@ impl<const N: usize> PartialEq<[u32; N]> for UserWords {
 /// address of the buffer view at a table entry's handle. `memory_base`: the
 /// memory path's base slot (`USER_MEMORY_BASE`, `vk_mempath::Ready::base`);
 /// `Err` for a shader that asks for it when there is none.
+#[cfg(test)]
 pub(crate) fn user_words(
     user_data: &[UserData],
     len: usize,
@@ -111,13 +121,33 @@ pub(crate) fn user_words(
     buffer_address: impl Fn(u64) -> Option<u64>,
     memory_base: Option<u32>,
 ) -> Result<Words, Skip> {
-    let mut out = Words {
-        words: UserWords::zeroed(len),
-        unset: 0,
-        outside: 0,
-        no_address: 0,
-        unknown: 0,
-    };
+    let mut out = Words::default();
+    user_words_into(
+        &mut out,
+        user_data,
+        len,
+        roots,
+        heap_start,
+        buffer_address,
+        memory_base,
+    )?;
+    Ok(out)
+}
+
+/// The same into `out`, whatever it held. (A bind of a stage asks for a few
+/// words; making them by value zeroed and moved the room of 64 each time.)
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn user_words_into(
+    out: &mut Words,
+    user_data: &[UserData],
+    len: usize,
+    roots: &[Root],
+    heap_start: impl Fn(u64) -> Option<u64>,
+    buffer_address: impl Fn(u64) -> Option<u64>,
+    memory_base: Option<u32>,
+) -> Result<(), Skip> {
+    out.words.reset(len);
+    (out.unset, out.outside, out.no_address, out.unknown) = (0, 0, 0, 0);
     for u in user_data {
         let root = roots.get(usize::from(u.slot));
         let value = match u.root {
@@ -165,7 +195,7 @@ pub(crate) fn user_words(
             *word = value;
         }
     }
-    Ok(out)
+    Ok(())
 }
 
 /// The index of the title's root slot `slot` of `kind` among the stage's

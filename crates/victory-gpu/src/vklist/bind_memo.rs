@@ -79,6 +79,55 @@ pub(super) fn uav_table_roots(shaders: &[Arc<crate::pipeline::Shader>]) -> Optio
     Some(mask)
 }
 
+/// The addresses of a stage's root views that lay in no known title buffer when
+/// it was bound (`VICTORY_VK_BIND_UNKNOWN`, on; `=0`: none, such a stage is given
+/// again at every bind).
+///
+/// Such a view reaches to its home's end. A buffer that the title makes later may
+/// hold the address, and a bind would then name only what is left of the buffer:
+/// so the stage was never kept. But many of this title's shaders have one
+/// (`root-srv-unknown`: 8,613 addresses of 308 shaders in run 1712), and a bind
+/// gives them what they had as long as no buffer holds the address. That is asked
+/// (`title_buffers::extent`, 20 ns) where the stage would be given again.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct Unknown {
+    at: [u64; UNKNOWN_VIEWS],
+    n: u8,
+}
+
+/// [`Unknown`] switched off (a test's A/B).
+#[cfg(test)]
+pub(super) static UNKNOWN_OFF: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+/// The views an [`Unknown`] holds (a stage with more is not kept).
+const UNKNOWN_VIEWS: usize = 4;
+
+impl Unknown {
+    /// `address` too; false when it is not kept.
+    pub(super) fn add(&mut self, address: u64) -> bool {
+        #[cfg(test)]
+        if UNKNOWN_OFF.load(Relaxed) {
+            return false;
+        }
+        let n = usize::from(self.n);
+        if n == UNKNOWN_VIEWS || !crate::toggled!("VICTORY_VK_BIND_UNKNOWN", on) {
+            return false;
+        }
+        self.at[n] = address;
+        self.n += 1;
+        true
+    }
+
+    /// Whether every address is still in no known buffer.
+    #[inline]
+    pub(super) fn still(&self) -> bool {
+        self.at[..usize::from(self.n)]
+            .iter()
+            .all(|&a| crate::title_buffers::extent(a).is_none())
+    }
+}
+
 /// T2.7: what the last complete bind of one bind point read, and the root
 /// slots set since ([`bind_memo_on`]).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -91,11 +140,15 @@ pub(crate) struct BindMemo {
     /// Per stage (the pipeline's stage order), the root slots it read
     /// ([`stage_roots`]; `None`: given again at every bind).
     pub(super) stages: [Option<u64>; MEMO_STAGES],
+    /// Per stage, its root views in no known buffer.
+    pub(super) unknown: [Unknown; MEMO_STAGES],
     /// The root slots of the shaders' table UAVs ([`uav_table_roots`]).
     pub(super) uavs: Option<u64>,
     /// H23: per Vulkan stage (`Stage as usize`), what the recorder's part of
     /// the push block for that stage was last given from ([`StageKeep`]).
     pub(super) keep: [StageKeep; KEEP_STAGES],
+    /// Per Vulkan stage, the views of its `keep` in no known buffer.
+    pub(super) keep_unknown: [Unknown; KEEP_STAGES],
     /// H23: per Vulkan stage, the root slots set since its `keep` was taken.
     pub(super) since: [u64; KEEP_STAGES],
 }
@@ -284,6 +337,30 @@ impl BindMemo {
         let partial = on && stages <= MEMO_STAGES && self.base == Some((pipeline, heaps));
         self.base = None;
         partial
+    }
+
+    /// Stage `i` was just bound with these views in no known buffer (at its
+    /// Vulkan stage, if that is kept across pipelines).
+    pub(crate) fn unknown_views(&mut self, i: usize, stage: Option<Stage>, views: Unknown) {
+        if let Some(u) = self.unknown.get_mut(i) {
+            *u = views;
+        }
+        if let Some(u) = stage.and_then(|s| self.keep_unknown.get_mut(s as usize)) {
+            *u = views;
+        }
+    }
+
+    /// Whether stage `i`'s views in no known buffer still are.
+    pub(crate) fn still_unknown(&self, i: usize) -> bool {
+        self.unknown.get(i).is_none_or(Unknown::still)
+    }
+
+    /// The same of the binding kept for `stage`: its views, if they still are.
+    pub(crate) fn still_unknown_at(&self, stage: Stage) -> Option<Unknown> {
+        let u = self.keep_unknown.get(stage as usize).copied();
+        u.unwrap_or_default()
+            .still()
+            .then_some(u.unwrap_or_default())
     }
 
     /// Whether stage `i` of a partial bind keeps what it was given.

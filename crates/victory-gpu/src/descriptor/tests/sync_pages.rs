@@ -15,7 +15,8 @@ fn pages_of(from: usize, to: usize, kind: u8) -> Vec<SyncPage> {
 }
 
 /// The pieces of a written range follow one another without a gap from its
-/// start to its end, each in one page, and carry the heap they are of.
+/// start to its end, each in one page and one piece of the heap, and carry the
+/// heap they are of.
 #[test]
 fn a_written_range_is_cut_at_every_page_and_nowhere_else() {
     let start = START as usize;
@@ -36,12 +37,22 @@ fn a_written_range_is_cut_at_every_page_and_nowhere_else() {
                 assert_eq!(p.from, at);
                 assert!(p.from < p.to);
                 assert_eq!(p.from / PAGE, (p.to - 1) / PAGE, "one page");
+                let of = |at: usize| (at - start) / piece();
+                assert_eq!(of(p.from), of(p.to - 1), "one piece");
+                // A cut is a page's end, or one between two records.
+                assert!(p.to == to || p.to % PAGE == 0 || (p.to - start) % piece() == 0);
                 at = p.to;
             }
             assert_eq!(at, to, "all of it");
-            assert_eq!(work.len(), (to - 1) / PAGE - from / PAGE + 1);
         }
     }
+}
+
+#[test]
+fn a_piece_is_a_power_of_two_up_to_a_page() {
+    let kb = |v| piece_of(v) >> 10;
+    assert_eq!([None, Some(0), Some(64)].map(kb), [8, 64, 64]);
+    assert_eq!([1, 4, 5, 16, 100].map(|v| kb(Some(v))), [4, 4, 8, 16, 64]);
 }
 
 /// A range the heap feed announced is grown to whole records first, inside

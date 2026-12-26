@@ -142,7 +142,7 @@ pub(crate) struct Side {
     pub(super) w28a: bool,
     /// Wave 12B: this recording's graphics and compute pipelines
     /// ([`PipeCache`]; with `opt`).
-    pub(super) gfx_pipes: PipeCache<GfxKey>,
+    pub(super) gfx_pipes: PipeCache<GfxKey, GFX_CACHE>,
     /// Their forms that leave pixels of a quad out, once made.
     pub(super) fade_pipes: PipeCache<GfxKey>,
     /// Wave H14d: 1-entry fast path for consecutive draws using the same
@@ -184,6 +184,8 @@ pub(crate) struct Side {
     pub(super) rec_opt: bool,
     /// H23: the split's marks of the draw being sampled ([`SplitMarks`]).
     pub(super) split_marks: SplitMarks,
+    /// Room for a stage's user-data words ([`user_words_into`]).
+    pub(super) words: std::cell::RefCell<Words>,
     /// H23: split samples taken, for the on-processor sample (1 in 8).
     pub(super) cpu_n: u32,
     /// Wave C (DLSS RR): the G-buffer pass whose targets are copied when
@@ -296,6 +298,7 @@ pub(crate) fn new_side(pipeline: This, kind: u32) -> Option<Side> {
         held_clear: None,
         rec_opt: false,
         split_marks: SplitMarks::default(),
+        words: Default::default(),
         cpu_n: 0,
         rr_pending: None,
         rr_keep: Vec::new(),

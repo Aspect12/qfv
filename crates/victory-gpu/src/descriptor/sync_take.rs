@@ -102,8 +102,8 @@ pub(super) fn take_outside(work: &mut Vec<SyncPage>, start: usize, end: usize) -
 }
 
 /// Splits the written range `[pf, pt)` of the heap at `at` (`[start, end)`,
-/// records of `step` bytes) into page-sized pieces for `sync_pages`. A range
-/// the heap feed announced (`DESC_FED`) is first grown to whole records: it
+/// records of `step` bytes) into pieces for `sync_pages`: at every 64 KiB page,
+/// and within one at every [`piece`] of the heap. A range the heap feed announced (`DESC_FED`) is first grown to whole records: it
 /// may begin or end inside one.
 #[cfg(windows)]
 #[allow(clippy::too_many_arguments)]
@@ -129,18 +129,60 @@ pub(super) fn push_sync_pages(
     } else {
         (pf, pt)
     };
+    let piece = piece();
     let mut page = pf & !(crate::watch::PAGE - 1);
     while page < pt {
-        let from = page.max(pf);
-        let to = (page + crate::watch::PAGE).min(pt);
+        let mut from = page.max(pf);
+        let last = (page + crate::watch::PAGE).min(pt);
         page += crate::watch::PAGE;
-        work.push(SyncPage {
-            at,
-            start,
-            step,
-            from,
-            to,
-            kind,
-        });
+        while from < last {
+            // Counted from the heap's start: such a cut is between two records.
+            let rel = from.saturating_sub(start as usize);
+            let to = last.min(from - rel % piece + piece);
+            work.push(SyncPage {
+                at,
+                start,
+                step,
+                from,
+                to,
+                kind,
+            });
+            from = to;
+        }
+    }
+}
+
+/// The most bytes of records in one piece of a sync
+/// (`VICTORY_VK_SYNC_PIECE_KB`: a power of two from 4 to 64, 8 by default; `64`
+/// or `0`: whole pages, as before).
+///
+/// A page here is 64 KiB ([`crate::watch::PAGE`]), 2,048 records of a view heap,
+/// which take 0.4 to 2 ms where the CPU writes them. The sync shares its work by
+/// the piece: a thread took four pages at once, and the submitting thread waited
+/// for them (`tail=9.52`), and fewer than [`SYNC_SPLIT_MIN`] pages, up to 704 KiB,
+/// it did all by itself (`pages=7.08`, on a processor 95 % of the time).
+#[cfg(windows)]
+pub(super) fn piece() -> usize {
+    #[cfg(test)]
+    if let n @ 1.. = sync_pull::tests::PIECE_KB.load(std::sync::atomic::Ordering::Relaxed) {
+        return piece_of(Some(n));
+    }
+    static BYTES: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *BYTES.get_or_init(|| {
+        piece_of(
+            std::env::var("VICTORY_VK_SYNC_PIECE_KB")
+                .ok()
+                .and_then(|v| v.trim().parse().ok()),
+        )
+    })
+}
+
+/// [`piece`] for the switch's value.
+#[cfg(windows)]
+pub(super) fn piece_of(kb: Option<usize>) -> usize {
+    match kb {
+        None => 8 << 10,
+        Some(0) => crate::watch::PAGE,
+        Some(n) => (n.min(64).next_power_of_two() << 10).clamp(4 << 10, crate::watch::PAGE),
     }
 }

@@ -845,12 +845,10 @@ fn vk_cpu_w12b_stage_facts_match_the_walks() {
     assert!(!empty.uses_memory);
 }
 
-// A list's pipeline cache answers only for the key it was given, a key that maps to the
-// same entry replaces it, and a cleared cache (a new recording) answers nothing.
-#[test]
-fn vk_cpu_w12b_pipe_cache_answers_its_keys_only() {
+/// A pipeline of handle `n`.
+fn pipe(n: u64) -> Pipeline {
     use ash::vk::Handle;
-    let pipe = |n: u64| Pipeline {
+    Pipeline {
         pipeline: vk::Pipeline::from_raw(n),
         layout: vk::PipelineLayout::null(),
         bind_point: vk::PipelineBindPoint::GRAPHICS,
@@ -860,7 +858,13 @@ fn vk_cpu_w12b_pipe_cache_answers_its_keys_only() {
         robust: false,
         strip_cut: false,
         uav_writes: false,
-    };
+    }
+}
+
+// A list's pipeline cache answers only for the key it was given, a key that maps to the
+// same entry goes beside it or replaces it, and a cleared cache (a new recording) answers nothing.
+#[test]
+fn vk_cpu_w12b_pipe_cache_answers_its_keys_only() {
     let mut c: PipeCache<GfxKey> = PipeCache::new();
     let k1: GfxKey = (0x1000, [28, 0, 0, 0, 0, 0, 0, 0], 1, 45, 1, false);
     let mut k2 = k1;
@@ -876,13 +880,17 @@ fn vk_cpu_w12b_pipe_cache_answers_its_keys_only() {
     for other in [k2, k3] {
         assert_eq!(c.get(gfx_slot(&other), &other), None, "{other:?}");
     }
-    // The same entry under another key: the newer key holds it.
-    c.put(gfx_slot(&k1), k2, pipe(2));
-    assert_eq!(c.get(gfx_slot(&k1), &k1), None);
-    assert_eq!(
-        c.get(gfx_slot(&k1), &k2).map(|p| p.pipeline),
-        Some(pipe(2).pipeline)
-    );
+    // The same entry under another key: the two stay side by side, and a third takes the
+    // place of the first.
+    let at = gfx_slot(&k1);
+    let held = |c: &PipeCache<GfxKey>, k: &GfxKey| c.get(at, k).map(|p| p.pipeline);
+    c.put(at, k2, pipe(2));
+    assert_eq!(held(&c, &k1), Some(pipe(1).pipeline));
+    assert_eq!(held(&c, &k2), Some(pipe(2).pipeline));
+    c.put(at, k3, pipe(3));
+    assert_eq!(held(&c, &k1), None);
+    assert_eq!(held(&c, &k2), Some(pipe(2).pipeline));
+    assert_eq!(held(&c, &k3), Some(pipe(3).pipeline));
     c.clear();
     assert_eq!(c.get(gfx_slot(&k1), &k2), None);
     let mut m: PipeCache<usize> = PipeCache::new();
@@ -897,5 +905,71 @@ fn vk_cpu_w12b_pipe_cache_answers_its_keys_only() {
         .map(|i| 0x7000_0000 + i * 0x340)
         .filter(|a| m.get(pipe_slot(*a), a).is_some())
         .count();
-    assert!(hits <= PIPE_CACHE, "a direct-mapped cache of {PIPE_CACHE}");
+    assert!(hits <= PIPE_CACHE, "a cache of {PIPE_CACHE}");
+}
+
+// A stage with a view in no known buffer is kept until a buffer holds the address: up to
+// four such views, and none with the switch off.
+#[test]
+fn serial_vk_cpu_views_in_no_known_buffer_are_asked_about_again() {
+    const AT: u64 = 0x6_1234_0000_0000;
+    let mut u = Unknown::default();
+    assert!(u.still(), "a stage without any");
+    assert!(u.add(AT) && u.add(AT + 0x5000));
+    let mut memo = BindMemo::default();
+    memo.unknown_views(1, Some(Stage::Pixel), u);
+    let still = |memo: &BindMemo| {
+        let at = memo.still_unknown_at(Stage::Pixel);
+        assert!(at.is_none_or(|a| a == u));
+        (memo.still_unknown(1), at.is_some())
+    };
+    assert_eq!(still(&memo), (true, true));
+    // The stages beside it have none.
+    assert!(memo.still_unknown(0) && memo.still_unknown_at(Stage::Vertex).is_some());
+    // The title makes a buffer over the second one, and releases it.
+    crate::title_buffers::register(0x61, AT + 0x4000, 0x2000);
+    assert_eq!(still(&memo), (false, false));
+    crate::title_buffers::unregister(0x61, AT + 0x4000);
+    assert_eq!(still(&memo), (true, true));
+    assert!(u.add(AT + 1) && u.add(AT + 2));
+    assert!(
+        !u.add(AT + 3),
+        "no room: the stage is given again at each bind"
+    );
+}
+
+// The pipelines of a recording that draws with more of them than the small cache holds,
+// and none of an earlier recording's.
+#[test]
+fn vk_cpu_a_recordings_pipelines_do_not_outlive_it() {
+    let mut c: PipeCache<GfxKey, GFX_CACHE> = PipeCache::new();
+    let key = |i: usize| -> GfxKey {
+        (
+            0x1000 + i * 0x90,
+            [28, 0, 0, 0, 0, 0, 0, 0],
+            1,
+            40,
+            1,
+            false,
+        )
+    };
+    let hits = |c: &PipeCache<GfxKey, GFX_CACHE>| {
+        (0..24)
+            .filter(|&i| c.get(gfx_slot(&key(i)), &key(i)).is_some())
+            .count()
+    };
+    assert_eq!(hits(&c), 0);
+    for round in 0..3 {
+        for i in 0..24 {
+            c.put(gfx_slot(&key(i)), key(i), pipe(i as u64 + 1));
+        }
+        for i in 0..24 {
+            if let Some(p) = c.get(gfx_slot(&key(i)), &key(i)) {
+                assert_eq!(p.pipeline, pipe(i as u64 + 1).pipeline);
+            }
+        }
+        assert!(hits(&c) >= 20, "round {round}: {} of 24", hits(&c));
+        c.clear();
+        assert_eq!(hits(&c), 0, "round {round}");
+    }
 }

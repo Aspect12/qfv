@@ -119,6 +119,12 @@ Common switches:
 | `VICTORY_VK_SPARSE_SPLIT_WAIT=1` | Send a long flush of sparse binds in two: first the pages that nothing reads any more, then the others (off: remaps took longer) |
 | `VICTORY_VK_DESC_CEILING=0` | Let a thread below the title's job threads keep its priority while it holds a lock that the descriptor sync takes |
 | `VICTORY_VK_SYNC_CALLER_CEILING=0` | Leave the submitting thread at its own priority during the descriptor sync |
+| `VICTORY_VK_SYNC_PIECE_KB=n` | The descriptor sync shares its work between threads by `n` KB of records (4 to 64, 8 by default; `64` or `0`: by whole 64 KB pages, as before) |
+| `VICTORY_VK_SYNC_PULL=0` | A thread of the descriptor sync claims four pieces at once, not each when it begins it |
+| `VICTORY_VK_SYNC_TAIL_SPIN_US=n` | How long the submitting thread looks for the background sync's last piece before it sleeps (30 by default, `0`: not at all) |
+| `VICTORY_VK_SYNC_BG_EAGER=0` | The background sync keeps its 1 ms between two looks at the ring also after a take of 512 KB or more |
+| `VICTORY_VK_BIND_UNKNOWN=0` | A shader stage with a root view in no known title buffer is bound again at every draw or dispatch |
+| `VICTORY_VK_ROOT_HOMES=0` | Look every root view, vertex and index buffer up in the whole address table |
 | `VICTORY_VK_REC_TALLY=0` | One set of the recorder's barrier and pass counters for all recording threads |
 | `VICTORY_VK_BIND_EARLY=0` | Send a release's sparse binds after its hashes and copies, not before |
 | `VICTORY_VK_SPARSE_SPARES=<blocks>` | Blocks of the sparse pool made ahead of need on a thread of their own (4; none from 85 % of the budget); `0`: each in the release that needs it |

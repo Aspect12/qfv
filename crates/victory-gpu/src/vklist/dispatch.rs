@@ -12,10 +12,22 @@ impl Side {
             match self.split_this() {
                 Sampling::None => self.dispatch_as(|rec| rec.dispatch(x, y, z)),
                 Sampling::Split(w) => {
+                    self.split_marks = SplitMarks {
+                        on: true,
+                        at: [0; 7],
+                    };
                     let t0 = tsc();
+                    self.split_marks.mark(0);
                     self.dispatch_as(|rec| rec.dispatch(x, y, z));
                     let d = tsc().saturating_sub(t0);
+                    let m = std::mem::take(&mut self.split_marks);
                     let s = &mut self.pend.split;
+                    // (A skipped one has no parts.)
+                    if m.at[5] != 0 {
+                        for (i, part) in m.at[..6].windows(2).enumerate() {
+                            s[SP_D_PIPE + i] += part[1].saturating_sub(part[0]) * u64::from(w);
+                        }
+                    }
                     s[SP_DISP] += d * u64::from(w);
                     s[SP_DISP_N] += 1;
                 }
@@ -142,6 +154,8 @@ impl Side {
             w17a,
             twin_pending,
             twin_fresh,
+            split_marks,
+            words,
             ..
         } = self;
         let w17a = *w17a;
@@ -234,6 +248,7 @@ impl Side {
                 }
             }
         };
+        split_marks.mark(1);
         // Main 12-04: depth textures written through UAVs go through their
         // colour twins (`vk_tex::twin`); the copies (and the D24 conversion
         // program) come before the title's state is bound.
@@ -266,6 +281,7 @@ impl Side {
         } else {
             twins_before(b, rec, &twins);
         }
+        split_marks.mark(2);
         // T2.7: the last complete bind of this pipeline under these heaps
         // gave the recorder what this one would, unless a root it reads was
         // set since (`BindMemo`; per-call tags want every bind).
@@ -273,7 +289,7 @@ impl Side {
         let memo = &mut memo[1];
         let partial = memo.start(memo_on, *pipeline, *heaps_gen, 1);
         let mut masks = memo.stages();
-        if memo.keeps(partial, 0) {
+        if memo.keeps(partial, 0) && memo.still_unknown(0) {
             pend.kept += 1;
         } else {
             let args = Args {
@@ -282,6 +298,8 @@ impl Side {
                 heaps,
                 bind: Bind::Compute,
                 missed: Default::default(),
+                unknown: Default::default(),
+                words: &*words,
                 opt,
                 w28a,
             };
@@ -290,12 +308,14 @@ impl Side {
                 return;
             }
             pend.binds += 1;
+            memo.unknown_views(0, None, args.unknown.get());
             masks[0] = if args.missed.get() {
                 None
             } else {
                 shader_stage_roots(shader, opt)
             };
         }
+        split_marks.mark(3);
         keep_call(
             rec,
             "dispatch",
@@ -346,6 +366,7 @@ impl Side {
                 A::SHADER_SAMPLED_READ | A::SHADER_STORAGE_READ | A::SHADER_READ,
             );
         }
+        split_marks.mark(4);
         if w17a {
             twins_after_w17(b, rec, &twins, twin_pending, twin_fresh);
         } else {
@@ -412,6 +433,7 @@ impl Side {
                 heaps,
             );
         }
+        split_marks.mark(5);
         // Wave C (DLSS RR): the reflections' resolve gives the camera and
         // the hit distances.
         let rr = crate::streamline::rr_armed();

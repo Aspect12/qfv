@@ -23,6 +23,9 @@ mod sync_pipe;
 pub(crate) mod ceiling;
 #[cfg(windows)]
 pub(crate) mod sync_slow;
+// The sync's shared page lists, a page at a time.
+#[cfg(windows)]
+pub(crate) mod sync_pull;
 
 #[cfg(windows)]
 pub(crate) use buffer_view::buffer_range;

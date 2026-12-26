@@ -71,7 +71,11 @@ pub(super) const SP_VB_SLOTS: usize = 17;
 pub(super) const SP_IB: usize = 18;
 pub(super) const SP_VB_SAME: usize = 19;
 pub(super) const SP_IB_SAME: usize = 20;
-pub(super) const SP_N: usize = 21;
+/// A dispatch's parts, as a draw's: the pipeline found, the twins and pooled
+/// images before it, the stage's arguments, the recorder's dispatch, and what
+/// follows it (the twins' copies back, the claims, the notes).
+pub(super) const SP_D_PIPE: usize = 21;
+pub(super) const SP_N: usize = 26;
 
 /// H23: the split's shared sums (10 s, every recording thread's, added once
 /// a recording).
@@ -133,6 +137,11 @@ impl SplitMarks {
 /// started), and the (clock, ticks) it was last said at.
 static SPLIT_DUE: AtomicU64 = AtomicU64::new(0);
 static SPLIT_LAST: std::sync::Mutex<Option<(Instant, u64)>> = std::sync::Mutex::new(None);
+
+/// The dispatches' parts of `s`.
+pub(super) fn dispatch_parts(s: &[u64; SP_N]) -> [u64; 5] {
+    std::array::from_fn(|i| s[SP_D_PIPE + i])
+}
 
 /// H23: says the split's line when 10 s have passed (or a replay's stats
 /// epoch moved). One relaxed load and a counter read when not due.
@@ -203,6 +212,7 @@ pub(super) fn split_log_maybe() {
             ms(s[SP_VK]),
             ms(s[SP_TAIL]),
         ),
+        dispatch_split_ms = %dispatch_parts(&s).map(ms).map(|v| format!("{v:.0}")).join("/"),
         // Per sampled call (ns): the samples' unweighted means.
         per_call_ns = %format_args!(
             "draw={:.0} dispatch={:.0}",
@@ -220,6 +230,6 @@ pub(super) fn split_log_maybe() {
             "vb_slots_resolved={} ib_resolved={} vb_sets_same={} ib_sets_same={}",
             s[SP_VB_SLOTS], s[SP_IB], s[SP_VB_SAME], s[SP_IB_SAME]
         ),
-        "vk h23 rec split (10 s)"
+        "vk h23 rec split (10 s) (dispatch_split_ms: pipe/twins/bind/vk/tail)"
     );
 }
