@@ -51,6 +51,7 @@ const MAX_PUSH: u32 = 256;
 mod age;
 #[cfg(test)]
 mod memory_probe;
+mod retire;
 mod warm;
 pub use age::{EVICT_S_DEFAULT, EVICT_UNUSED_S_DEFAULT, WaitOnce};
 use age::{EvictAge, FrameClock, evict_times, frames_alone};
@@ -2148,18 +2149,10 @@ impl CompilePool {
         if !trim_on {
             return;
         }
-        let mut due_fast = Vec::new();
-        let fast_pending = {
+        let (due_fast, fast_pending) = {
             let mut rf = lock(&sh.retire_fast);
-            let mut i = 0;
-            while i < rf.len() {
-                if frame >= rf[i].0.saturating_add(retire_frames) {
-                    due_fast.push(rf.swap_remove(i).1);
-                } else {
-                    i += 1;
-                }
-            }
-            !rf.is_empty()
+            let due = retire::take_due(&mut rf, frame, retire_frames, retire::per_frame());
+            (due, !rf.is_empty())
         };
         for pipe in &due_fast {
             // SAFETY: `slot.opt` replaced `fast` at least `retire_frames`
