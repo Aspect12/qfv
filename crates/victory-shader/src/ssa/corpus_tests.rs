@@ -41,15 +41,29 @@ fn round_trip() {
     }
 }
 
-/// Lifts a folder of containers (`SSA_CONTAINERS`) to SPIR-V as the vk host does on an
-/// NVIDIA card, into `SSA_CORPUS`.
+/// Lifts a folder of containers (`SSA_CONTAINERS`) to SPIR-V into `SSA_CORPUS` as the vk host does
+/// on an NVIDIA card, with `SSA_HOST=amd` on an RX 9070 XT with AMD's own driver, and with
+/// `SSA_HOST=radv` on that card with a driver that takes maximal reconvergence.
 #[test]
 #[ignore = "takes a folder of containers"]
 fn lift() {
-    use crate::emit_spirv::{SpirvLayout, SpirvRootViewKind, translate_spirv};
-    crate::emit::set_host_max_wave(32);
-    crate::emit_spirv::options::set_float_controls(crate::emit_spirv::options::PRESERVE_F32);
-    crate::emit::set_host_nvidia(true);
+    use crate::emit_spirv::{SpirvLayout, SpirvRootViewKind, options, translate_spirv};
+    let host = std::env::var("SSA_HOST").unwrap_or_default();
+    match host.as_str() {
+        "amd" | "radv" => {
+            crate::emit::set_host_max_wave(64);
+            crate::emit::set_host_khr_derivatives(true);
+            options::set_float_controls(options::PRESERVE_F32 | options::FTZ_F32);
+            options::set_reconverge(host == "radv");
+            crate::emit::set_host_nvidia(false);
+        }
+        _ => {
+            crate::emit::set_host_max_wave(32);
+            options::set_float_controls(options::PRESERVE_F32);
+            crate::emit::set_host_nvidia(true);
+        }
+    }
+    crate::emit::set_spirv_host(true);
     let from = std::env::var("SSA_CONTAINERS").expect("SSA_CONTAINERS");
     let to = std::env::var("SSA_CORPUS").expect("SSA_CORPUS");
     std::fs::create_dir_all(&to).unwrap();

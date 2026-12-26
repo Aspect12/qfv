@@ -5542,6 +5542,7 @@ mod tests {
                 ("shader/pipeline.rs", include_str!("pipeline.rs")),
                 ("testkit.rs", include_str!("../testkit.rs")),
                 ("tex.rs", include_str!("../tex.rs")),
+                ("tex/gpu_detile.rs", include_str!("../tex/gpu_detile.rs")),
             ];
             found = embedded
                 .into_iter()
@@ -5625,6 +5626,12 @@ mod tests {
                 assert!(
                     code.contains("robustness("),
                     "{name} makes pipelines without shader::pipeline::robustness"
+                );
+                // ... and chains it only where the device has it (`WithRobustness`,
+                // `robustness_p_next`), never by its bare address.
+                assert!(
+                    !code.contains(concat!("raw mut ", "rob")),
+                    "{name} chains a robustness structure past the gate"
                 );
             }
         }

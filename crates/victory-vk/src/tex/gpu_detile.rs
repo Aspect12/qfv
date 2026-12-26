@@ -972,7 +972,7 @@ impl GpuDetiler {
                     .name(c"main"),
             )
             .layout(layout)];
-        ci[0].stage.p_next = (&raw mut rob).cast::<std::ffi::c_void>();
+        ci[0].stage.p_next = crate::shader::pipeline::robustness_p_next(&mut rob);
         // SAFETY: valid create info; the module is not needed after.
         let pipelines =
             unsafe { device.create_compute_pipelines(vk::PipelineCache::null(), &ci, None) };
