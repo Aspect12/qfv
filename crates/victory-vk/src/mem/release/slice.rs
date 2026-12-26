@@ -1,11 +1,18 @@
-//! `VICTORY_VK_RECLAIM_SLICE_US` (default 1000; `0` / `off` no limit): the
-//! most time a frame's releases give to taking cold pages.
+//! `VICTORY_VK_RECLAIM_SLICE_US` (default `0`: no limit): the most time a
+//! frame's releases give to taking cold pages.
 //!
 //! **Why.** A kept scan's pages go a chunk at a time with a release that
 //! remaps anyway (`release::reclaim_chunk`), but a frame has ten releases and
 //! in a drive most of them remap. So one frame took up to ten chunks: ten
 //! times the checks, `VirtualProtect`s and zero binds, all on
 //! `vk-pipe-submit`.
+//!
+//! **Why it is off.** At 1000 the reclaim fell behind a drive (drive-heavy at
+//! 4K, 12-26: runs 2867 and, without the limit, 2868). The free list ran dry, so
+//! the releases made 366 new blocks (43 without it) and the pool peaked at
+//! 4.3 GB (3.7). It saved no time: 1.1 s of reclaim in three minutes against
+//! 1.0. What had cost 3.2 s was the scan, which has its own thread now
+//! ([`scan`](super::scan)).
 
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
@@ -27,7 +34,7 @@ pub(super) fn limit() -> Option<Duration> {
 fn parse(v: Option<&str>) -> Option<Duration> {
     let us = match v.map(str::trim) {
         Some("off") => 0,
-        v => v.and_then(|v| v.parse().ok()).unwrap_or(1000),
+        v => v.and_then(|v| v.parse().ok()).unwrap_or(0),
     };
     (us > 0).then_some(Duration::from_micros(us))
 }
@@ -96,8 +103,8 @@ mod tests {
 
     #[test]
     fn vk_cpu_reclaim_slice_values() {
-        assert_eq!(parse(None), Some(Duration::from_millis(1)));
-        assert_eq!(parse(Some("x")), Some(Duration::from_millis(1)));
+        assert_eq!(parse(None), None);
+        assert_eq!(parse(Some("x")), None);
         assert_eq!(parse(Some(" 250 ")), Some(Duration::from_micros(250)));
         assert_eq!(parse(Some("0")), None);
         assert_eq!(parse(Some("off")), None);
