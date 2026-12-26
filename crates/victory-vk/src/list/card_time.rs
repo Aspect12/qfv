@@ -281,38 +281,84 @@ fn timeline_due(b: &mut Books, d: &ash::Device) -> bool {
         return true;
     }
     b.timeline_done = true;
-    dump_timeline(b, d);
+    // Only what is read off the card is read here: the caller holds the
+    // submitter's lock, and every thread that records takes the books'. The
+    // lines (and the steps' file) are made on a thread of their own.
+    // (In a cell, so that it is still ours if there is no thread.)
+    let dump = std::sync::Arc::new(Mutex::new(Some(Dump::take(b, d))));
+    let write = |d: &Mutex<Option<Dump>>| {
+        let d = d.lock().unwrap_or_else(|e| e.into_inner()).take();
+        d.map_or((), dump_timeline)
+    };
+    let theirs = dump.clone();
+    let made = std::thread::Builder::new()
+        .name("vk-card-dump".into())
+        .spawn(move || write(&theirs));
+    if made.is_err() {
+        write(&dump);
+    }
     false
 }
 
 /// The program name of a list segment's top label.
-fn label_name(b: &Books, l: u64) -> String {
+fn label_name(names: &HashMap<u64, String>, l: u64) -> String {
     match l {
         l if is_own(l) => own_name(l),
-        l => b
-            .names
+        l => names
             .get(&l)
             .map(|n| n.chars().take(40).collect())
             .unwrap_or_else(|| format!("{l:x}")),
     }
 }
 
-fn dump_timeline(b: &mut Books, d: &ash::Device) {
+/// What the window collected, off the card and out of the books.
+struct Dump {
+    segs: Vec<Seg>,
+    steps: Vec<Step>,
+    step_notes: Vec<Note>,
+    names: HashMap<u64, String>,
+    taken: Option<card_gap::Taken>,
+    /// The [`rt_stamp`]s that ran.
+    rt: Vec<RtRan>,
+}
+
+impl Dump {
+    fn take(b: &mut Books, d: &ash::Device) -> Dump {
+        Dump {
+            segs: std::mem::take(&mut b.segs),
+            steps: std::mem::take(&mut b.steps),
+            step_notes: std::mem::take(&mut b.step_notes),
+            names: b.names.clone(),
+            taken: card_gap::take(),
+            rt: if dump_path().is_some() {
+                read_rt(d)
+            } else {
+                Vec::new()
+            },
+        }
+    }
+}
+
+fn dump_timeline(dump: Dump) {
     use card_gap::Item;
-    let segs = std::mem::take(&mut b.segs);
+    let Dump {
+        segs,
+        steps,
+        step_notes,
+        names,
+        taken,
+        rt,
+    } = dump;
     let period = PERIOD_NS.get().copied().unwrap_or(1.0);
     // H28: the timed spans outside the lists, the host intervals and the
     // window's bounds in card ticks (with a calibration).
-    let taken = card_gap::take();
     let period = taken.as_ref().map_or(period, |t| t.period_ns);
     let calib = taken.as_ref().and_then(|t| t.calib);
     if let Some(path) = dump_path() {
-        let steps = std::mem::take(&mut b.steps);
-        let notes = std::mem::take(&mut b.step_notes);
         let r = std::fs::File::create(path).and_then(|f| {
             let mut w = std::io::BufWriter::new(f);
-            write_steps(&mut w, &steps, &notes, &b.names, taken.as_ref(), period)?;
-            write_rt(&mut w, d)?;
+            write_steps(&mut w, &steps, &step_notes, &names, taken.as_ref(), period)?;
+            write_rt(&mut w, &rt)?;
             std::io::Write::flush(&mut w)
         });
         tracing::info!(
@@ -334,11 +380,11 @@ fn dump_timeline(b: &mut Books, d: &ash::Device) {
         let name = s
             .top
             .first()
-            .map_or_else(|| own_name(OWN), |&(l, _)| label_name(b, l));
+            .map_or_else(|| own_name(OWN), |&(l, _)| label_name(&names, l));
         let detail: Vec<String> = s
             .top
             .iter()
-            .map(|&(l, m)| format!("{}:{m:.2}", label_name(b, l)))
+            .map(|&(l, m)| format!("{}:{m:.2}", label_name(&names, l)))
             .collect();
         items.push(Item {
             start: s.start,
@@ -600,15 +646,18 @@ pub fn rt_stamp(d: &ash::Device, cb: vk::CommandBuffer, what: &'static str, n: [
     }
 }
 
-/// The [`rt_stamp`]s that ran: `R <ticks> <what> <counts>`.
-fn write_rt(w: &mut impl std::io::Write, d: &ash::Device) -> std::io::Result<()> {
+/// A stamp that ran: its ticks, what ended there and its counts.
+type RtRan = (u64, &'static str, [u32; 4]);
+
+/// The [`rt_stamp`]s that ran.
+fn read_rt(d: &ash::Device) -> Vec<RtRan> {
     let Some(s) = RT_STAMP.get().and_then(Option::as_ref) else {
-        return Ok(());
+        return Vec::new();
     };
     let said = s.said.lock().unwrap_or_else(|e| e.into_inner());
     let mut t = vec![[0u64; 2]; said.len()];
     if t.is_empty() {
-        return Ok(());
+        return Vec::new();
     }
     // SAFETY: our pool; a slot whose list has not run comes back unavailable
     // (the second word 0).
@@ -620,10 +669,16 @@ fn write_rt(w: &mut impl std::io::Write, d: &ash::Device) -> std::io::Result<()>
             vk::QueryResultFlags::TYPE_64 | vk::QueryResultFlags::WITH_AVAILABILITY,
         )
     };
-    for ((what, n), [ticks, there]) in said.iter().zip(&t) {
-        if *there != 0 {
-            writeln!(w, "R {ticks} {what} {} {} {} {}", n[0], n[1], n[2], n[3])?;
-        }
+    (said.iter().zip(&t))
+        .filter(|(_, t)| t[1] != 0)
+        .map(|(&(what, n), t)| (t[0], what, n))
+        .collect()
+}
+
+/// [`read_rt`]'s: `R <ticks> <what> <counts>`.
+fn write_rt(w: &mut impl std::io::Write, ran: &[RtRan]) -> std::io::Result<()> {
+    for (ticks, what, n) in ran {
+        writeln!(w, "R {ticks} {what} {} {} {} {}", n[0], n[1], n[2], n[3])?;
     }
     Ok(())
 }

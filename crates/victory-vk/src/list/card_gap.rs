@@ -37,6 +37,7 @@
 //! [`stamping`]), and the extension is not enabled otherwise.
 
 pub(crate) mod sub;
+mod sweep;
 pub mod title;
 pub mod waits;
 
@@ -836,10 +837,15 @@ pub(crate) fn summary(items: &[Item], host: &[(Host, u64, u64)], period_ns: f64,
         .collect();
     let mut by_wait: HashMap<String, (usize, f64)> = HashMap::new();
     let mut gaps: Vec<Gap> = Vec::new();
-    let overlap = |a: u64, b: u64, kind_out: &mut HashMap<Host, f64>| -> Option<(Host, f64)> {
+    type HostSpan = (Host, u64, u64);
+    let overlap = |within: &[&HostSpan],
+                   a: u64,
+                   b: u64,
+                   kind_out: &mut HashMap<Host, f64>|
+     -> Option<(Host, f64)> {
         let mut best: Option<(Host, f64)> = None;
         let mut per: HashMap<Host, u64> = HashMap::new();
-        for &(k, s, e) in host {
+        for &&(k, s, e) in within {
             let (s, e) = (s.max(a), e.min(b));
             if e > s {
                 *per.entry(k).or_default() += e - s;
@@ -854,9 +860,11 @@ pub(crate) fn summary(items: &[Item], host: &[(Host, u64, u64)], period_ns: f64,
         }
         best
     };
+    let mut hosts = sweep::Sweep::new(host.iter(), |h| (h.1, h.2));
     for it in items {
         if it.start > busy_to {
             let (g0, g1) = (busy_to, it.start);
+            let within = hosts.over(g0, g1);
             let len = ms(g1 - g0);
             let mut s = Split::default();
             let mut top = None;
@@ -867,20 +875,19 @@ pub(crate) fn summary(items: &[Item], host: &[(Host, u64, u64)], period_ns: f64,
                     s.late = ms(late_to - g0);
                     s.call = ms(call_to - late_to);
                     s.waited = ms(g1 - call_to);
-                    // Host overlaps only for gaps of 0.1 ms and more (the
-                    // dump walks every host interval per gap).
+                    // Host overlaps only for gaps of 0.1 ms and more.
                     let attribute = len >= 0.1;
                     if attribute && late_to > g0 {
-                        top = overlap(g0, late_to, &mut late_host);
+                        top = overlap(within, g0, late_to, &mut late_host);
                     }
                     if attribute && call_to > late_to {
-                        let c = overlap(late_to, call_to, &mut call_host);
+                        let c = overlap(within, late_to, call_to, &mut call_host);
                         if top.is_none() {
                             top = c;
                         }
                     }
                     if attribute && g1 > call_to {
-                        let w = overlap(call_to, g1, &mut wait_host);
+                        let w = overlap(within, call_to, g1, &mut wait_host);
                         if top.is_none() {
                             top = w;
                         }

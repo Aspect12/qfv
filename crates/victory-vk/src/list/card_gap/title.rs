@@ -32,11 +32,11 @@
 //! window a site costs one relaxed load ([`super::stamping`]).
 
 use std::cell::{Cell, OnceCell};
-use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
 use super::sub::{Sub, SubSpan};
+use super::sweep::Sweep;
 use super::{Item, stamping};
 
 /// A span's kind.
@@ -114,6 +114,14 @@ pub(crate) struct Burst<T> {
     pub(crate) calls: u32,
     /// The thread's cycles over the calls ([`Title::Record`]; else 0).
     pub(crate) ran: u64,
+}
+
+impl Burst<u64> {
+    /// The share of a list's time in which its thread had a processor.
+    /// `per_tick`: cycles.
+    fn share(&self, per_tick: f64) -> f64 {
+        self.ran as f64 / ((self.to - self.from) as f64 * per_tick)
+    }
 }
 
 /// A thread's part of the window.
@@ -327,25 +335,54 @@ impl Thread<Instant> {
     }
 }
 
+/// `spans` for [`Sweep`].
+fn sweep<'a>(spans: impl Iterator<Item = &'a Burst<u64>>) -> Sweep<'a, Burst<u64>> {
+    Sweep::new(spans, |s| (s.from, s.to))
+}
+
+/// Ticks in each kind of call: first in none, then by [`Title`].
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+struct Spent([u64; N + 1]);
+
+impl Spent {
+    fn add(&mut self, kind: Option<Title>, ticks: u64) {
+        self.0[kind.map_or(0, |k| k as usize + 1)] += ticks;
+    }
+
+    fn sum(&mut self, other: &Spent) {
+        self.0.iter_mut().zip(other.0).for_each(|(a, b)| *a += b);
+    }
+
+    /// The kinds it has any of.
+    fn some(&self) -> impl Iterator<Item = (Option<Title>, u64)> + '_ {
+        let kinds = std::iter::once(None).chain(KINDS.map(Some));
+        kinds.zip(self.0).filter(|e| e.1 > 0)
+    }
+}
+
 /// How long the thread was in each kind of call over `[a, b)`, in ticks: each
 /// moment to the call begun last (a fault inside a mapping call is the
-/// fault's). `None`: in none.
-fn over(spans: &[Burst<u64>], a: u64, b: u64) -> BTreeMap<Option<Title>, u64> {
-    let mut within: Vec<&Burst<u64>> = spans.iter().filter(|s| s.from < b && s.to > a).collect();
-    within.sort_by_key(|s| s.from);
-    let mut cuts: Vec<u64> = within
-        .iter()
-        .flat_map(|s| [s.from.max(a), s.to.min(b)])
-        .chain([a, b])
-        .collect();
+/// fault's). `None`: in none. `within`: its spans that reach in, by start.
+/// `cuts`: scratch.
+fn over(within: &[&Burst<u64>], a: u64, b: u64, out: &mut Spent, cuts: &mut Vec<u64>) {
+    if let [] | [_] = within {
+        let one = within.first().map_or(0, |s| {
+            let ticks = s.to.min(b).saturating_sub(s.from.max(a));
+            out.add(Some(s.kind), ticks);
+            ticks
+        });
+        out.add(None, b - a - one);
+        return;
+    }
+    cuts.clear();
+    cuts.extend(within.iter().flat_map(|s| [s.from.max(a), s.to.min(b)]));
+    cuts.extend([a, b]);
     cuts.sort_unstable();
     cuts.dedup();
-    let mut out = BTreeMap::new();
     for w in cuts.windows(2) {
         let top = within.iter().rev().find(|s| s.from <= w[0] && s.to >= w[1]);
-        *out.entry(top.map(|s| s.kind)).or_default() += w[1] - w[0];
+        out.add(top.map(|s| s.kind), w[1] - w[0]);
     }
-    out
 }
 
 /// A stretch in which the card was dry and no job was pushed.
@@ -356,9 +393,9 @@ pub(crate) struct Gap {
     /// The thread that pushed the next job, by its place in the list.
     by: Option<usize>,
     /// What it did meanwhile.
-    did: BTreeMap<Option<Title>, u64>,
+    did: Spent,
     /// Every other thread's time in each kind of call, added up.
-    others: BTreeMap<Option<Title>, u64>,
+    others: Spent,
     /// The pusher's cycles since its push before, and the ticks since then.
     ran: Option<(u64, u64)>,
 }
@@ -375,33 +412,38 @@ pub(crate) fn gaps(items: &[Item], subs: &[SubSpan<u64>], threads: &[Thread<u64>
     let idle: Vec<&SubSpan<u64>> = (subs.iter())
         .filter(|s| s.state == Sub::IdleWaitTitle)
         .collect();
-    let mut out = Vec::new();
+    let mut calls: Vec<_> = threads.iter().map(|t| sweep(t.spans.iter())).collect();
+    let (mut out, mut cuts) = (Vec::new(), Vec::new());
+    // The first idle span not over yet, and the first push after the last one.
+    let (mut first, mut next) = (0, 0);
     let mut busy_to = items.first().map_or(0, |i| i.start);
     for it in items {
-        let first = idle.partition_point(|s| s.to <= busy_to);
+        while idle.get(first).is_some_and(|s| s.to <= busy_to) {
+            first += 1;
+        }
         for s in idle[first..].iter().take_while(|s| s.from < it.start) {
             let (a, b) = (s.from.max(busy_to), s.to.min(it.start));
             if a >= b {
                 continue;
             }
             // The idle time ends with the push.
-            let push = pushes.get(pushes.partition_point(|p| p.0 < s.to));
-            let by = push.map(|p| p.1);
-            let mut others = BTreeMap::new();
-            for (t, th) in threads.iter().enumerate() {
-                if Some(t) != by {
-                    for (k, n) in over(&th.spans, a, b) {
-                        if k.is_some() {
-                            *others.entry(k).or_default() += n;
-                        }
-                    }
-                }
+            while pushes.get(next).is_some_and(|p| p.0 < s.to) {
+                next += 1;
             }
+            let push = pushes.get(next);
+            let by = push.map(|p| p.1);
+            let (mut did, mut others) = (Spent::default(), Spent::default());
+            for (t, calls) in calls.iter_mut().enumerate() {
+                let into = if Some(t) == by { &mut did } else { &mut others };
+                over(calls.over(a, b), a, b, into, &mut cuts);
+            }
+            // (Only their calls.)
+            others.0[0] = 0;
             out.push(Gap {
                 from: a,
                 to: b,
                 by,
-                did: by.map_or_else(BTreeMap::new, |t| over(&threads[t].spans, a, b)),
+                did,
                 others,
                 ran: push.filter(|p| p.2 > 0).map(|&(_, t, k)| {
                     let p = &threads[t].pushes[k - 1..=k];
@@ -425,37 +467,51 @@ struct Recorded {
     by_share: [(u32, u64); 4],
     /// What the threads were in meanwhile (`None`: the recording itself, or
     /// code of the title's).
-    within: BTreeMap<Option<Title>, u64>,
+    within: Spent,
 }
 
 /// [`Recorded`] over the part of `[a, b)` that lists were open in; a list's
 /// cycles are spread evenly over its time. `per_tick`: cycles.
 fn recorded(threads: &[Thread<u64>], a: u64, b: u64, per_tick: f64) -> Recorded {
-    let mut out = Recorded::default();
+    let (mut out, mut cuts) = (Recorded::default(), Vec::new());
     for th in threads {
-        // (Only the calls inside a list; the list itself is not one.)
-        let calls: Vec<Burst<u64>> = (th.spans.iter())
-            .filter(|s| s.kind != Title::Record && s.from < b && s.to > a)
-            .copied()
-            .collect();
+        // (Only the calls inside a list; the list itself is not one. A thread's
+        // lists come one after another.)
+        let mut calls = sweep((th.spans.iter()).filter(|s| s.kind != Title::Record));
         for l in th.spans.iter().filter(|s| s.kind == Title::Record) {
             let (from, to) = (l.from.max(a), l.to.min(b));
             if from >= to {
                 continue;
             }
-            let share = l.ran as f64 / ((l.to - l.from) as f64 * per_tick);
+            let share = l.share(per_tick);
             let ticks = to - from;
             out.wall += ticks;
             out.ran += (ticks as f64 * share * per_tick) as u64;
             let by = &mut out.by_share[((share * 4.0) as usize).min(3)];
             by.0 += l.calls;
             by.1 += ticks;
-            for (k, n) in over(&calls, from, to) {
-                *out.within.entry(k).or_default() += n;
-            }
+            over(calls.over(from, to), from, to, &mut out.within, &mut cuts);
         }
     }
     out
+}
+
+/// [`recorded`]'s `wall` and `ran`, added up over `gaps`, which are in order.
+fn recorded_in(threads: &[Thread<u64>], gaps: &[Gap], per_tick: f64) -> (u64, u64) {
+    let (mut wall, mut ran) = (0, 0);
+    for th in threads {
+        let mut lists = sweep(th.spans.iter().filter(|s| s.kind == Title::Record));
+        for g in gaps {
+            for l in lists.over(g.from, g.to) {
+                let ticks = l.to.min(g.to).saturating_sub(l.from.max(g.from));
+                if ticks > 0 {
+                    wall += ticks;
+                    ran += (ticks as f64 * l.share(per_tick) * per_tick) as u64;
+                }
+            }
+        }
+    }
+    (wall, ran)
 }
 
 /// The window's log lines. `t0`: the timeline's 0; `each`: also the spans one by
@@ -473,11 +529,11 @@ pub(crate) fn report(
     }
     let ms = |t: u64| t as f64 * period_ns / 1e6;
     let at = |t: u64| (t as f64 - t0 as f64) * period_ns / 1e6;
-    let text = |m: &BTreeMap<Option<Title>, u64>| {
-        let mut v: Vec<_> = m.iter().filter(|e| ms(*e.1) >= 0.05).collect();
-        v.sort_by_key(|e| std::cmp::Reverse(*e.1));
+    let text = |m: &Spent| {
+        let mut v: Vec<_> = m.some().filter(|e| ms(e.1) >= 0.05).collect();
+        v.sort_by_key(|e| std::cmp::Reverse(e.1));
         v.iter()
-            .map(|(k, t)| format!("{}={:.1}", k.map_or("title:none", Title::name), ms(**t)))
+            .map(|(k, t)| format!("{}={:.1}", k.map_or("title:none", Title::name), ms(*t)))
             .collect::<Vec<_>>()
             .join(" ")
     };
@@ -496,13 +552,9 @@ pub(crate) fn report(
         }
     }
     let gaps = gaps(items, subs, threads);
-    let sum = |of: &dyn Fn(&Gap) -> &BTreeMap<Option<Title>, u64>, keep: &dyn Fn(&Gap) -> bool| {
-        let mut all = BTreeMap::new();
-        for g in gaps.iter().filter(|g| keep(g)) {
-            for (k, t) in of(g) {
-                *all.entry(*k).or_default() += t;
-            }
-        }
+    let sum = |of: &dyn Fn(&Gap) -> &Spent, keep: &dyn Fn(&Gap) -> bool| {
+        let mut all = Spent::default();
+        gaps.iter().filter(|g| keep(g)).for_each(|g| all.sum(of(g)));
         all
     };
     let len = |keep: &dyn Fn(&Gap) -> bool| {
@@ -566,11 +618,7 @@ pub(crate) fn report(
     }
     if let Some(per_tick) = per_tick {
         let all = recorded(threads, 0, u64::MAX, per_tick);
-        let mut dry = Recorded::default();
-        for g in &gaps {
-            let r = recorded(threads, g.from, g.to, per_tick);
-            (dry.wall, dry.ran) = (dry.wall + r.wall, dry.ran + r.ran);
-        }
+        let (dry_wall, dry_ran) = recorded_in(threads, &gaps, per_tick);
         // (The short lists too, which have no span.)
         let (ns, lists, ran) = threads.iter().fold((0, 0, 0), |a, t| {
             let r = t.totals[Title::Record as usize];
@@ -583,7 +631,7 @@ pub(crate) fn report(
         tracing::info!(
             "vk card gap attribution: title:record: {lists} lists, {}; while the card was dry and no job was pushed {}; by a list's share (ms/lists): {}; in them: {}",
             on_cpu((ran, (ns as f64 / period_ns) as u64)),
-            on_cpu((dry.ran, dry.wall)),
+            on_cpu((dry_ran, dry_wall)),
             by.join(" "),
             text(&all.within)
         );
@@ -655,6 +703,12 @@ mod tests {
             calls: 1,
             ran: 0,
         }
+    }
+
+    fn spent<const K: usize>(of: [(Option<Title>, u64); K]) -> Spent {
+        let mut s = Spent::default();
+        of.into_iter().for_each(|(k, n)| s.add(k, n));
+        s
     }
 
     fn thread(tid: u32, spans: Vec<Burst<u64>>, pushes: Vec<(u64, u64)>) -> Thread<u64> {
@@ -765,12 +819,12 @@ mod tests {
             (Some(XmemRemap), 40),
             (Some(Fault), 10),
         ];
-        assert_eq!(g.did, BTreeMap::from(did));
-        assert_eq!(g.others, BTreeMap::from([(Some(Fault), 100)]));
+        assert_eq!(g.did, spent(did));
+        assert_eq!(g.others, spent([(Some(Fault), 100)]));
         assert_eq!(g.ran, Some((90, 150)));
         let g = &got[1];
         assert_eq!((g.from, g.to, g.by), (310, 400, Some(1)));
-        assert_eq!(g.did, BTreeMap::from([(None, 90)]));
+        assert_eq!(g.did, spent([(None, 90)]));
         assert_eq!(g.ran, None, "its first push");
         report(&items, &subs, &threads, 0, 1e6, true);
     }
@@ -793,12 +847,62 @@ mod tests {
         let r = recorded(&threads, 0, u64::MAX, 2.0);
         assert_eq!((r.wall, r.ran), (300, 320));
         assert_eq!(r.by_share, [(1, 100), (0, 0), (1, 100), (1, 100)]);
-        assert_eq!(r.within, BTreeMap::from([(None, 270), (Some(Fault), 30)]));
+        assert_eq!(r.within, spent([(None, 270), (Some(Fault), 30)]));
         // The gap 80..120: 20 of the first list, 40 of the third.
         let r = recorded(&threads, 80, 120, 2.0);
         assert_eq!((r.wall, r.ran), (60, 4 + 40));
-        assert_eq!(r.within, BTreeMap::from([(None, 50), (Some(Fault), 10)]));
+        assert_eq!(r.within, spent([(None, 50), (Some(Fault), 10)]));
         assert_eq!(recorded(&threads, 150, 200, 2.0), Recorded::default());
+    }
+
+    /// Run 2900's size: 70,000 gaps and 140,000 spans, on eight threads
+    /// that are in a call half of the time. The
+    /// lines came after 6.5 s of looking at every span for every gap.
+    /// (Here some 46 ms, a release build; the bound leaves room for a busy PC.)
+    #[test]
+    fn serial_vk_cpu_p99_the_gaps_of_a_busy_window_are_told_at_once() {
+        use Title::*;
+        const GAPS: u64 = 70_000;
+        const THREADS: u64 = 8;
+        let items: Vec<Item> = (0..=GAPS).map(|k| item(k * 100, k * 100 + 60)).collect();
+        let subs: Vec<_> = (0..GAPS)
+            .map(|k| idle(k * 100 + 60, k * 100 + 99))
+            .collect();
+        let per = 140_000 / THREADS;
+        let step = GAPS * 100 / per;
+        let threads: Vec<_> = (0..THREADS)
+            .map(|t| {
+                let spans = (0..per).map(|k| {
+                    let kind = if k % 2 == 0 { Record } else { Fault };
+                    let from = k * step + t * 7;
+                    Burst {
+                        ran: 100,
+                        ..burst(kind, from, from + step / 2)
+                    }
+                });
+                let pushes = (0..GAPS).filter(|k| k % THREADS == t);
+                let pushes = pushes.map(|k| (k * 100 + 99, k)).collect();
+                thread(t as u32, spans.collect(), pushes)
+            })
+            .collect();
+        let t = Instant::now();
+        let got = gaps(&items, &subs, &threads);
+        let (wall, ran) = recorded_in(&threads, &got, 2.0);
+        let all = recorded(&threads, 0, u64::MAX, 2.0);
+        let took = t.elapsed();
+        println!("bench timeline: {} gaps in {took:?}", got.len());
+        assert_eq!(got.len(), GAPS as usize);
+        assert!(all.wall > wall && ran > 0);
+        // The same as a look at every span, for some of them.
+        for g in got.iter().step_by(9_973) {
+            let one = recorded(&threads, g.from, g.to, 2.0);
+            assert_eq!(
+                recorded_in(&threads, std::slice::from_ref(g), 2.0),
+                (one.wall, one.ran)
+            );
+        }
+        let most = if cfg!(debug_assertions) { 1500 } else { 250 };
+        assert!(took < Duration::from_millis(most), "{took:?}");
     }
 
     /// Nothing is kept outside the window, and what threads note inside it, the
