@@ -29,7 +29,13 @@ fn placed(r: &mut Rand) -> (bool, [u32; 14], [u32; 16]) {
     }
     (view[1], view[3], view[9]) = (r.of(&[1, 1, 1, 4]), r.of(&junk), r.of(&junk));
     (view[10], view[11]) = (r.of(&[0, 0x1000, 0x2_3400]), r.of(&[0, 1, 0xff]));
-    (r.of(&[true, false]), res, view)
+    let unordered = r.of(&[true, false]);
+    if unordered {
+        // No padding here: the high half of the first element, whose offset in
+        // bytes must fit 64 bits.
+        view[3] = r.of(&[0, 7]);
+    }
+    (unordered, res, view)
 }
 
 /// A buffer's quick record is the one of its whole shape, whoever numbered it
