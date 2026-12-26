@@ -383,6 +383,9 @@ impl Textures {
         // the card (stale → reverse map, as `go_stale`'s exact path; only
         // this step holds more than one stale lock, and nothing that holds
         // the reverse map waits for a stale lock).
+        // (The descriptor sync takes both, and this thread is at normal priority.)
+        #[cfg(windows)]
+        let _up = crate::descriptor::lock_ceiling();
         let mut guards: Vec<MutexGuard<'_, bool>> = Vec::with_capacity(live.len());
         let mut asked: Vec<usize> = Vec::with_capacity(live.len());
         for (k, (t, _)) in live.iter().enumerate() {

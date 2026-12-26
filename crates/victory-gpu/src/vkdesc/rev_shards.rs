@@ -136,7 +136,16 @@ pub(super) fn rev_slot(slot: u32) -> RwLockWriteGuard<'static, Rev> {
             }
         }
     }
-    m.write().unwrap_or_else(|e| e.into_inner())
+    match m.try_write() {
+        Ok(g) => g,
+        Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
+        Err(std::sync::TryLockError::WouldBlock) => {
+            let t = std::time::Instant::now();
+            let g = m.write().unwrap_or_else(|e| e.into_inner());
+            crate::descriptor::sync_slow::shard_waited(t);
+            g
+        }
+    }
 }
 
 /// Wave 26: lock only the shards whose bit is set in `mask` (each for
@@ -194,6 +203,7 @@ pub(super) fn rev_masked_rw(write: u64, read: u64, dst: u64) -> [Option<RevGuard
             None
         }
     });
+    crate::descriptor::ceiling::holding();
     st[CL_CALLS] = 1;
     copy_lock_count(&st);
     out

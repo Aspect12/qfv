@@ -12,6 +12,7 @@ use super::*;
 /// alive; it takes no lock but the reverse map's.
 pub(crate) fn repoint(key: TexKey, t: &VkTexture) {
     let Some(b) = active() else { return };
+    let _up = crate::descriptor::lock_ceiling();
     // V4: the card's image entries of the key, before the reverse map.
     arch_a::img::repoint(key, t);
     // T3.1: the view table's entries of the key go to their other bank
@@ -143,6 +144,7 @@ pub(crate) fn slots_naming(keys: &[(TexKey, u64)]) -> Vec<u32> {
         for s in rev_shards() {
             snap.clear();
             {
+                let _up = crate::descriptor::lock_ceiling();
                 let rev = s.read().unwrap_or_else(|e| e.into_inner());
                 snap.extend(
                     rev.by_key
@@ -163,6 +165,7 @@ pub(crate) fn slots_naming(keys: &[(TexKey, u64)]) -> Vec<u32> {
         return totals;
     }
     for s in rev_shards() {
+        let _up = crate::descriptor::lock_ceiling();
         let rev = s.read().unwrap_or_else(|e| e.into_inner());
         for &i in &asked {
             let (key, id) = &keys[i];
@@ -199,6 +202,7 @@ fn null_named(b: Option<&Backend>, slot: u32, unordered: bool, unpin: &mut Vec<R
 /// between `forget_key` and `tex::retire` (runs 1463-1465 `DEVICE_LOST`), and
 /// no null lands on what the slot is given next ([`Rev::let_key_go`]).
 pub(crate) fn forget_key(key: TexKey) {
+    let _up = crate::descriptor::lock_ceiling();
     // V4: the card's image entries of the key die first.
     arch_a::img::forget_key(key);
     // vk-repoint-res-cut: the shards of the key's bucket ([`KEY_SHARDS`]),
@@ -236,6 +240,7 @@ pub(crate) fn forget_key(key: TexKey) {
 /// `forget_key` may have run), the slots are nulled as `forget_key` does.
 /// Returns the slots handed on and the slots nulled.
 pub(crate) fn forget_key_to(old: TexKey, new: TexKey, t: &std::sync::Arc<VkTexture>) -> (u64, u64) {
+    let _up = crate::descriptor::lock_ceiling();
     // V4: the card's image entries of `old` first.
     arch_a::img::forget_key_to(old, new, t);
     let Some(mut all_shards) = lock_key_shards(key_ref_bucket(&old)) else {
@@ -324,6 +329,7 @@ pub(crate) fn forget_key_to(old: TexKey, new: TexKey, t: &std::sync::Arc<VkTextu
 
 /// Sweeps one shard of the reverse map of slots of released textures.
 pub(super) fn prune_shard(shard: usize) {
+    let _up = crate::descriptor::lock_ceiling();
     let s = &rev_shards()[shard];
     let keys: Vec<(TexKey, u64)> = s
         .read()

@@ -84,6 +84,7 @@ mod placed_inline;
 mod plans;
 mod rev_map;
 mod samplers;
+mod sync_ceiling;
 mod translations;
 
 use harness::*;

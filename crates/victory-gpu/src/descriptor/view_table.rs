@@ -211,5 +211,8 @@ pub(crate) fn view_table_sizes() -> (usize, usize, usize) {
 }
 
 pub(super) fn views_write() -> std::sync::RwLockWriteGuard<'static, Views> {
-    VIEWS.write().unwrap_or_else(|e| e.into_inner())
+    let views = VIEWS.write().unwrap_or_else(|e| e.into_inner());
+    #[cfg(windows)]
+    ceiling::holding();
+    views
 }
