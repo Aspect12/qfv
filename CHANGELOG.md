@@ -15,6 +15,9 @@ All notable changes to QFV are documented in this file.
 - **Waiting for a swapchain image no longer blocks the present that frees one (`VICTORY_VK_ACQUIRE_SLICE`):** both need the swapchain's lock, and the wait held it.
 - **The next flip's image is acquired a flip early (`VICTORY_VK_SPARE_IMAGE`):** a present that the driver holds up no longer stops the next frame's submissions.
 - **Pipelines evicted together are destroyed a few at a time (`VICTORY_VK_PIPE_DESTROY_FRAME`, 8; 0: no limit):** the first sweep of a drive retires about 1,460, and destroying them all in one frame took 80 to 90 ms.
+- **The rest of the release's helpers run above the game's job threads while a caller waits for them:** the hash, fill and copy pool (`VICTORY_VK_REL_CEILING`) and the descriptor sync's (`VICTORY_VK_SYNC_CEILING`). Hashes under 512 KiB stay on the submit thread (`VICTORY_VK_REL_PAR_MIN_KB`, `0` for no floor).
+- **No burst of page look-ups one frame in 16 (`VICTORY_MEM_DONE_STAGGER`):** each frame now re-checks a sixteenth of the named pages.
+- **Shorter guard re-arms:** re-armed hot runs are matched in one pass (`VICTORY_VK_UNKEPT_LINEAR`), and a release that backs new pages holds the protect locks for those pages only (`VICTORY_VK_ARM_SPLIT_BACKED`).
 - The slow-frame log line names the longest part of a release's memory work (`mem_top=`).
 - It also tells an acquire's and a present's wait for the swapchain's lock from the driver call (`acquire_ms=(lock=)`, `pres_lock_ms=`, `spare=`), and the ray-tracing line has the busiest frame's builds (`upkeep=`).
 

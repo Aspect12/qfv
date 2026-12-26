@@ -1,0 +1,70 @@
+//! The switches of the release's memory half in a streaming surge
+//! (`drive-heavy`: `mem_before` was the longest phase of nearly every frame
+//! past 40 ms), each on unless `0`:
+//!
+//! - `VICTORY_MEM_DONE_STAGGER` (`page.rs`): the per-frame name bits are
+//!   cleared a share a frame, not all of them one frame in 16.
+//! - `VICTORY_VK_UNKEPT_LINEAR`: [`Engine::take_unkept`](super::Engine::take_unkept)
+//!   looks the re-armed hot runs up in a set and merges them into the pushes
+//!   in one pass. It compared every kept run with every re-armed one, and
+//!   moved the rest of the pushes for each it put back.
+//! - `VICTORY_VK_ARM_SPLIT_BACKED`: a release that newly backs pages protects
+//!   those under their protect shards, and the units it only re-arms on the
+//!   `vk-arm` helper without them
+//!   ([`Engine::arm_split_backed`](super::Engine::arm_split_backed)).
+//! - `VICTORY_VK_REL_PAR_MIN_KB` (512; `0`: no floor): fewer bytes are hashed
+//!   on the submitting thread. Waking the pool cost more than it saved.
+//!
+//! Each gives the same answer as the code it stands in for.
+
+use std::sync::OnceLock;
+
+use crate::PhysRange;
+
+fn on(cell: &OnceLock<bool>, name: &str) -> bool {
+    *cell.get_or_init(|| std::env::var(name).map_or(true, |v| v.trim() != "0"))
+}
+
+/// `VICTORY_VK_UNKEPT_LINEAR` (default on).
+pub fn unkept_linear_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    on(&ON, "VICTORY_VK_UNKEPT_LINEAR")
+}
+
+/// `VICTORY_VK_ARM_SPLIT_BACKED` (default on).
+pub fn arm_split_backed_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    on(&ON, "VICTORY_VK_ARM_SPLIT_BACKED")
+}
+
+/// The fewest bytes the release hashes on its pool
+/// (`VICTORY_VK_REL_PAR_MIN_KB`, default 512; none in this crate's tests).
+pub fn par_min_bytes() -> u64 {
+    static MIN: OnceLock<u64> = OnceLock::new();
+    *MIN.get_or_init(|| {
+        std::env::var("VICTORY_VK_REL_PAR_MIN_KB")
+            .ok()
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .unwrap_or(if cfg!(test) { 0 } else { 512 })
+            .saturating_mul(1024)
+    })
+}
+
+/// Puts `back` into `runs` (in page and offset order), as inserting each in
+/// turn before the first run not below it does: of equal places, the last
+/// inserted comes first.
+pub(super) fn merge_unkept(runs: &mut Vec<PhysRange>, mut back: Vec<PhysRange>) {
+    let key = |r: &PhysRange| (r.page, r.offset);
+    back.reverse();
+    back.sort_by_key(key);
+    let old = std::mem::take(runs);
+    runs.reserve(old.len() + back.len());
+    let mut back = back.into_iter().peekable();
+    for r in old {
+        while let Some(b) = back.next_if(|b| key(b) <= key(&r)) {
+            runs.push(b);
+        }
+        runs.push(r);
+    }
+    runs.extend(back);
+}

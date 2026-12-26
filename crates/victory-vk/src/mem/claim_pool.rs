@@ -163,6 +163,8 @@ fn helper(p: &'static Pool) {
         // SAFETY: entered while open: the caller waits for this exit before
         // it returns, so the closure behind `f` is alive until then.
         let f: &(dyn Fn(usize, usize) + Sync) = unsafe { std::mem::transmute(job.f) };
+        // The caller waits for this helper from here on.
+        let up = crate::feed_prio::share_release(2);
         let ran = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| job.work(f)));
         match ran {
             Ok(n) => {
@@ -175,6 +177,8 @@ fn helper(p: &'static Pool) {
             let _g = lock(&job.park);
             job.exits.notify_all();
         }
+        // Once the caller knows.
+        drop(up);
     }
 }
 
@@ -338,6 +342,80 @@ mod tests {
             .collect();
         for t in threads {
             t.join().unwrap();
+        }
+    }
+
+    /// The release's hash on the pool against one thread, by size, with the
+    /// machine idle, with a busy thread a core (the title's) and with those
+    /// below the pool (Linux: what raising the helpers does on Windows). By
+    /// name in a release build: `vk_cpu_p99_bench_ --ignored --nocapture`.
+    #[test]
+    #[ignore]
+    fn vk_cpu_p99_bench_grain() {
+        use victory_mem::guard::GuardTable;
+        use victory_mem::{PAGE, PhysPage, PhysRange, SectionId};
+        const UNIT: usize = 4096;
+        let mem: Vec<u8> = (0..64usize << 20).map(|i| ((i * 31) >> 7) as u8).collect();
+        let hash = |k: usize| {
+            let run = PhysRange {
+                page: PhysPage {
+                    section: SectionId(1),
+                    page: (k * UNIT / PAGE as usize) as u32,
+                },
+                offset: (k * UNIT % PAGE as usize) as u32,
+                len: UNIT as u32,
+            };
+            std::hint::black_box(GuardTable::hash_run(run, &mem[k * UNIT..][..UNIT]));
+        };
+        #[cfg(target_os = "linux")]
+        unsafe extern "C" {
+            fn setpriority(which: i32, who: u32, prio: i32) -> i32;
+        }
+        let cores = std::thread::available_parallelism().map_or(1, |n| n.get());
+        for (busy, below) in [(0, false), (cores, false), (cores, true)] {
+            let stop = AtomicBool::new(false);
+            std::thread::scope(|s| {
+                for _ in 0..busy {
+                    s.spawn(|| {
+                        #[cfg(target_os = "linux")]
+                        if below {
+                            // SAFETY: `PRIO_PROCESS` of the calling thread.
+                            unsafe { setpriority(0, 0, 19) };
+                        }
+                        while !stop.load(Ordering::Relaxed) {
+                            std::hint::spin_loop();
+                        }
+                    });
+                }
+                for kb in [128usize, 256, 512, 1024, 2048, 4096, 8192] {
+                    let units = kb * 1024 / UNIT;
+                    let mut at = 0;
+                    let mut time = |shares: usize| {
+                        let mut us: Vec<f64> = (0..400)
+                            .map(|_| {
+                                at = (at + units * 3) % (mem.len() / UNIT - units);
+                                std::thread::sleep(std::time::Duration::from_micros(100));
+                                let t = std::time::Instant::now();
+                                run(shares, |s, n| {
+                                    for k in units * s / n..units * (s + 1) / n {
+                                        hash(at + k);
+                                    }
+                                });
+                                t.elapsed().as_secs_f64() * 1e6
+                            })
+                            .collect();
+                        us.sort_by(f64::total_cmp);
+                        let mean = us.iter().sum::<f64>() / us.len() as f64;
+                        [mean, us[200], us[380], us[396]]
+                    };
+                    let (one, many) = (time(1), time(24));
+                    println!(
+                        "busy {busy} below {below}, {kb} KiB: one {one:.0?} us, \
+                         pool {many:.0?} us (mean, p50, p95, p99)"
+                    );
+                }
+                stop.store(true, Ordering::Relaxed);
+            });
         }
     }
 }

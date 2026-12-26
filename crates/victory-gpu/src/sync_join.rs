@@ -197,12 +197,16 @@ fn worker() {
         // job's state was published (Release) and read after the join
         // (AcqRel).
         let f: &(dyn Fn() + Sync) = unsafe { std::mem::transmute([data, vtable]) };
+        // The caller waits for this worker from here on.
+        let up = victory_vk::feed_prio::share_sync(2);
         f();
         p.left.fetch_add(1, Ordering::SeqCst);
         if p.caller_parked.load(Ordering::SeqCst) {
             let _g = p.park.lock().unwrap_or_else(PoisonError::into_inner);
             p.finished.notify_one();
         }
+        // Once the caller knows.
+        drop(up);
     }
 }
 

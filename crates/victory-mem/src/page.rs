@@ -737,8 +737,11 @@ struct Inner {
     /// The frame the `done` bits are of (`start_frame` clears them for
     /// another).
     done_frame: Option<u32>,
-    /// Words of `done` with a bit set (cleared at a new frame).
-    done_words: Vec<u32>,
+    /// Words of `done` with a bit set, by the phase of the frame that clears
+    /// them (one list, phase 0, with [`done_stagger_on`] off).
+    done_words: Vec<Vec<u32>>,
+    /// This table's stride and stagger (tests), not the process's.
+    done_force: Option<(u32, bool)>,
     /// The take's dedupe, kept for its capacity (WPR 1320: a new set each
     /// take spent ~6% of the submit thread growing).
     seen: HashSet<PhysPage>,
@@ -955,6 +958,26 @@ fn done_stride() -> u32 {
             .filter(|&n: &u32| n >= 1)
             .unwrap_or(if cfg!(test) { 1 } else { 16 })
     })
+}
+
+/// `VICTORY_MEM_DONE_STAGGER` (default on; `=0` off): a word of the `done`
+/// bits is cleared every [`done_stride`] frames as before, but each frame
+/// clears its own share of the words, not one frame in `stride` all of them.
+///
+/// All at once, the first release of that frame looks every named page of
+/// the title up again (its stamp): GiBs of weak names, ~100 ns a page, 12 ms
+/// for 131,072 pages (`p99_bench_names_and_take`) on the submit thread, one
+/// frame in 16. A page's stamp is as fresh either way: at most `stride`
+/// frames old while it is named every frame.
+fn done_stagger_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("VICTORY_MEM_DONE_STAGGER").map_or(true, |v| v.trim() != "0"))
+}
+
+/// The frame phase (of `stride`) that clears word `w` of `done`: neighbours
+/// (4 MiB of addresses each) take turns, so a long range is spread evenly.
+fn done_phase(w: usize, stride: u32) -> usize {
+    w % stride as usize
 }
 
 /// `VICTORY_MEM_NAME_DONE=0` turns the per-frame done bits off.
@@ -1424,6 +1447,7 @@ impl PageTable {
         inner.frame = frame;
         let use_done = done_on();
         self.clear_done_for(&mut inner, frame);
+        let (stride, stagger) = Self::done_rule(&inner);
         let mut out = NewlyNamed::default();
         let mut seen = std::mem::take(&mut inner.seen);
         seen.clear();
@@ -1469,7 +1493,11 @@ impl PageTable {
                     // Aliases seen before in this take were skipped above
                     // (`seen`) and are not marked: a later take does them.
                     if self.done[w].fetch_or(now_done, Ordering::AcqRel) == 0 {
-                        inner.done_words.push(w as u32);
+                        let phase = if stagger { done_phase(w, stride) } else { 0 };
+                        if inner.done_words.len() <= phase {
+                            inner.done_words.resize_with(phase + 1, Vec::new);
+                        }
+                        inner.done_words[phase].push(w as u32);
                     }
                 }
             }
@@ -1491,15 +1519,40 @@ impl PageTable {
     }
 
     fn clear_done_for(&self, inner: &mut Inner, frame: u32) {
-        let stride = done_stride();
-        let epoch = frame / stride;
-        if inner.done_frame != Some(epoch) {
-            for w in std::mem::take(&mut inner.done_words) {
+        let (stride, stagger) = Self::done_rule(inner);
+        // Staggered: `done_frame` is the frame itself, and the phases of the
+        // frames since then are cleared (all of them past a stride, or when
+        // the frame number went back).
+        let at = if stagger { frame } else { frame / stride };
+        if inner.done_frame == Some(at) {
+            return;
+        }
+        let since = inner.done_frame.map_or(u32::MAX, |d| frame.wrapping_sub(d));
+        for (phase, words) in inner.done_words.iter_mut().enumerate() {
+            // How many frames ago this phase's turn was, seen from `frame`.
+            let ago = (frame % stride + stride - phase as u32 % stride) % stride;
+            if stagger && since < stride && ago >= since {
+                continue;
+            }
+            for w in words.drain(..) {
                 self.done[w as usize].store(0, Ordering::Release);
                 self.skipped[w as usize].store(0, Ordering::Release);
             }
-            inner.done_frame = Some(epoch);
         }
+        inner.done_frame = Some(at);
+    }
+
+    /// The stride and stagger of the `done` bits' clearing in force.
+    fn done_rule(inner: &Inner) -> (u32, bool) {
+        inner
+            .done_force
+            .unwrap_or_else(|| (done_stride(), done_stagger_on()))
+    }
+
+    /// Tests: this table's `done` stride and stagger (set before any name).
+    #[cfg(test)]
+    pub(crate) fn force_done_rule(&self, stride: u32, stagger: bool) {
+        self.lock().done_force = Some((stride, stagger));
     }
 
     /// Clears the done bits of every virtual page `phys` shows at (its

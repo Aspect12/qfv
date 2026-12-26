@@ -106,6 +106,9 @@ mod finals_hook;
 mod gpu_read;
 mod hot_prejudge;
 mod own_write;
+pub mod p99;
+#[cfg(all(test, not(loom)))]
+mod p99_tests;
 mod tex_bypass;
 
 pub use census::BackedCensus;
@@ -1816,6 +1819,7 @@ impl Engine {
         let t4 = std::time::Instant::now();
         let gave = self.give_back_parked();
         if !gave.is_empty() {
+            let gave: crate::fxhash::FxHashSet<PhysPage> = gave.into_iter().collect();
             push.runs.retain(|r| !gave.contains(&r.page));
             self.drop_kept(&mut hot_kept, |p| gave.contains(&p));
         }
@@ -1955,9 +1959,10 @@ impl Engine {
                 protector.protect_as(Vp::GiveBack, &ops);
             }
         }
+        let gone: crate::fxhash::FxHashSet<PhysPage> = pages.iter().copied().collect();
         let mut carry = locked(&self.carry);
-        carry.backed.retain(|p| !pages.contains(p));
-        carry.hot.retain(|r| !pages.contains(&r.page));
+        carry.backed.retain(|p| !gone.contains(p));
+        carry.hot.retain(|r| !gone.contains(&r.page));
         carry.free.extend(gave);
         pages
     }
@@ -2047,6 +2052,68 @@ impl Engine {
         carry.unkept = unkept;
         drop(carry);
         Some(ArmOps { ops, on })
+    }
+
+    /// [`arm_split`](Engine::arm_split) for a release that newly backed pages
+    /// ([`p99::arm_split_backed_on`]; `None`, nothing done: the switch is off,
+    /// no page is newly backed or there is no protector). The newly backed
+    /// pages are protected here, with their protect shards held from before
+    /// the table step, as [`arm`](Engine::arm) does. The shards are then let
+    /// go, and the other pages' ops, which never needed them (`arm_split`
+    /// leaves them to another thread without), are returned for
+    /// [`arm_protect`](Engine::arm_protect) before any byte is read.
+    ///
+    /// `arm` held the shards (all of them from 64 pages on) over every
+    /// protect of the release: a title fault, and the descriptor sync's CPU
+    /// watch take, waited for all of it.
+    pub fn arm_split_backed(&self, plan: &SubmissionPlan, on: bool) -> Option<ArmOps> {
+        if !p99::arm_split_backed_on() {
+            return None;
+        }
+        let protector = self.protector.get()?;
+        let backed = {
+            let mut carry = locked(&self.carry);
+            if carry.backed.is_empty() {
+                return None;
+            }
+            std::mem::take(&mut carry.backed)
+        };
+        let t0 = std::time::Instant::now();
+        let held = self.lock_protect_pages(&backed);
+        let t1 = std::time::Instant::now();
+        let (ops, hot, unkept) =
+            self.guards
+                .after_push_kept(&backed, &plan.push.runs, &plan.hot_kept);
+        let t2 = std::time::Instant::now();
+        let fresh: crate::fxhash::FxHashSet<PhysPage> = backed.iter().copied().collect();
+        let n_ops = ops.len() as u64;
+        let (now, rest): (Vec<GuardOp>, Vec<GuardOp>) =
+            ops.into_iter().partition(|o| fresh.contains(&o.page));
+        let os0 = os_protects_now();
+        protector.protect_as(Vp::Arm, &now);
+        drop(held);
+        let t3 = std::time::Instant::now();
+        {
+            use crate::w23b::{A_CALLS, A_LOCK_NS, A_OPS, A_TABLE_NS, A_VP_NS, ARM, add, side};
+            let k = &ARM[side(crate::w23b::on())];
+            add(k, A_CALLS, 1);
+            add(k, A_OPS, n_ops);
+            add(k, A_LOCK_NS, (t1 - t0).as_nanos() as u64);
+            add(k, A_TABLE_NS, (t2 - t1).as_nanos() as u64);
+            add(k, A_VP_NS, (t3 - t2).as_nanos() as u64);
+        }
+        {
+            use crate::w28b::{C_ARM_OPS, C_ARM_OS, C_ARM_TABLE_NS, C_ARM_VP_NS, add};
+            add(on, C_ARM_OPS, n_ops);
+            add(on, C_ARM_OS, os_protects_now().saturating_sub(os0));
+            add(on, C_ARM_TABLE_NS, (t2 - t1).as_nanos() as u64);
+            add(on, C_ARM_VP_NS, (t3 - t2).as_nanos() as u64);
+        }
+        let mut carry = locked(&self.carry);
+        carry.hot = hot;
+        carry.unkept = unkept;
+        drop(carry);
+        Some(ArmOps { ops: rest, on })
     }
 
     /// Wave 28B: the protect of an [`arm_split`](Engine::arm_split) (on
