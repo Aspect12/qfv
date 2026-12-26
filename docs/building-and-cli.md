@@ -107,6 +107,7 @@ Common switches:
 | `VICTORY_VK_DRIVER_CACHE_RESET=0` | Keep an NVIDIA pipeline cache of 3.8 GB or more at startup (removed by default: past 4 GiB the driver finds no new pipeline in it) |
 | `VICTORY_VK_LOD_FADE=0` | Draw objects whole while the title fades them between levels of detail |
 | `VICTORY_VK_WEAK_UNION=0` | Back a page that several textures share in the sparse pool too |
+| `VICTORY_VK_RECLAIM_EARLY=<percent>` | From this fill of the card's budget (80), pages idle for 600 frames (`VICTORY_VK_RECLAIM_EARLY_FRAMES`) leave the sparse pool before it grows; `0`: only from 90 % |
 | `VICTORY_VK_SPARSE_COMPACT=0` | Do not move live pages out of thin blocks of the sparse pool when the card is nearly full |
 | `VICTORY_VK_MID_VRAM=0` | Give a 16 GB card the buffer sizes of a larger one (`VICTORY_VK_ALIAS_HDR_ZERO_CLEAR` then is off too) |
 | `VICTORY_VK_ALIAS_HDR_ZERO_CLEAR=0` | Keep the float HDR render targets off the shared target memory on cards of up to 17 GiB |

@@ -223,7 +223,10 @@ fn run(seed: u64, steps: u32, seen: &mut Seen) -> u64 {
     d.0
 }
 
-/// The digests of the hash-map `Inner` (e395f97c3) for these streams.
+/// The digests of the hash-map `Inner` (e395f97c3) for these streams, taken
+/// again when `cold` began to hand out the longest idle pages before whole cold
+/// blocks (the stream clears the backing of what `cold` returns; nothing else
+/// had changed). Before: `756c_b964_f14b_8d20`, `b086_a17c_be24_f085`.
 #[test]
 fn page_table_answers_match_the_hash_map_inner() {
     let mut seen = Seen::default();
@@ -248,4 +251,4 @@ fn page_table_answers_match_the_hash_map_inner() {
     assert_eq!(got, GOLDEN);
 }
 
-const GOLDEN: [u64; 2] = [0x756c_b964_f14b_8d20, 0xb086_a17c_be24_f085];
+const GOLDEN: [u64; 2] = [0xddd4_c1a5_561a_bec9, 0x6097_e884_be2f_9f13];

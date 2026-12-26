@@ -85,6 +85,10 @@ struct ColdScan {
     budget: victory_mem::Budget,
     want: usize,
     cold: Vec<PhysPage>,
+    /// The scan's cold age, and the frames since the most recently named of
+    /// its pages was.
+    frames: u32,
+    youngest: u32,
 }
 
 static COLD_SCAN: scan::Slot<ColdScan> = scan::Slot::new();
@@ -500,6 +504,54 @@ fn watermarks() -> victory_mem::Watermarks {
     })
 }
 
+/// `VICTORY_VK_RECLAIM_EARLY` (percent of the budget, default 80; `0` / `off`:
+/// none) and `VICTORY_VK_RECLAIM_EARLY_FRAMES` (default 600): from this line on,
+/// under the high mark, a pool that has no free backing left takes back pages
+/// idle for that many frames before it grows.
+///
+/// **Why.** Nothing left the pool under the high mark (90 %), so it kept every
+/// page ever named until the card was that full: whatever the images and the
+/// buffers gave up, it took. In run 2868 those held 0.9 GB less than in run 2857
+/// and the pool 1.0 GB more, 3.2 GB of it before the first reclaim; the peak was
+/// the same.
+fn early_line() -> Option<(f64, u32)> {
+    static LINE: std::sync::OnceLock<Option<(f64, u32)>> = std::sync::OnceLock::new();
+    *LINE.get_or_init(|| {
+        let get = |k: &str| std::env::var(k).ok();
+        parse_early(
+            get("VICTORY_VK_RECLAIM_EARLY").as_deref(),
+            get("VICTORY_VK_RECLAIM_EARLY_FRAMES").as_deref(),
+        )
+    })
+}
+
+fn parse_early(line: Option<&str>, frames: Option<&str>) -> Option<(f64, u32)> {
+    let percent = match line.map(str::trim) {
+        Some("off") => 0.0,
+        v => v.and_then(|v| v.parse::<f64>().ok()).unwrap_or(80.0),
+    };
+    let frames = frames.and_then(|v| v.trim().parse().ok()).unwrap_or(600);
+    (percent > 0.0 && percent < 100.0).then_some((percent / 100.0, frames))
+}
+
+/// What a reclaim with the card at `fill` (of its budget) may do: the cold age
+/// of its pages and the fill it goes down to. `None`: the pool may grow.
+/// `frames` and `target` are those over `ceiling`.
+fn reclaim_rule(
+    fill: f64,
+    ceiling: f64,
+    early: Option<(f64, u32)>,
+    frames: u32,
+    target: f64,
+) -> Option<(u32, f64)> {
+    if fill > ceiling {
+        return Some((frames, target));
+    }
+    early
+        .filter(|&(line, _)| fill > line)
+        .map(|(line, idle)| (frames.max(idle), (line - 0.01).max(0.0)))
+}
+
 /// The budget's reclaim of cold class B pages (main 12-03, run 1190: nothing
 /// called `Engine::reclaim_sections`, so the pool kept every page the card
 /// ever named: 0.2 to 6.9 GB in 420 frames, device use 18.9 GB of a 16 GB
@@ -776,24 +828,32 @@ fn reclaim_cold(
         }
         super::budget_fast(dev)
     } else {
-        if !stale && super::device_fill_fast(dev) <= ceiling {
+        let line = early_line().map_or(ceiling, |(line, _)| line.min(ceiling));
+        if !stale && super::device_fill_fast(dev) <= line {
             return Vec::new();
         }
         FULL_MS.store(now_ms, Ordering::Relaxed);
         super::budget(dev)
     };
-    if b.device_budget == 0 || b.device_fill() <= ceiling {
+    if b.device_budget == 0 {
         return Vec::new();
     }
-    crate::pace::add(crate::pace::P::MemReclaims, 1);
     // Wave D: under the lowered ceiling, down to 1 % under it (the textures'
     // room is the grow line above it); else to the low mark as before.
     let target = if lowered {
-        super::grow_reserve::STATS[3].fetch_add(1, Ordering::Relaxed);
         (ceiling - 0.01).max(0.0)
     } else {
         cfg.marks.low
     };
+    let fill = b.device_fill();
+    let rule = reclaim_rule(fill, ceiling, early_line(), eff_frames, target);
+    let Some((eff_frames, target)) = rule else {
+        return Vec::new();
+    };
+    crate::pace::add(crate::pace::P::MemReclaims, 1);
+    if lowered && fill > ceiling {
+        super::grow_reserve::STATS[3].fetch_add(1, Ordering::Relaxed);
+    }
     let r = b.reclaim(target, u64::MAX, 0);
     let mut want = (r.section_bytes / PAGE).clamp(1, cfg.max_pages as u64) as usize;
     if cfg.reserve > 0 {
@@ -810,12 +870,17 @@ fn reclaim_cold(
         // 12-17: without the card-owned pages (the reclaim cannot free
         // them; `victory_mem::Engine::cold_for_reclaim`).
         let on = engine.clone();
-        COLD_SCAN.start(background, move |walk| ColdScan {
-            frame,
-            pool_free,
-            budget: b,
-            want,
-            cold: on.cold_for_reclaim_walk(frame, eff_frames, want, walk),
+        COLD_SCAN.start(background, move |walk| {
+            let cold = on.cold_for_reclaim_walk(frame, eff_frames, want, walk);
+            ColdScan {
+                frame,
+                pool_free,
+                budget: b,
+                want,
+                cold,
+                frames: eff_frames,
+                youngest: on.pages.cold_youngest(),
+            }
         });
         let scan::Taken::Done(s) = COLD_SCAN.take() else {
             return Vec::new();
@@ -876,6 +941,8 @@ fn keep_scan(
         pool_free_mb = s.pool_free >> 20,
         want = s.want,
         found = s.cold.len(),
+        cold_frames = s.frames,
+        youngest = s.youngest,
         chunk,
         total_freed_mb = (PAGES.load(Ordering::Relaxed) * PAGE) >> 20,
         "vk memory path: budget reclaim of cold pages (chunked scan)"
@@ -887,6 +954,7 @@ fn keep_scan(
         let mut c = lock_chunk_cache();
         c.pages = s.cold.into();
         c.frame = s.frame;
+        c.frames = s.frames;
     }
     Some(reclaim_chunk(engine, frame, frames, pool_free, trigger, chunk).unwrap_or_default())
 }
@@ -972,10 +1040,11 @@ fn reclaim_chunk_pages() -> usize {
 const CHUNK_MAX_FRAMES: u32 = 120;
 
 /// H29: a scan's pages not reclaimed yet, oldest-first as the scan gave
-/// them, and the frame of the scan.
+/// them, the frame of the scan and its cold age.
 struct ChunkCache {
     pages: std::collections::VecDeque<PhysPage>,
     frame: u32,
+    frames: u32,
 }
 
 /// The one kept scan (the release path is one thread at a time; the lock
@@ -984,6 +1053,7 @@ fn lock_chunk_cache() -> MutexGuard<'static, ChunkCache> {
     static CACHE: Mutex<ChunkCache> = Mutex::new(ChunkCache {
         pages: std::collections::VecDeque::new(),
         frame: 0,
+        frames: 0,
     });
     CACHE.lock().unwrap_or_else(|e| e.into_inner())
 }
@@ -1031,6 +1101,9 @@ fn reclaim_chunk(
         return Some(Vec::new());
     }
     let n = chunk.min(c.pages.len());
+    // As cold as the scan asked: a page of an early scan that was named since
+    // stays, though it may be cold by the high mark's age.
+    let frames = frames.max(c.frames);
     let (mut freed, mut card) = (Vec::new(), 0);
     let n = slice::SPENT.run(frame, slice::limit(), urgent, n, |k| {
         let take: Vec<PhysPage> = c.pages.drain(..k).collect();
@@ -1057,6 +1130,15 @@ fn reclaim_chunk(
 /// a full refill, new binds at every alias and a fresh arm).
 const REBACK_FRAMES: u32 = 600;
 static REBACK: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+/// Pages that came back later than that, within the last one or two
+/// [`RECLAIMED_FRAMES`] (`late=`). A page costs the same whenever it comes back:
+/// both together are the churn. (Run 2857 had 379 rebacks and run 2868 107,000,
+/// but both backed and freed as many pages a frame: the first took pages after
+/// 30 idle frames, which came back a lap later, past the 600 frames; the second
+/// had kept them for most of the lap.)
+static REBACK_LATE: AtomicU64 = AtomicU64::new(0);
+/// Frames a generation of reclaimed pages is filled for.
+const RECLAIMED_FRAMES: u32 = 8192;
 /// The rebacks by frames from their reclaim (`reback_age=[..]`): up to 60,
 /// 150, 300 and 600 frames.
 static REBACK_AGE: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
@@ -1071,19 +1153,29 @@ fn note_rebacks(
     back: &[PhysPage],
 ) {
     use std::collections::HashMap;
-    static RECENT: Mutex<Option<HashMap<PhysPage, u32>>> = Mutex::new(None);
+    /// Reclaimed pages and their frames: those of this generation (from
+    /// `since`) and of the one before. No walk drops the old ones.
+    #[derive(Default)]
+    struct Recent {
+        now: HashMap<PhysPage, u32>,
+        before: HashMap<PhysPage, u32>,
+        since: u32,
+    }
+    static RECENT: Mutex<Option<Recent>> = Mutex::new(None);
     if reclaimed.is_empty() && back.is_empty() {
         return;
     }
     let mut recalled: Vec<PhysPage> = Vec::new();
     {
         let mut g = RECENT.lock().unwrap_or_else(|e| e.into_inner());
-        let m = g.get_or_insert_with(HashMap::new);
-        if m.is_empty() && reclaimed.is_empty() {
+        let m = g.get_or_insert_with(Recent::default);
+        if m.now.is_empty() && m.before.is_empty() && reclaimed.is_empty() {
             return;
         }
         for p in back {
-            if let Some(at) = m.remove(p) {
+            // (Both: a page reclaimed twice has its last frame in `now`.)
+            let old = m.before.remove(p);
+            if let Some(at) = m.now.remove(p).or(old) {
                 let age = frame.wrapping_sub(at);
                 if age <= REBACK_FRAMES {
                     recalled.push(*p);
@@ -1092,20 +1184,18 @@ fn note_rebacks(
                         .position(|&e| age <= e)
                         .unwrap_or(REBACK_AGE_EDGES.len() - 1);
                     REBACK_AGE[k].fetch_add(1, Ordering::Relaxed);
+                } else {
+                    REBACK_LATE.fetch_add(1, Ordering::Relaxed);
                 }
             }
         }
         if !reclaimed.is_empty() {
-            // The map holds every page of the last 600 frames (100,000 and
-            // more under pressure): walked now and then, not in each release
-            // that takes a chunk. An old one still in it is told by its age.
-            static PRUNED: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
-            if frame.wrapping_sub(PRUNED.load(Ordering::Relaxed)) >= 64 {
-                PRUNED.store(frame, Ordering::Relaxed);
-                m.retain(|_, at| frame.wrapping_sub(*at) <= REBACK_FRAMES);
+            if frame.wrapping_sub(m.since) >= RECLAIMED_FRAMES {
+                m.since = frame;
+                m.before = std::mem::take(&mut m.now);
             }
             for (p, _) in reclaimed {
-                m.insert(*p, frame);
+                m.now.insert(*p, frame);
             }
             REBACK[1].fetch_add(reclaimed.len() as u64, Ordering::Relaxed);
         }
@@ -1410,13 +1500,14 @@ fn take_rel_sub_report() -> String {
         a[2] as f64 / 1e6,
         a[3] as f64 / 1e6,
     ) + &format!(
-        " reback={}/{} reback_age=[{}/{}/{}/{}]",
+        " reback={}/{} reback_age=[{}/{}/{}/{}] late={}",
         REBACK[0].swap(0, Ordering::Relaxed),
         REBACK[1].swap(0, Ordering::Relaxed),
         REBACK_AGE[0].swap(0, Ordering::Relaxed),
         REBACK_AGE[1].swap(0, Ordering::Relaxed),
         REBACK_AGE[2].swap(0, Ordering::Relaxed),
-        REBACK_AGE[3].swap(0, Ordering::Relaxed)
+        REBACK_AGE[3].swap(0, Ordering::Relaxed),
+        REBACK_LATE.swap(0, Ordering::Relaxed)
     ) + " "
         + &vp
         + " sparse_flush["
@@ -4997,6 +5088,28 @@ pub(crate) mod tests {
         assert_eq!(longest_phase(ns), ("begin", 40));
     }
 
+    #[test]
+    fn vk_cpu_the_pool_takes_idle_pages_back_before_it_grows_into_free_room() {
+        let early = parse_early(None, None);
+        assert_eq!(early, Some((0.8, 600)));
+        let rule = |fill, early| reclaim_rule(fill, 0.9, early, 30, 0.84);
+        assert_eq!(rule(0.7, early), None, "room for all");
+        assert_eq!(rule(0.8, early), None);
+        // Between the lines only what nothing has named for long.
+        let (frames, target) = rule(0.85, early).unwrap();
+        assert_eq!(frames, 600);
+        assert!((target - 0.79).abs() < 1e-9);
+        assert_eq!(rule(0.91, early), Some((30, 0.84)), "as before");
+        assert_eq!(rule(0.85, None), None, "off");
+        assert_eq!(rule(0.91, None), Some((30, 0.84)));
+        assert_eq!(parse_early(Some("off"), None), None);
+        assert_eq!(parse_early(Some("0"), None), None);
+        assert_eq!(parse_early(Some("75"), Some("300")), Some((0.75, 300)));
+        // A cold age over the early one stays.
+        let (frames, _) = reclaim_rule(0.85, 0.9, early, 900, 0.84).unwrap();
+        assert_eq!(frames, 900);
+    }
+
     /// H29 (`reclaim_chunk`): a kept scan goes a chunk at a time, only with a
     /// release whose binds hold a remap or when the free list is low; each
     /// chunk is checked cold again; a scan too old is dropped.
@@ -5041,6 +5154,7 @@ pub(crate) mod tests {
             let mut c = lock_chunk_cache();
             c.pages = cold.into();
             c.frame = 100;
+            c.frames = 30;
         }
         // No remap queued, free list not low: the release is not the one.
         assert_eq!(

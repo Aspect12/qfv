@@ -508,6 +508,8 @@ pub struct PageTable {
     outside: Padded<AtomicU64>,
     /// `inner.parked.len()`, kept for a lock-free check.
     parked_now: Padded<AtomicU64>,
+    /// [`PageTable::cold_youngest`].
+    cold_youngest: AtomicU64,
     inner: Padded<Mutex<Inner>>,
 }
 
@@ -711,6 +713,16 @@ pub enum Walk {
     /// must be checked again ([`PageTable::still_cold`],
     /// [`PageTable::clear_backing`]).
     Pieces,
+}
+
+/// [`PageTable::cold_walk`]'s order: recalled, class, not drainable, the
+/// block's live pages, the block, age (the last inverted, as the class).
+type ColdKey = (bool, u32, bool, u32, u32, u32);
+
+/// How long a page is idle, in steps: 0 up to 120 frames, then one more each
+/// time it doubles, up to 6 (past 3,840).
+fn idle_class(age: u32) -> u32 {
+    (age.max(1).div_ceil(120).next_power_of_two().ilog2()).min(6)
 }
 
 /// Pages a hold of [`Walk::Pieces`] looks at.
@@ -981,6 +993,7 @@ impl PageTable {
             pinned_pages: Padded(AtomicU64::new(0)),
             outside: Padded(AtomicU64::new(0)),
             parked_now: Padded(AtomicU64::new(0)),
+            cold_youngest: AtomicU64::new(0),
             inner: Padded(Mutex::new(Inner {
                 bound: BoundTable::new(window),
                 park_base: window.end,
@@ -1995,9 +2008,16 @@ impl PageTable {
         out
     }
 
+    /// Frames since the most recently named page of the last
+    /// [`cold_walk`](Self::cold_walk) result was named (0: it was empty).
+    pub fn cold_youngest(&self) -> u32 {
+        self.cold_youngest.load(Ordering::Relaxed) as u32
+    }
+
     /// Up to `limit` backed physical pages last named before
-    /// `now - frames` (wrapping arithmetic on the frame clock), oldest stamp
-    /// first, never one with a pinned alias. The budget reclaims their
+    /// `now - frames` (wrapping arithmetic on the frame clock), longest idle
+    /// first (by [`idle_class`]; within one, pages that empty their block
+    /// first), never one with a pinned alias. The budget reclaims their
     /// backing (after `OwnershipTable::split_reclaim`: card-owned pages are
     /// copied back first).
     ///
@@ -2076,12 +2096,15 @@ impl PageTable {
         // the budget's high mark: `rel[reclaim]` ~1 ms a frame, run 1929).
         let mut block_total: Vec<u32> = Vec::new();
         let mut block_cold: Vec<u32> = Vec::new();
+        // The frames since a cold page of the block was last named.
+        let mut block_young: Vec<u32> = Vec::new();
         let mut cold: Vec<(u32, u32, bool, PhysPage)> = Vec::new();
         self.visit_backed(walk, |inner, phys, info| {
             let blk = info.backing.block as usize;
             if blk >= block_total.len() {
                 block_total.resize(blk + 1, 0);
                 block_cold.resize(blk + 1, 0);
+                block_young.resize(blk + 1, u32::MAX);
             }
             block_total[blk] += 1;
             let age = now.wrapping_sub(info.stamp);
@@ -2094,25 +2117,38 @@ impl PageTable {
                 .is_some_and(|vas| vas.as_slice().iter().any(|&va| self.pinned(va)));
             if !pinned {
                 block_cold[blk] += 1;
+                block_young[blk] = block_young[blk].min(age);
                 cold.push((blk as u32, age, recalled(inner, phys), *phys));
             }
         });
         // Order:
-        // 1. 100%-drainable blocks first (`total == cold`), smallest live count
-        //    first so one reclaim pass frees the maximum number of whole blocks.
-        // 2. Non-drainable blocks by oldest page age first (classic LRU).
+        // 1. Recalled pages last of all (`false` sorts first).
+        // 2. The longest idle first, by [`idle_class`]: a page is never taken
+        //    before one of a longer class, whatever its block. (Whole cold
+        //    blocks used to go first at any age: 64 pages named 31 frames ago
+        //    went before a page that nothing had named for minutes.)
+        // 3. Within a class, the blocks that this and the longer classes empty
+        //    (`total == cold`, their last named page is of this class), the
+        //    smallest live count first, so that a pass frees the most blocks.
+        // 4. The other pages, oldest first.
         // The key is computed once per page (the comparator used to look the
         // blocks up in two maps for each comparison).
-        // Recalled pages last of all (`false` sorts first).
-        let mut keyed: Vec<((bool, bool, u32, u32, u32), PhysPage)> = cold
+        let mut keyed: Vec<(ColdKey, PhysPage)> = cold
             .into_iter()
             .map(|(blk, age, recalled, phys)| {
                 let b = blk as usize;
-                let drain = block_total[b].saturating_sub(block_cold[b]) == 0;
-                // Drainable first (false sorts first), then by live count and
-                // block; others tie there and go oldest first.
+                let class = idle_class(age);
+                let drain = block_total[b] == block_cold[b] && idle_class(block_young[b]) == class;
                 let (total, block) = if drain { (block_total[b], blk) } else { (0, 0) };
-                ((recalled, !drain, total, block, u32::MAX - age), phys)
+                let key = (
+                    recalled,
+                    u32::MAX - class,
+                    !drain,
+                    total,
+                    block,
+                    u32::MAX - age,
+                );
+                (key, phys)
             })
             .collect();
         if keyed.len() > limit {
@@ -2120,6 +2156,9 @@ impl PageTable {
             keyed.truncate(limit);
         }
         keyed.sort_unstable();
+        let youngest = keyed.iter().map(|(key, _)| u32::MAX - key.5).min();
+        self.cold_youngest
+            .store(u64::from(youngest.unwrap_or(0)), Ordering::Relaxed);
         keyed.into_iter().map(|(_, phys)| phys).collect()
     }
 
@@ -2654,6 +2693,67 @@ mod tests {
             t.cold_with_filter(40, 15, 5, |ph| *ph == card),
             vec![p(1, 4), p(1, 5), p(1, 6), p(1, 7), p(1, 8)]
         );
+    }
+
+    /// A block that is cold whole goes first only among pages idle as long:
+    /// one named 31 frames ago does not go before pages idle for minutes.
+    #[test]
+    fn a_whole_cold_block_does_not_go_before_longer_idle_pages() {
+        let t = PageTable::new(Range::new(A, 1 << 30));
+        let name = |i: u32, frame: u32| {
+            t.name(Range::new(A + u64::from(i) * PAGE, 4));
+            t.take_newly_named(frame);
+        };
+        // Block 0 has a page in use (0) and old ones (1, 2); block 1 is cold
+        // whole but was in use just now (3, 4), block 2 long ago (5, 6);
+        // block 3 whole but mixed: 7 old, 8 young.
+        for (i, block) in [0, 0, 0, 1, 1, 2, 2, 3, 3].into_iter().enumerate() {
+            let i = i as u32;
+            t.map(A + u64::from(i) * PAGE, p(1, i));
+            let at = Backing { block, page: i };
+            assert!(t.set_backing(p(1, i), at));
+        }
+        for (i, frame) in [
+            (1, 10),
+            (2, 20),
+            (7, 25),
+            (5, 30),
+            (6, 40),
+            (3, 4950),
+            (8, 4955),
+            (4, 4960),
+            (0, 5000),
+        ] {
+            name(i, frame);
+        }
+        let got = |limit| t.cold(5000, 30, limit);
+        // The whole block of the longest idle, then the others by age; the
+        // young ones last, though both of their blocks would empty.
+        assert_eq!(got(9), [5, 6, 1, 2, 7, 3, 4, 8].map(|i| p(1, i)));
+        assert_eq!(t.cold_youngest(), 40);
+        assert_eq!(got(5), [5, 6, 1, 2, 7].map(|i| p(1, i)));
+        assert!(t.cold_youngest() > 4900);
+        // With a longer cold age the young are not in it at all.
+        assert_eq!(t.cold(5000, 600, 9).len(), 5);
+    }
+
+    #[test]
+    fn idle_classes_double() {
+        let of = [
+            0,
+            31,
+            120,
+            121,
+            240,
+            241,
+            480,
+            960,
+            1920,
+            3840,
+            3841,
+            1 << 30,
+        ];
+        assert_eq!(of.map(idle_class), [0, 0, 0, 1, 1, 2, 2, 3, 4, 5, 6, 6]);
     }
 
     #[test]
