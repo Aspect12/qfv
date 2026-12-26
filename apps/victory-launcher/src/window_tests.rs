@@ -380,6 +380,102 @@ fn a_long_page_scrolls_beside_the_inspector() {
     panic!("the page did not scroll");
 }
 
+/// The rects the stage lights, for what `rt` last painted.
+fn lit(rt: &Runtime<App>) -> Vec<rune_light::Prim> {
+    crate::stage::partition(
+        rt.instances(),
+        rt.marks(),
+        &crate::stage::lit::nodes(rt),
+        1.0,
+    )
+    .prims
+}
+
+#[test]
+fn the_lights_follow_a_scrolled_page() {
+    use rune_light::{FLAG_RAISED, Prim};
+
+    let mut rt = Runtime::new(scene("advanced"), ui::view, SIZE, Env::new(true, 1.0));
+    // As when a compositor is attached.
+    rt.track_marks = true;
+    rest(&mut rt);
+    let (body, _) = rt.presented("body").expect("body");
+    let (top, bottom) = (body[1], body[1] + body[3]);
+    let (x, y) = (body[0] + body[2] * 0.5, top + body[3] * 0.5);
+    let in_body = |p: &Prim| p.rect[0] + p.rect[2] <= body[0] + body[2] && p.rect[1] >= top;
+    let offset = |rt: &Runtime<App>| rt.scroll_offset_f64("body").expect("scrolls").1 as f32;
+
+    // Where every rect of the page is, from the same page in a window that
+    // shows all of it.
+    let mut all = Runtime::new(
+        scene("advanced"),
+        ui::view,
+        (SIZE.0, 4000.0),
+        Env::new(true, 1.0),
+    );
+    all.track_marks = true;
+    rest(&mut all);
+    let page: Vec<Prim> = lit(&all).into_iter().filter(in_body).collect();
+    let chrome =
+        |prims: Vec<Prim>| -> Vec<Prim> { prims.into_iter().filter(|p| !in_body(p)).collect() };
+    let chrome_before = chrome(lit(&rt));
+    assert!(page.len() > 10 && !chrome_before.is_empty());
+    assert_eq!(offset(&rt), 0.0);
+
+    let (mut gone_above, mut gone_below, mut cut_top, mut cut_bottom) = (0, 0, 0, 0);
+    let mut last = 0.0;
+    for _ in 0..12 {
+        rt.wheel(x, y, -90.0);
+        rest(&mut rt);
+        let by = offset(&rt);
+        if by == last {
+            break;
+        }
+        last = by;
+        // Rune scrolls by a spatial node here: the instances stay put. If
+        // that changes, this test no longer covers what it is for.
+        assert!(rt.spatial_nodes().iter().any(|n| n.offset[1] == -by));
+
+        let prims = lit(&rt);
+        let shown: Vec<Prim> = prims.iter().copied().filter(in_body).collect();
+        for p in &shown {
+            assert!(p.rect[1] + p.rect[3] <= bottom, "below the view: {p:?}");
+        }
+        // Every raised rect in view is one of the page's, moved by the
+        // scroll and cut at the view's edges; and none is missing.
+        let raised = |p: &&Prim| p.flags() & FLAG_RAISED != 0;
+        let mut want = Vec::new();
+        for p in page.iter().filter(raised) {
+            let (y0, y1) = (p.rect[1] - by, p.rect[1] + p.rect[3] - by);
+            if y1 <= top + 0.5 {
+                gone_above += 1;
+            } else if y0 >= bottom - 0.5 {
+                gone_below += 1;
+            } else {
+                cut_top += usize::from(y0 < top);
+                cut_bottom += usize::from(y1 > bottom);
+                want.push([p.rect[0], y0.max(top), p.rect[2], y1.min(bottom)]);
+            }
+        }
+        let got: Vec<[f32; 4]> = shown
+            .iter()
+            .filter(raised)
+            .map(|p| [p.rect[0], p.rect[1], p.rect[2], p.rect[1] + p.rect[3]])
+            .collect();
+        assert_eq!(got.len(), want.len(), "at {by}: {got:?} for {want:?}");
+        for (g, w) in got.iter().zip(&want) {
+            assert!(
+                g.iter().zip(w).all(|(g, w)| (g - w).abs() <= 0.5),
+                "at {by}: {g:?} for {w:?}"
+            );
+        }
+        // The header, the tabs and the inspector stay where they were.
+        assert_eq!(chrome(prims), chrome_before, "at {by}");
+    }
+    assert!(gone_above > 0 && gone_below > 0, "scrolled {last}");
+    assert!(cut_top > 0 && cut_bottom > 0, "scrolled {last}");
+}
+
 #[test]
 fn intro_overlay_dismisses_on_press_and_res_diagram_scales() {
     let mut rt = window("intro");

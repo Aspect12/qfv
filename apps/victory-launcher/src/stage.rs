@@ -9,6 +9,7 @@
 //! requesting frames so an idle launcher draws zero frames.
 
 mod gpu;
+pub mod lit;
 
 use rune::compose::{Compositor, Frame, is_glyph};
 use rune::render::{Instance, Kind};
@@ -132,6 +133,74 @@ fn prim(ins: &Instance, material: u8, s: f32) -> Option<Prim> {
     })
 }
 
+/// Rune's instances, by the pass that draws them, and what the lights see.
+#[derive(Default)]
+pub struct Parts {
+    /// Drawn by Rune's renderer, which applies their spatial nodes itself:
+    /// left as Rune made them, apart from the layers around them.
+    base: Vec<Instance>,
+    text: Vec<Instance>,
+    top: Vec<Instance>,
+    intro: Vec<Instance>,
+    /// The lit rects, in window pixels: scrolled and clipped.
+    pub prims: Vec<Prim>,
+}
+
+pub fn partition(inst: &[Instance], marks: &[u32], nodes: &[lit::Node], scale: f32) -> Parts {
+    let mut parts = Parts {
+        base: Vec::with_capacity(inst.len()),
+        ..Default::default()
+    };
+    let mut scope = (1.0f32, rune::render::NO_CLIP);
+    let mut scopes = Vec::new();
+    for (i, ins) in inst.iter().enumerate() {
+        let kind = ins.kind();
+        if kind == Some(Kind::Layer) {
+            scopes.push(scope);
+            let layer_opacity = if ins.fill[3].is_finite() {
+                ins.fill[3].clamp(0.0, 1.0)
+            } else {
+                1.0
+            };
+            scope = (scope.0 * layer_opacity, meet(scope.1, ins.clip));
+            continue;
+        }
+        if kind == Some(Kind::LayerEnd) {
+            scope = scopes.pop().unwrap_or((1.0, rune::render::NO_CLIP));
+            continue;
+        }
+        let mut flat = *ins;
+        flat.scale_opacity(scope.0);
+        // Rune opens no spatial node inside a layer, so the two clips are in
+        // the same space.
+        flat.clip = meet(flat.clip, scope.1);
+        let ins = &flat;
+        let m = marks.get(i).copied().unwrap_or(0);
+        let material = mark_material(m);
+        if material == mat::INTRO_MARK {
+            parts.intro.push(*ins);
+            continue;
+        }
+        if material == mat::OVERLAY {
+            parts.top.push(*ins);
+            continue;
+        }
+        if is_glyph(ins) {
+            parts.text.push(*ins);
+            continue;
+        }
+        parts.base.push(*ins);
+        if !matches!(kind, Some(Kind::Rect | Kind::Gradient)) {
+            continue;
+        }
+        let shown = lit::in_window(ins, nodes);
+        if let Some(p) = prim(&shown, material, scale) {
+            lit::push_clipped(&mut parts.prims, p, shown.clip);
+        }
+    }
+    parts
+}
+
 fn smooth(a: f32, b: f32, x: f32) -> f32 {
     let t = ((x - a) / (b - a)).clamp(0.0, 1.0);
     t * t * (3.0 - 2.0 * t)
@@ -232,7 +301,11 @@ impl<S: Staged> Compositor<S> for Stage {
                 .filter(|(r, a)| r[2] > 0.0 && r[3] > 0.0 && *a > 0.01)
                 .map(|(r, a)| (Rect::new(r[0], r[1], r[2], r[3]), a))
         };
+        // `presented` includes the scroll offset, but not the view's clip.
         let beam_rect = rect(rt, "beam-fill");
+        let body_clip = rect(rt, "body").map_or(rune::render::NO_CLIP, |(r, _)| {
+            [r.x, r.y, r.x + r.w, r.y + r.h].map(|v| v * scale)
+        });
         let intro_mark_rect = rect(rt, "intro-mark");
         let intro = intro_curves(cues.intro, t);
         let mut anim = intro.active;
@@ -254,61 +327,15 @@ impl<S: Staged> Compositor<S> for Stage {
 
         // ---- partition Rune's instances
         let clear = rt.clear_color();
+        let nodes = lit::nodes(rt);
         let paint = rt.paint_buffers_mut();
-        let inst = paint.instances;
-        let marks = paint.marks;
-
-        let (mut base, mut text, mut top, mut intro_inst) = (
-            Vec::with_capacity(inst.len()),
-            Vec::<Instance>::new(),
-            Vec::<Instance>::new(),
-            Vec::<Instance>::new(),
-        );
-        let mut prims: Vec<Prim> = Vec::new();
-        let mut scope = (1.0f32, rune::render::NO_CLIP);
-        let mut scopes = Vec::new();
-        for (i, ins) in inst.iter().enumerate() {
-            let kind = ins.kind();
-            if kind == Some(Kind::Layer) {
-                scopes.push(scope);
-                let layer_opacity = if ins.fill[3].is_finite() {
-                    ins.fill[3].clamp(0.0, 1.0)
-                } else {
-                    1.0
-                };
-                scope = (scope.0 * layer_opacity, meet(scope.1, ins.clip));
-                continue;
-            }
-            if kind == Some(Kind::LayerEnd) {
-                scope = scopes.pop().unwrap_or((1.0, rune::render::NO_CLIP));
-                continue;
-            }
-            let mut flat = *ins;
-            flat.scale_opacity(scope.0);
-            flat.clip = meet(flat.clip, scope.1);
-            let ins = &flat;
-            let m = marks.get(i).copied().unwrap_or(0);
-            let material = mark_material(m);
-            if material == mat::INTRO_MARK {
-                intro_inst.push(*ins);
-                continue;
-            }
-            if material == mat::OVERLAY {
-                top.push(*ins);
-                continue;
-            }
-            if is_glyph(ins) {
-                text.push(*ins);
-                continue;
-            }
-            base.push(*ins);
-            if !matches!(kind, Some(Kind::Rect | Kind::Gradient)) {
-                continue;
-            }
-            if let Some(p) = prim(ins, material, scale) {
-                prims.push(p);
-            }
-        }
+        let Parts {
+            base,
+            text,
+            top,
+            intro: intro_inst,
+            prims,
+        } = partition(paint.instances, paint.marks, &nodes, scale);
 
         // ---- calm studio lighting + element-driven GI (no cursor spotlight)
         let px = |x: f32, y: f32| (x * scale, y * scale);
@@ -400,7 +427,7 @@ impl<S: Staged> Compositor<S> for Stage {
                 .over()
                 .at(t)
                 .opacity(a * warm_k),
-                plain_slot(),
+                plain_slot().clip(body_clip, [0; 4]),
                 &mut layers,
             );
         }
