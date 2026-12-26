@@ -838,7 +838,8 @@ fn open(b: &Bench, at: route::At, now: Instant, start: Instant, presents: u64) -
     );
     // `VICTORY_VK_CARD_TIMELINE_SEG=<segment name>` (frame pacing, 12-09):
     // the card time's 3 s timeline (`VICTORY_VK_CARD_TIME`) starts as the
-    // first segment of that name opens, plus 2 s.
+    // first segment of that name opens, plus `VICTORY_VK_CARD_TIMELINE_DELAY`
+    // seconds (2): a lap's length more is the same place a lap later.
     {
         static WANT: OnceLock<Option<String>> = OnceLock::new();
         static FIRED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
@@ -848,14 +849,19 @@ fn open(b: &Bench, at: route::At, now: Instant, start: Instant, presents: u64) -
             == Some(seg.name.as_str())
             && !FIRED.swap(true, Relaxed)
         {
+            let delay = std::env::var("VICTORY_VK_CARD_TIMELINE_DELAY")
+                .ok()
+                .and_then(|v| v.trim().parse::<f64>().ok())
+                .and_then(|s| std::time::Duration::try_from_secs_f64(s).ok())
+                .unwrap_or(std::time::Duration::from_secs(2));
             let _ = std::thread::Builder::new()
                 .name("bench-timeline".into())
-                .spawn(|| {
-                    std::thread::sleep(std::time::Duration::from_secs(2));
+                .spawn(move || {
+                    std::thread::sleep(delay);
                     victory_vk::list::card_time::timeline_start();
                 });
             tracing::info!(
-                "bench: the card timeline starts in 2 s (VICTORY_VK_CARD_TIMELINE_SEG={})",
+                "bench: the card timeline starts in {delay:?} (VICTORY_VK_CARD_TIMELINE_SEG={})",
                 seg.name
             );
         }

@@ -42,8 +42,9 @@ use std::time::Instant;
 
 /// Timestamp pairs in the window (each timed command buffer uses one, never
 /// reused: the window is once a run). Run 2420 had ~200 items a frame, ~100
-/// frames in 3 s; preludes, flips and items are well under that.
-const PAIRS: u32 = 32768;
+/// frames in 3 s; preludes, flips and items are well under that. Room for a
+/// window of 20 s.
+const PAIRS: u32 = 1 << 16;
 
 /// Whether a timeline is asked for at all (card time on and
 /// `VICTORY_VK_CARD_TIMELINE` or `VICTORY_VK_CARD_TIMELINE_SEG` set). Read
