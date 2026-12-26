@@ -452,7 +452,13 @@ fn dump_timeline(b: &mut Books, d: &ash::Device) {
     );
     card_gap::summary(&items, &host, period, &notes);
     let window = window.unwrap_or((t0, last_end));
-    card_gap::sub::report(&items, &subs, window, t0, period, dump_path().is_none());
+    let each = dump_path().is_none();
+    card_gap::sub::report(&items, &subs, window, t0, period, each);
+    if let (Some(t), Some(c)) = (taken, calib) {
+        let ticks = |i: Instant| card_gap::to_ticks(c, period, i);
+        let title: Vec<_> = t.title.into_iter().map(|t| t.in_ticks(&ticks)).collect();
+        card_gap::title::report(&items, &subs, &title, t0, period, each);
+    }
 }
 
 /// What the submit thread did at each moment, in card ticks (nothing without a

@@ -126,6 +126,7 @@ fn clock() -> u64 {
 }
 
 fn lock() -> RankedGuard<'static, Option<Co>> {
+    let _title = crate::title_timeline::span(crate::title_timeline::Title::CoWait);
     CO.lock()
 }
 

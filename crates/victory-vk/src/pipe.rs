@@ -459,10 +459,12 @@ impl PipeQueue {
         }
         st.pushed += 1;
         let seq = st.pushed;
-        st.jobs.push_back((job, kind, stamp, Instant::now()));
+        let at = Instant::now();
+        st.jobs.push_back((job, kind, stamp, at));
         let failed = st.failed.take();
         drop(st);
         self.inner.cv.notify_all();
+        crate::list::card_gap::title::pushed(at);
         // After the job is in: a held pump on the worker sees it.
         wake_holds();
         Pushed { seq, failed }
@@ -476,6 +478,8 @@ impl PipeQueue {
         waiter: &'static str,
         mut cond: impl FnMut(&St) -> bool,
     ) -> MutexGuard<'a, St> {
+        let _title =
+            crate::list::card_gap::title::span(crate::list::card_gap::title::Title::PipeWait);
         let t = Instant::now();
         let slice = self.inner.hang.get().map_or(TICK, |(after, _)| {
             (*after / 4).clamp(Duration::from_millis(1), TICK)

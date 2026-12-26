@@ -1,0 +1,727 @@
+//! What the title's threads did in our calls through the timeline's window.
+//!
+//! `sub:idle_wait_title` ([`super::sub`]) says that no job was pushed while the
+//! card stood dry, and not why. The spans here are of every thread of the
+//! title that comes into one of our calls. The report takes each stretch in
+//! which the card was dry and the submit thread without a job, finds the thread
+//! whose push ended it, and says what that thread did in it:
+//!
+//! - `title:fence_wait`: asleep on a fence value; `title:event_wait`: from its
+//!   `SetEventOnCompletion` to our setting of the event (it may do other things
+//!   meanwhile).
+//! - `title:pipe_wait`: waiting for `vk-pipe-submit`; `title:co_wait`: for the
+//!   lock around the parked lists, which another thread's flush holds.
+//! - `title:sync_heaps`: the descriptor sync before a flush; `title:submit`,
+//!   `title:present`: the rest of those calls.
+//! - `title:xmem_remap`: a mapping call; `title:fault_burst`: our handler for
+//!   accesses to guarded pages.
+//! - `title:dstorage_wait`: it polls a DirectStorage status that is not done,
+//!   or waits for room in a queue or for the scheduler's lock.
+//! - `title:record`: between the `Reset` of a list and its `Close`.
+//! - `title:none`: none of these: its own code, a wait of its own that does not
+//!   pass through us, or no processor. The share of the time between its
+//!   pushes that the thread was on a processor (by its cycle count) tells these
+//!   apart.
+//!
+//! Calls that follow one another closely on a thread are one span
+//! ([`JOIN`]): a burst has thousands of remaps and faults a frame. Outside the
+//! window a site costs one relaxed load ([`super::stamping`]).
+
+use std::cell::{Cell, OnceCell};
+use std::collections::BTreeMap;
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::time::{Duration, Instant};
+
+use super::sub::{Sub, SubSpan};
+use super::{Item, stamping};
+
+/// A span's kind.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, PartialOrd, Ord)]
+#[repr(usize)]
+pub enum Title {
+    FenceWait,
+    EventWait,
+    PipeWait,
+    CoWait,
+    SyncHeaps,
+    XmemRemap,
+    Fault,
+    DstorageWait,
+    Submit,
+    Present,
+    Record,
+}
+
+const KINDS: [Title; 11] = [
+    Title::FenceWait,
+    Title::EventWait,
+    Title::PipeWait,
+    Title::CoWait,
+    Title::SyncHeaps,
+    Title::XmemRemap,
+    Title::Fault,
+    Title::DstorageWait,
+    Title::Submit,
+    Title::Present,
+    Title::Record,
+];
+const N: usize = KINDS.len();
+
+impl Title {
+    fn name(self) -> &'static str {
+        match self {
+            Title::FenceWait => "title:fence_wait",
+            Title::EventWait => "title:event_wait",
+            Title::PipeWait => "title:pipe_wait",
+            Title::CoWait => "title:co_wait",
+            Title::SyncHeaps => "title:sync_heaps",
+            Title::XmemRemap => "title:xmem_remap",
+            Title::Fault => "title:fault_burst",
+            Title::DstorageWait => "title:dstorage_wait",
+            Title::Submit => "title:submit",
+            Title::Present => "title:present",
+            Title::Record => "title:record",
+        }
+    }
+
+    /// The longest pause between two calls of one span. The title polls a
+    /// status once a `Sleep(1)`, which may take a timer's tick.
+    fn join(self) -> Duration {
+        match self {
+            Title::DstorageWait => Duration::from_millis(20),
+            _ => JOIN,
+        }
+    }
+}
+
+/// See the module docs.
+const JOIN: Duration = Duration::from_micros(50);
+/// Spans shorter than this are in the totals only.
+const SHORT: Duration = Duration::from_micros(20);
+/// Spans, and pushes, that a thread keeps.
+const MOST: usize = 1 << 17;
+
+/// One or more calls of a kind.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct Burst<T> {
+    pub(crate) kind: Title,
+    pub(crate) from: T,
+    pub(crate) to: T,
+    pub(crate) calls: u32,
+}
+
+/// A thread's part of the window.
+#[derive(Clone, Debug)]
+pub(crate) struct Thread<T> {
+    tid: u32,
+    spans: Vec<Burst<T>>,
+    /// When it pushed a job for the submit thread, and its cycle count then.
+    pushes: Vec<(T, u64)>,
+    /// Per kind: ns inside the calls themselves, and how many.
+    totals: [(u64, u64); N],
+}
+
+struct Open {
+    t: Thread<Instant>,
+    /// The span of each kind that the next call may go on.
+    open: [Option<Burst<Instant>>; N],
+}
+
+impl Open {
+    fn note(&mut self, kind: Title, from: Instant, to: Instant) {
+        let total = &mut self.t.totals[kind as usize];
+        total.0 += to.saturating_duration_since(from).as_nanos() as u64;
+        total.1 += 1;
+        if let Some(b) = &mut self.open[kind as usize]
+            && from.saturating_duration_since(b.to) <= kind.join()
+        {
+            b.to = b.to.max(to);
+            b.calls += 1;
+            return;
+        }
+        self.end(kind);
+        self.open[kind as usize] = Some(Burst {
+            kind,
+            from,
+            to,
+            calls: 1,
+        });
+    }
+
+    fn end(&mut self, kind: Title) {
+        if let Some(b) = self.open[kind as usize].take()
+            && b.to.saturating_duration_since(b.from) >= SHORT
+            && self.t.spans.len() < MOST
+        {
+            self.t.spans.push(b);
+        }
+    }
+
+    fn take(&mut self) -> Thread<Instant> {
+        KINDS.into_iter().for_each(|k| self.end(k));
+        let empty = Thread {
+            tid: self.t.tid,
+            spans: Vec::new(),
+            pushes: Vec::new(),
+            totals: [(0, 0); N],
+        };
+        std::mem::replace(&mut self.t, empty)
+    }
+}
+
+type Shared = Arc<Mutex<Open>>;
+
+fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// Every thread that has noted something.
+static THREADS: Mutex<Vec<Shared>> = Mutex::new(Vec::new());
+
+thread_local! {
+    static MINE: OnceCell<Shared> = const { OnceCell::new() };
+    /// Since when this thread records a list ([`recording`]).
+    static RECORDING: Cell<Option<Instant>> = const { Cell::new(None) };
+}
+
+/// `f` with the calling thread's part, unless it is the submit thread or ends.
+fn with_mine(f: impl FnOnce(&Shared)) {
+    if crate::pipe::on_a_worker() {
+        return;
+    }
+    let _ = MINE.try_with(|m| {
+        f(m.get_or_init(|| {
+            let mine = Arc::new(Mutex::new(Open {
+                t: Thread {
+                    tid: crate::lockrank::os_tid(),
+                    spans: Vec::new(),
+                    pushes: Vec::new(),
+                    totals: [(0, 0); N],
+                },
+                open: [None; N],
+            }));
+            lock(&THREADS).push(mine.clone());
+            mine
+        }))
+    });
+}
+
+/// A call of the title under way, noted when dropped.
+#[must_use = "the span ends when this is dropped"]
+pub struct Span(Option<(Title, Instant)>);
+
+/// Begins a span of the calling thread, if the window is open.
+#[inline]
+pub fn span(kind: Title) -> Span {
+    Span(stamping().then(|| (kind, Instant::now())))
+}
+
+impl Drop for Span {
+    #[inline]
+    fn drop(&mut self) {
+        if let Some((kind, from)) = self.0 {
+            note(kind, from);
+        }
+    }
+}
+
+/// The calling thread was in a call of `kind` from `from` until now.
+#[cold]
+fn note(kind: Title, from: Instant) {
+    let to = Instant::now();
+    with_mine(|m| lock(m).note(kind, from, to));
+}
+
+/// The calling thread looked at something it waits for, and it was not there.
+#[inline]
+pub fn poll(kind: Title) {
+    if stamping() {
+        note(kind, Instant::now());
+    }
+}
+
+/// The calling thread begins (`Reset`) or ends (`Close`) a list. The title
+/// records one at a time on a thread; a list closed by another is not timed.
+#[inline]
+pub fn recording(begins: bool) {
+    if stamping() {
+        let now = Instant::now();
+        let from = RECORDING.with(|r| r.replace(begins.then_some(now)));
+        if !begins && let Some(from) = from {
+            note(Title::Record, from);
+        }
+    }
+}
+
+/// The calling thread pushed a job at `at` ([`crate::pipe`]).
+#[inline]
+pub(crate) fn pushed(at: Instant) {
+    if stamping() {
+        with_mine(|m| {
+            let mut m = lock(m);
+            if m.t.pushes.len() < MOST {
+                m.t.pushes.push((at, cycles::mine()));
+            }
+        });
+    }
+}
+
+/// A thread's wait for an event that we set ([`Title::EventWait`]).
+pub(crate) struct Asked(Shared, Instant);
+
+/// The calling thread asks for an event, if the window is open.
+pub(crate) fn ask() -> Option<Asked> {
+    let mut asked = None;
+    if stamping() {
+        with_mine(|m| asked = Some(Asked(m.clone(), Instant::now())));
+    }
+    asked
+}
+
+impl Asked {
+    /// The event is being set.
+    pub(crate) fn met(self) {
+        lock(&self.0).note(Title::EventWait, self.1, Instant::now());
+    }
+}
+
+/// What the window collected.
+pub(crate) fn take() -> Vec<Thread<Instant>> {
+    let threads: Vec<Shared> = lock(&THREADS).clone();
+    let mut out: Vec<Thread<Instant>> = threads.iter().map(|t| lock(t).take()).collect();
+    out.retain(|t| !t.pushes.is_empty() || t.totals.iter().any(|t| t.1 > 0));
+    out
+}
+
+impl Thread<Instant> {
+    pub(crate) fn in_ticks(self, ticks: &dyn Fn(Instant) -> u64) -> Thread<u64> {
+        let at = |b: Burst<Instant>| Burst {
+            kind: b.kind,
+            from: ticks(b.from),
+            to: ticks(b.to),
+            calls: b.calls,
+        };
+        Thread {
+            tid: self.tid,
+            spans: self.spans.into_iter().map(at).collect(),
+            pushes: self.pushes.iter().map(|&(t, c)| (ticks(t), c)).collect(),
+            totals: self.totals,
+        }
+    }
+}
+
+/// How long the thread was in each kind of call over `[a, b)`, in ticks: each
+/// moment to the call begun last (a fault inside a mapping call is the
+/// fault's). `None`: in none.
+fn over(spans: &[Burst<u64>], a: u64, b: u64) -> BTreeMap<Option<Title>, u64> {
+    let mut within: Vec<&Burst<u64>> = spans.iter().filter(|s| s.from < b && s.to > a).collect();
+    within.sort_by_key(|s| s.from);
+    let mut cuts: Vec<u64> = within
+        .iter()
+        .flat_map(|s| [s.from.max(a), s.to.min(b)])
+        .chain([a, b])
+        .collect();
+    cuts.sort_unstable();
+    cuts.dedup();
+    let mut out = BTreeMap::new();
+    for w in cuts.windows(2) {
+        let top = within.iter().rev().find(|s| s.from <= w[0] && s.to >= w[1]);
+        *out.entry(top.map(|s| s.kind)).or_default() += w[1] - w[0];
+    }
+    out
+}
+
+/// A stretch in which the card was dry and no job was pushed.
+#[derive(Debug, PartialEq)]
+pub(crate) struct Gap {
+    from: u64,
+    to: u64,
+    /// The thread that pushed the next job, by its place in the list.
+    by: Option<usize>,
+    /// What it did meanwhile.
+    did: BTreeMap<Option<Title>, u64>,
+    /// Every other thread's time in each kind of call, added up.
+    others: BTreeMap<Option<Title>, u64>,
+    /// The pusher's cycles since its push before, and the ticks since then.
+    ran: Option<(u64, u64)>,
+}
+
+/// The [`Gap`]s. `items`: by start; `subs`: [`super::sub::flat`]'s.
+pub(crate) fn gaps(items: &[Item], subs: &[SubSpan<u64>], threads: &[Thread<u64>]) -> Vec<Gap> {
+    // Every push, in order: when, whose, and its place among that thread's.
+    let mut pushes: Vec<(u64, usize, usize)> = threads
+        .iter()
+        .enumerate()
+        .flat_map(|(t, th)| (th.pushes.iter().enumerate()).map(move |(k, p)| (p.0, t, k)))
+        .collect();
+    pushes.sort_unstable();
+    let idle: Vec<&SubSpan<u64>> = (subs.iter())
+        .filter(|s| s.state == Sub::IdleWaitTitle)
+        .collect();
+    let mut out = Vec::new();
+    let mut busy_to = items.first().map_or(0, |i| i.start);
+    for it in items {
+        let first = idle.partition_point(|s| s.to <= busy_to);
+        for s in idle[first..].iter().take_while(|s| s.from < it.start) {
+            let (a, b) = (s.from.max(busy_to), s.to.min(it.start));
+            if a >= b {
+                continue;
+            }
+            // The idle time ends with the push.
+            let push = pushes.get(pushes.partition_point(|p| p.0 < s.to));
+            let by = push.map(|p| p.1);
+            let mut others = BTreeMap::new();
+            for (t, th) in threads.iter().enumerate() {
+                if Some(t) != by {
+                    for (k, n) in over(&th.spans, a, b) {
+                        if k.is_some() {
+                            *others.entry(k).or_default() += n;
+                        }
+                    }
+                }
+            }
+            out.push(Gap {
+                from: a,
+                to: b,
+                by,
+                did: by.map_or_else(BTreeMap::new, |t| over(&threads[t].spans, a, b)),
+                others,
+                ran: push.filter(|p| p.2 > 0).map(|&(_, t, k)| {
+                    let p = &threads[t].pushes[k - 1..=k];
+                    (p[1].1.saturating_sub(p[0].1), p[1].0 - p[0].0)
+                }),
+            });
+        }
+        busy_to = busy_to.max(it.end);
+    }
+    out
+}
+
+/// The window's log lines. `t0`: the timeline's 0; `each`: also the spans one by
+/// one, those of the threads that push jobs.
+pub(crate) fn report(
+    items: &[Item],
+    subs: &[SubSpan<u64>],
+    threads: &[Thread<u64>],
+    t0: u64,
+    period_ns: f64,
+    each: bool,
+) {
+    if threads.is_empty() {
+        return;
+    }
+    let ms = |t: u64| t as f64 * period_ns / 1e6;
+    let at = |t: u64| (t as f64 - t0 as f64) * period_ns / 1e6;
+    let text = |m: &BTreeMap<Option<Title>, u64>| {
+        let mut v: Vec<_> = m.iter().filter(|e| ms(*e.1) >= 0.05).collect();
+        v.sort_by_key(|e| std::cmp::Reverse(*e.1));
+        v.iter()
+            .map(|(k, t)| format!("{}={:.1}", k.map_or("title:none", Title::name), ms(**t)))
+            .collect::<Vec<_>>()
+            .join(" ")
+    };
+    if each {
+        for th in threads.iter().filter(|t| !t.pushes.is_empty()) {
+            for s in &th.spans {
+                tracing::info!(
+                    "vk card timeline: {:9.2} {:7.2} {} tid={} calls={}",
+                    at(s.from),
+                    ms(s.to.saturating_sub(s.from)),
+                    s.kind.name(),
+                    th.tid,
+                    s.calls
+                );
+            }
+        }
+    }
+    let gaps = gaps(items, subs, threads);
+    let sum = |of: &dyn Fn(&Gap) -> &BTreeMap<Option<Title>, u64>, keep: &dyn Fn(&Gap) -> bool| {
+        let mut all = BTreeMap::new();
+        for g in gaps.iter().filter(|g| keep(g)) {
+            for (k, t) in of(g) {
+                *all.entry(*k).or_default() += t;
+            }
+        }
+        all
+    };
+    let len = |keep: &dyn Fn(&Gap) -> bool| {
+        ms(gaps.iter().filter(|g| keep(g)).map(|g| g.to - g.from).sum())
+    };
+    let rate = cycles::per_ns();
+    // Of the time between two pushes, how much the thread had a processor.
+    let on_cpu = |ran: (u64, u64)| match rate {
+        Some(r) if ran.1 > 0 => {
+            let pct = ran.0 as f64 / r / (ran.1 as f64 * period_ns) * 100.0;
+            format!("on a processor {pct:.0}% of {:.1} ms", ms(ran.1))
+        }
+        _ => "on a processor ?".into(),
+    };
+    tracing::info!(
+        "vk card gap attribution: the card dry and no job pushed: {} times, {:.1} ms; the thread that pushed next: {}; the other threads, added up: {}",
+        gaps.len(),
+        len(&|_| true),
+        text(&sum(&|g| &g.did, &|_| true)),
+        text(&sum(&|g| &g.others, &|_| true)),
+    );
+    let mut by: Vec<Option<usize>> = gaps.iter().map(|g| g.by).collect();
+    by.sort_unstable();
+    by.dedup();
+    for t in by {
+        let mine = |g: &Gap| g.by == t;
+        let ran = (gaps.iter().filter(|g| mine(g)))
+            .filter_map(|g| g.ran)
+            .fold((0, 0), |a, r| (a.0 + r.0, a.1 + r.1));
+        tracing::info!(
+            "vk card gap attribution:   pushed next by tid {}: {:.1} ms: {}; between its pushes {}",
+            t.map_or("?".into(), |t| threads[t].tid.to_string()),
+            len(&mine),
+            text(&sum(&|g| &g.did, &mine)),
+            on_cpu(ran)
+        );
+    }
+    let mut longest: Vec<&Gap> = gaps.iter().collect();
+    longest.sort_by_key(|g| std::cmp::Reverse(g.to - g.from));
+    for g in longest.iter().take(12) {
+        tracing::info!(
+            "vk card gap attribution:   {:9.2} {:7.2} no job, tid {}: {}; between its pushes {}; others: {}",
+            at(g.from),
+            ms(g.to - g.from),
+            g.by.map_or("?".into(), |t| threads[t].tid.to_string()),
+            text(&g.did),
+            g.ran.map_or("?".into(), on_cpu),
+            text(&g.others)
+        );
+    }
+    let totals: Vec<String> = KINDS
+        .iter()
+        .map(|&k| {
+            let (ns, n) = threads.iter().fold((0, 0), |a, t| {
+                let t = t.totals[k as usize];
+                (a.0 + t.0, a.1 + t.1)
+            });
+            format!("{}={:.1}/{n}", k.name(), ns as f64 / 1e6)
+        })
+        .collect();
+    tracing::info!(
+        "vk card gap attribution: the title's calls in the window, {} threads (ms/calls): {}",
+        threads.len(),
+        totals.join(" ")
+    );
+}
+
+/// How long a thread has had a processor, by its cycle count.
+mod cycles {
+    /// The calling thread's cycles so far (0 where there is no such count).
+    #[cfg(windows)]
+    pub(super) fn mine() -> u64 {
+        #[link(name = "kernel32")]
+        unsafe extern "system" {
+            fn GetCurrentThread() -> *mut core::ffi::c_void;
+            fn QueryThreadCycleTime(thread: *mut core::ffi::c_void, cycles: *mut u64) -> i32;
+        }
+        let mut c = 0u64;
+        // SAFETY: the calling thread's pseudo-handle; `c` is written.
+        unsafe { QueryThreadCycleTime(GetCurrentThread(), &mut c) };
+        c
+    }
+
+    #[cfg(not(windows))]
+    pub(super) fn mine() -> u64 {
+        0
+    }
+
+    /// Cycles a nanosecond, measured over 10 ms (the dump's thread).
+    #[cfg(all(windows, target_arch = "x86_64"))]
+    pub(super) fn per_ns() -> Option<f64> {
+        // SAFETY: every x86-64 processor has the instruction.
+        let now = || unsafe { core::arch::x86_64::_rdtsc() };
+        let (t, c) = (std::time::Instant::now(), now());
+        std::thread::sleep(std::time::Duration::from_millis(10));
+        let c = now().saturating_sub(c);
+        Some(c as f64 / t.elapsed().as_nanos() as f64).filter(|r| *r > 0.0)
+    }
+
+    #[cfg(not(all(windows, target_arch = "x86_64")))]
+    pub(super) fn per_ns() -> Option<f64> {
+        None
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn burst(kind: Title, from: u64, to: u64) -> Burst<u64> {
+        Burst {
+            kind,
+            from,
+            to,
+            calls: 1,
+        }
+    }
+
+    fn thread(tid: u32, spans: Vec<Burst<u64>>, pushes: Vec<(u64, u64)>) -> Thread<u64> {
+        Thread {
+            tid,
+            spans,
+            pushes,
+            totals: [(0, 0); N],
+        }
+    }
+
+    fn item(start: u64, end: u64) -> Item {
+        Item {
+            start,
+            end,
+            kind: None,
+            q: Some(0),
+            ahead: Some(0),
+            sub: None,
+            name: String::new(),
+            detail: String::new(),
+            calls: 0,
+            waits: Vec::new(),
+            signal: None,
+        }
+    }
+
+    fn idle(from: u64, to: u64) -> SubSpan<u64> {
+        SubSpan {
+            state: Sub::IdleWaitTitle,
+            what: "",
+            what_ns: 0,
+            from,
+            to,
+        }
+    }
+
+    /// Calls in a row are one span, others are not, and short ones count in the
+    /// totals only.
+    #[test]
+    fn vk_cpu_p99_calls_in_a_row_are_one_span() {
+        let t0 = Instant::now();
+        let us = |n| t0 + Duration::from_micros(n);
+        let mut o = Open {
+            t: thread_at(7),
+            open: [None; N],
+        };
+        for k in 0..100 {
+            o.note(Title::XmemRemap, us(k * 12), us(k * 12 + 11));
+            o.note(Title::Fault, us(k * 1000), us(k * 1000 + 5));
+        }
+        o.note(Title::XmemRemap, us(5000), us(5100));
+        // The title's poll, once a millisecond or two.
+        for k in 0..10 {
+            o.note(Title::DstorageWait, us(k * 2000), us(k * 2000));
+        }
+        let t = o.take();
+        let of = |k| (t.spans.iter()).filter(move |s| s.kind == k);
+        let remaps: Vec<_> = of(Title::XmemRemap).collect();
+        assert_eq!(remaps.len(), 2);
+        assert_eq!((remaps[0].from, remaps[0].to), (us(0), us(99 * 12 + 11)));
+        assert_eq!((remaps[0].calls, remaps[1].calls), (100, 1));
+        assert_eq!(of(Title::Fault).count(), 0);
+        assert_eq!(t.totals[Title::Fault as usize], (500_000, 100));
+        assert_eq!(of(Title::DstorageWait).next().unwrap().to, us(18_000));
+        assert!(o.take().spans.is_empty(), "taken");
+    }
+
+    fn thread_at(tid: u32) -> Thread<Instant> {
+        Thread {
+            tid,
+            spans: Vec::new(),
+            pushes: Vec::new(),
+            totals: [(0, 0); N],
+        }
+    }
+
+    /// A gap is the pushing thread's: what it did, innermost first, and nothing
+    /// that lies outside; the other threads' calls stand apart.
+    #[test]
+    fn vk_cpu_p99_a_title_gap_is_told_by_the_thread_that_pushed_next() {
+        use Title::*;
+        let threads = [
+            thread(
+                1,
+                vec![
+                    burst(XmemRemap, 90, 150),
+                    burst(Fault, 120, 130),
+                    burst(FenceWait, 160, 180),
+                    burst(FenceWait, 500, 600),
+                ],
+                vec![(50, 1000), (200, 1090), (700, 1100)],
+            ),
+            thread(2, vec![burst(Fault, 100, 200)], vec![(400, 5)]),
+        ];
+        // The card ran out at 100; the submit thread was idle from 60 on.
+        let items = [item(0, 100), item(250, 300), item(450, 800)];
+        let subs = [idle(60, 200), idle(310, 400), idle(500, 700)];
+        let got = gaps(&items, &subs, &threads);
+        assert_eq!(got.len(), 2, "no gap while the card has work: {got:?}");
+        let g = &got[0];
+        assert_eq!((g.from, g.to, g.by), (100, 200, Some(0)));
+        let did = [
+            (None, 10 + 20),
+            (Some(FenceWait), 20),
+            (Some(XmemRemap), 40),
+            (Some(Fault), 10),
+        ];
+        assert_eq!(g.did, BTreeMap::from(did));
+        assert_eq!(g.others, BTreeMap::from([(Some(Fault), 100)]));
+        assert_eq!(g.ran, Some((90, 150)));
+        let g = &got[1];
+        assert_eq!((g.from, g.to, g.by), (310, 400, Some(1)));
+        assert_eq!(g.did, BTreeMap::from([(None, 90)]));
+        assert_eq!(g.ran, None, "its first push");
+        report(&items, &subs, &threads, 0, 1e6, true);
+    }
+
+    /// Nothing is kept outside the window, and what threads note inside it, the
+    /// submit thread's own calls apart, comes out once.
+    #[test]
+    fn vk_gpu_p99_the_titles_calls_are_noted_in_the_window() {
+        use crate::pipe::{JobKind, PipeQueue};
+        let Some(k) = crate::testkit::Kit::for_test() else {
+            return;
+        };
+        let me = crate::lockrank::os_tid();
+        let mine = |v: Vec<Thread<Instant>>| v.into_iter().find(|t| t.tid == me);
+        let nap = || std::thread::sleep(Duration::from_millis(2));
+        let q = PipeQueue::new("title-test", 4, || {}).unwrap();
+        let used = || {
+            let _s = span(Title::SyncHeaps);
+            nap();
+        };
+        used();
+        assert!(mine(take()).is_none(), "no window");
+        super::super::test_open(&k.dev);
+        used();
+        recording(true);
+        nap();
+        recording(false);
+        let asked = ask().unwrap();
+        q.push(
+            Box::new(move || {
+                let _not_the_titles = span(Title::Fault);
+                nap();
+                asked.met();
+                Ok(())
+            }),
+            JobKind::Flush,
+        );
+        q.drain();
+        super::super::close();
+        drop(q);
+        let t = mine(super::super::take().expect("a clock").title).expect("this thread");
+        super::super::shutdown(&k.dev.device);
+        for kind in [Title::SyncHeaps, Title::Record, Title::EventWait] {
+            let s: Vec<_> = t.spans.iter().filter(|s| s.kind == kind).collect();
+            assert_eq!(s.len(), 1, "{kind:?}");
+            assert!(s[0].to - s[0].from >= Duration::from_millis(2));
+        }
+        assert_eq!(t.totals[Title::Fault as usize], (0, 0));
+        assert_eq!(t.totals[Title::PipeWait as usize].1, 1, "the drain");
+        assert_eq!(t.pushes.len(), 1);
+        k.vvl_check().unwrap();
+    }
+}

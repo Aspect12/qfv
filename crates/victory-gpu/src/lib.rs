@@ -622,6 +622,7 @@ mod vk_root_cbv_stats;
 mod texback;
 #[cfg(windows)]
 pub use texback::on_landed as on_texture_landed;
+pub use victory_vk::list::card_gap::title as title_timeline;
 pub use victory_vk::mem::wddm::on_reading as on_card_memory;
 #[cfg(windows)]
 mod vk_texback;

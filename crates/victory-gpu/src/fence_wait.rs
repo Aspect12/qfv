@@ -43,6 +43,8 @@ use std::ffi::c_void;
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 
+use crate::title_timeline;
+
 /// The switch.
 const NAME: &str = "VICTORY_OPT_FENCE_WAIT";
 
@@ -348,6 +350,7 @@ extern "system" fn fence_wait_detour(
             return;
         }
     }
+    let _title = title_timeline::span(title_timeline::Title::FenceWait);
     let sleeping = Sleeping::new(addr);
     loop {
         // Again after counting this thread: a store before the count is

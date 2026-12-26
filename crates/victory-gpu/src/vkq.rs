@@ -168,6 +168,7 @@ impl FenceVk {
         }
         #[cfg(windows)]
         let _trace = crate::frame_trace::Timer::new(crate::frame_trace::G::TitleFenceBlockNs);
+        let _title = crate::title_timeline::span(crate::title_timeline::Title::FenceWait);
         let (tx, rx) = mpsc::channel();
         self.b.submit.on_completion_fn(
             &self.slot,

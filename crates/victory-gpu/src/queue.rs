@@ -135,6 +135,7 @@ pub(crate) fn record_vk_ecl(entry_ns: u64, sync_ns: u64, submit_ns: u64) {
 }
 
 pub(crate) extern "system" fn execute(this: This, count: u32, lists: *const This) {
+    let _title = crate::title_timeline::span(crate::title_timeline::Title::Submit);
     // `VICTORY_VK_FRAME_TRACE=1`: the title's time in its submit calls.
     #[cfg(windows)]
     let _trace = {
@@ -425,6 +426,7 @@ pub(crate) extern "system" fn present(
     plane_parameters: *const Plane,
     _parameters: *const u8,
 ) -> HRESULT {
+    let _title = crate::title_timeline::span(crate::title_timeline::Title::Present);
     #[cfg(windows)]
     let presenting = std::time::Instant::now();
     let hr = present_now(this, planes, plane_parameters);

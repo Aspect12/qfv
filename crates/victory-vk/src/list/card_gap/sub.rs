@@ -13,7 +13,9 @@
 //!   (`vkQueueSubmit2`, its queue lock, `vkQueueBindSparse`),
 //!   `sub:present(..)` (the present job with its acquire, the present calls).
 //! - `sub:wait`: a release's wait for a list still pending; `sub:hold`: a pump
-//!   held for the next job; `sub:release`, `sub:job(..)`: the rest of each.
+//!   held for the next job; `sub:release(<its step>)`, `sub:job(..)`: the rest
+//!   of each. The memory half's phases are spans inside `sub:mem_before`, by
+//!   their names in the slow-frame line.
 //!
 //! Nothing is taken or kept outside the window: [`super::stamping`] is one
 //! relaxed load.
@@ -93,6 +95,31 @@ pub(crate) fn mem_part(what: &'static str, ns: u64) {
 pub(crate) fn note(sub: Sub, what: &'static str, from: Instant, to: Instant) {
     if stamping() && crate::pipe::on_a_worker() {
         push(sub, what, 0, from, to);
+    }
+}
+
+/// The steps of a release one after another, each a `sub:release` span.
+pub(crate) struct Laps(Option<Instant>);
+
+impl Laps {
+    pub(crate) fn new() -> Laps {
+        Laps(stamping().then(Instant::now))
+    }
+
+    /// The step `what` ends, and the next begins.
+    pub(crate) fn lap(&mut self, what: &'static str) {
+        if let Some(from) = &mut self.0 {
+            let now = Instant::now();
+            note(Sub::Release, what, *from, now);
+            *from = now;
+        }
+    }
+
+    /// The time since the last step ended was something else's.
+    pub(crate) fn skip(&mut self) {
+        if let Some(from) = &mut self.0 {
+            *from = Instant::now();
+        }
     }
 }
 
@@ -183,6 +210,27 @@ fn over(spans: &[SubSpan<u64>], a: u64, b: u64, into: &mut BTreeMap<Sub, u64>) {
     }
 }
 
+/// `spans` while the card was dry, by state and part, in ticks. `items`: by
+/// start.
+pub(crate) fn dry_parts(
+    items: &[Item],
+    spans: &[SubSpan<u64>],
+) -> BTreeMap<(Sub, &'static str), u64> {
+    let mut out = BTreeMap::new();
+    let mut busy_to = items.first().map_or(0, |i| i.start);
+    for it in items {
+        if it.start > busy_to {
+            let first = spans.partition_point(|s| s.to <= busy_to);
+            for s in spans[first..].iter().take_while(|s| s.from < it.start) {
+                *out.entry((s.state, s.what)).or_default() +=
+                    s.to.min(it.start) - s.from.max(busy_to);
+            }
+        }
+        busy_to = busy_to.max(it.end);
+    }
+    out
+}
+
 /// A row of [`late`]: the late gaps that one kind of work ended.
 #[derive(Default, Debug)]
 pub(crate) struct Late {
@@ -258,6 +306,17 @@ pub(crate) fn report(
     tracing::info!(
         "vk card gap attribution: the submit thread in the window (ms, innermost state): {}",
         text(&all)
+    );
+    let mut parts: Vec<_> = dry_parts(items, spans).into_iter().collect();
+    parts.sort_by_key(|p| std::cmp::Reverse(p.1));
+    let parts: Vec<String> = parts
+        .iter()
+        .filter(|p| ms(p.1) >= 0.05)
+        .map(|((s, what), t)| format!("{}({what})={:.1}", s.name(), ms(*t)))
+        .collect();
+    tracing::info!(
+        "vk card gap attribution: the submit thread while the card was dry, by part (ms): {}",
+        parts.join(" ")
     );
     for (name, r) in late(items, spans) {
         tracing::info!(
@@ -357,6 +416,19 @@ mod tests {
         assert_eq!(r.in_dry[&Job], 10 + 10);
         assert_eq!(r.quiet, 105 + 185);
         assert_eq!(r.in_quiet[&IdleWaitTitle], 90);
+        let part = |s, what| SubSpan { what, ..s };
+        let spans = flat(vec![
+            part(sp(Release, 40, 130), "begin"),
+            part(sp(MemBefore, 50, 60), "fill"),
+            sp(IdleWaitTitle, 200, 250),
+            part(sp(Release, 260, 500), "begin"),
+        ]);
+        let want = [
+            ((IdleWaitTitle, ""), 50),
+            ((Release, "begin"), 10 + 60 + 50 + 80),
+            ((MemBefore, "fill"), 10),
+        ];
+        assert_eq!(dry_parts(&items, &spans), BTreeMap::from(want));
         report(&items, &spans, (0, 400), 0, 1e6, true);
     }
 
