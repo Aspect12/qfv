@@ -34,6 +34,8 @@ pub(crate) mod memory;
 pub mod net;
 pub mod speech;
 pub mod storage;
+#[cfg(windows)]
+mod waits;
 pub mod xasync;
 pub mod xboxbvh;
 pub mod xg;
@@ -80,6 +82,12 @@ pub(crate) fn all() -> Vec<HleModule> {
     #[cfg(windows)]
     if memory::serving() {
         all.push(memory::module());
+    }
+    // `VICTORY_TITLE_WAITS`, with a card timeline only: the title's own waits,
+    // timed. Without one these imports stay the host's.
+    #[cfg(windows)]
+    if waits::serving() {
+        all.push(waits::module());
     }
     #[cfg(windows)]
     all.push(xsystem::module());

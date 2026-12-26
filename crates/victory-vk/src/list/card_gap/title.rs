@@ -22,8 +22,15 @@
 //!   list, and what of it they spent in our other calls. Near 100 %, recording
 //!   itself is what the frame waits for; far below, the threads were kept off
 //!   the processors or slept.
-//! - `title:none`: none of these: its own code, a wait of its own that does not
-//!   pass through us, or no processor. The share of the time between its
+//! - `title:wait_obj`, `title:wait_multi`, `title:wait_addr`, `title:sleep`: a
+//!   wait of its own that took [`LONG`] or more ([`waited`]; victory-hle's
+//!   `waits` stands in for the system's calls while a timeline is asked for).
+//!   A call of ours that is waited for in this way keeps the time: the
+//!   `Sleep(1)` between two looks at a DirectStorage status, or the event of a
+//!   fence. `asleep on` says what the waits were for: the kind of object, its
+//!   handle, and where in the title the call was made.
+//! - `title:none`: none of these: its own code, a lock or a wait of its own
+//!   that is shorter or does not pass through us, or no processor. The share of the time between its
 //!   pushes that the thread was on a processor (by its cycle count) tells these
 //!   apart.
 //!
@@ -54,9 +61,13 @@ pub enum Title {
     Submit,
     Present,
     Record,
+    WaitObj,
+    WaitMulti,
+    WaitAddr,
+    Sleep,
 }
 
-const KINDS: [Title; 11] = [
+const KINDS: [Title; 15] = [
     Title::FenceWait,
     Title::EventWait,
     Title::PipeWait,
@@ -68,6 +79,10 @@ const KINDS: [Title; 11] = [
     Title::Submit,
     Title::Present,
     Title::Record,
+    Title::WaitObj,
+    Title::WaitMulti,
+    Title::WaitAddr,
+    Title::Sleep,
 ];
 const N: usize = KINDS.len();
 
@@ -85,7 +100,16 @@ impl Title {
             Title::Submit => "title:submit",
             Title::Present => "title:present",
             Title::Record => "title:record",
+            Title::WaitObj => "title:wait_obj",
+            Title::WaitMulti => "title:wait_multi",
+            Title::WaitAddr => "title:wait_addr",
+            Title::Sleep => "title:sleep",
         }
+    }
+
+    /// A wait of the title's own ([`waited`]).
+    fn is_wait(self) -> bool {
+        self >= Title::WaitObj
     }
 
     /// The longest pause between two calls of one span. The title polls a
@@ -102,8 +126,32 @@ impl Title {
 const JOIN: Duration = Duration::from_micros(50);
 /// Spans shorter than this are in the totals only.
 const SHORT: Duration = Duration::from_micros(20);
+/// The title's own waits are noted from here on ([`waited`]).
+pub const LONG: Duration = Duration::from_micros(200);
 /// Spans, and pushes, that a thread keeps.
 const MOST: usize = 1 << 17;
+
+/// What a wait of the title's own was for.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
+pub struct On {
+    /// The kind of object (`event`, `semaphore`, ...), or of call.
+    pub what: &'static str,
+    /// Its handle or address; for a sleep the milliseconds.
+    pub id: u64,
+    /// Where the call was made: the callers' offsets in the title's image,
+    /// innermost first (0: none).
+    pub by: [u32; 3],
+}
+
+impl std::fmt::Display for On {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}:{:#x}", self.what, self.id)?;
+        for (k, at) in self.by.iter().filter(|b| **b != 0).enumerate() {
+            write!(f, "{}+{at:#x}", ["@", "<"][k.min(1)])?;
+        }
+        Ok(())
+    }
+}
 
 /// One or more calls of a kind.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -114,6 +162,8 @@ pub(crate) struct Burst<T> {
     pub(crate) calls: u32,
     /// The thread's cycles over the calls ([`Title::Record`]; else 0).
     pub(crate) ran: u64,
+    /// What a wait of the title's own was for.
+    pub(crate) on: Option<On>,
 }
 
 impl Burst<u64> {
@@ -145,11 +195,16 @@ struct Open {
 
 impl Open {
     fn note(&mut self, kind: Title, from: Instant, to: Instant, ran: u64) {
+        self.note_on(kind, from, to, ran, None);
+    }
+
+    fn note_on(&mut self, kind: Title, from: Instant, to: Instant, ran: u64, on: Option<On>) {
         self.t.recorded += ran;
         let total = &mut self.t.totals[kind as usize];
         total.0 += to.saturating_duration_since(from).as_nanos() as u64;
         total.1 += 1;
         if let Some(b) = &mut self.open[kind as usize]
+            && b.on == on
             && from.saturating_duration_since(b.to) <= kind.join()
         {
             b.to = b.to.max(to);
@@ -164,6 +219,7 @@ impl Open {
             to,
             calls: 1,
             ran,
+            on,
         });
     }
 
@@ -255,6 +311,30 @@ fn note(kind: Title, from: Instant, ran: u64) {
     with_mine(|m| lock(m).note(kind, from, to, ran));
 }
 
+/// Whether a timeline is asked for: only then is it worth standing in for the
+/// system's waits ([`waited`]).
+pub fn wanted() -> bool {
+    super::wanted()
+}
+
+/// Whether the window is open (one relaxed load).
+#[inline]
+pub fn open() -> bool {
+    stamping()
+}
+
+/// The calling thread was in a wait of the title's own from `from` until now,
+/// for what `on` says. Only one of [`LONG`] or more is noted, and only for it
+/// is `on` asked.
+#[inline]
+pub fn waited(kind: Title, from: Instant, on: impl FnOnce() -> On) {
+    let to = Instant::now();
+    if to.saturating_duration_since(from) >= LONG {
+        let on = on();
+        with_mine(|m| lock(m).note_on(kind, from, to, 0, Some(on)));
+    }
+}
+
 /// The calling thread looked at something it waits for, and it was not there.
 #[inline]
 pub fn poll(kind: Title) {
@@ -324,6 +404,7 @@ impl Thread<Instant> {
             to: ticks(b.to),
             calls: b.calls,
             ran: b.ran,
+            on: b.on,
         };
         Thread {
             tid: self.tid,
@@ -362,7 +443,8 @@ impl Spent {
 
 /// How long the thread was in each kind of call over `[a, b)`, in ticks: each
 /// moment to the call begun last (a fault inside a mapping call is the
-/// fault's). `None`: in none. `within`: its spans that reach in, by start.
+/// fault's), and to a wait of the title's own only where it was in no call of
+/// ours, or in the recording of a list. `None`: in none. `within`: its spans that reach in, by start.
 /// `cuts`: scratch.
 fn over(within: &[&Burst<u64>], a: u64, b: u64, out: &mut Spent, cuts: &mut Vec<u64>) {
     if let [] | [_] = within {
@@ -380,8 +462,14 @@ fn over(within: &[&Burst<u64>], a: u64, b: u64, out: &mut Spent, cuts: &mut Vec<
     cuts.sort_unstable();
     cuts.dedup();
     for w in cuts.windows(2) {
-        let top = within.iter().rev().find(|s| s.from <= w[0] && s.to >= w[1]);
-        out.add(top.map(|s| s.kind), w[1] - w[0]);
+        let mut there = within
+            .iter()
+            .rev()
+            .filter(|s| s.from <= w[0] && s.to >= w[1]);
+        let ours = |s: &&&Burst<u64>| !s.kind.is_wait() && s.kind != Title::Record;
+        let top = there.clone().find(ours);
+        let top = top.or_else(|| there.clone().find(|s| s.kind.is_wait()));
+        out.add(top.or_else(|| there.next()).map(|s| s.kind), w[1] - w[0]);
     }
 }
 
@@ -398,6 +486,8 @@ pub(crate) struct Gap {
     others: Spent,
     /// The pusher's cycles since its push before, and the ticks since then.
     ran: Option<(u64, u64)>,
+    /// What waits of its own it was in, and for how many ticks.
+    asleep: Vec<(On, u64)>,
 }
 
 /// The [`Gap`]s. `items`: by start; `subs`: [`super::sub::flat`]'s.
@@ -433,9 +523,15 @@ pub(crate) fn gaps(items: &[Item], subs: &[SubSpan<u64>], threads: &[Thread<u64>
             let push = pushes.get(next);
             let by = push.map(|p| p.1);
             let (mut did, mut others) = (Spent::default(), Spent::default());
+            let mut asleep = Vec::new();
             for (t, calls) in calls.iter_mut().enumerate() {
                 let into = if Some(t) == by { &mut did } else { &mut others };
-                over(calls.over(a, b), a, b, into, &mut cuts);
+                let within = calls.over(a, b);
+                over(within, a, b, into, &mut cuts);
+                if Some(t) == by {
+                    let clip = |s: &&Burst<u64>| s.to.min(b).saturating_sub(s.from.max(a));
+                    asleep.extend(within.iter().filter_map(|s| Some((s.on?, clip(s)))));
+                }
             }
             // (Only their calls.)
             others.0[0] = 0;
@@ -449,11 +545,25 @@ pub(crate) fn gaps(items: &[Item], subs: &[SubSpan<u64>], threads: &[Thread<u64>
                     let p = &threads[t].pushes[k - 1..=k];
                     (p[1].1.saturating_sub(p[0].1), p[1].0 - p[0].0)
                 }),
+                asleep,
             });
         }
         busy_to = busy_to.max(it.end);
     }
     out
+}
+
+/// The ticks and gaps of each thing that was waited for in `gaps`, longest
+/// first.
+fn asleep<'a>(gaps: impl Iterator<Item = &'a Gap>) -> Vec<(On, u64, u32)> {
+    let mut all = std::collections::BTreeMap::<On, (u64, u32)>::new();
+    for (on, ticks) in gaps.flat_map(|g| &g.asleep) {
+        let e = all.entry(*on).or_default();
+        *e = (e.0 + ticks, e.1 + 1);
+    }
+    let mut all: Vec<_> = all.into_iter().map(|(on, (t, n))| (on, t, n)).collect();
+    all.sort_by_key(|e| std::cmp::Reverse(e.1));
+    all
 }
 
 /// The recording threads' time between `Reset` and `Close`.
@@ -541,17 +651,29 @@ pub(crate) fn report(
         for th in threads.iter().filter(|t| !t.pushes.is_empty()) {
             for s in &th.spans {
                 tracing::info!(
-                    "vk card timeline: {:9.2} {:7.2} {} tid={} calls={}",
+                    "vk card timeline: {:9.2} {:7.2} {} tid={} calls={}{}",
                     at(s.from),
                     ms(s.to.saturating_sub(s.from)),
                     s.kind.name(),
                     th.tid,
-                    s.calls
+                    s.calls,
+                    s.on.map_or(String::new(), |on| format!(" on={on}"))
                 );
             }
         }
     }
     let gaps = gaps(items, subs, threads);
+    // What the waits were for: `<on>=<ms>/<gaps>`.
+    let slept = |of: Vec<(On, u64, u32)>| {
+        let of = of.into_iter().take(8).filter(|e| ms(e.1) >= 0.05);
+        let v: Vec<_> = of
+            .map(|(on, t, n)| format!("{on}={:.1}/{n}", ms(t)))
+            .collect();
+        if v.is_empty() {
+            return String::new();
+        }
+        format!("; asleep on: {}", v.join(" "))
+    };
     let sum = |of: &dyn Fn(&Gap) -> &Spent, keep: &dyn Fn(&Gap) -> bool| {
         let mut all = Spent::default();
         gaps.iter().filter(|g| keep(g)).for_each(|g| all.sum(of(g)));
@@ -585,11 +707,12 @@ pub(crate) fn report(
             .filter_map(|g| g.ran)
             .fold((0, 0), |a, r| (a.0 + r.0, a.1 + r.1));
         tracing::info!(
-            "vk card gap attribution:   pushed next by tid {}: {:.1} ms: {}; between its pushes {}",
+            "vk card gap attribution:   pushed next by tid {}: {:.1} ms: {}; between its pushes {}{}",
             t.map_or("?".into(), |t| threads[t].tid.to_string()),
             len(&mine),
             text(&sum(&|g| &g.did, &mine)),
-            on_cpu(ran)
+            on_cpu(ran),
+            slept(asleep(gaps.iter().filter(|g| mine(g))))
         );
     }
     let mut longest: Vec<&Gap> = gaps.iter().collect();
@@ -606,14 +729,15 @@ pub(crate) fn report(
     };
     for g in longest.iter().take(12) {
         tracing::info!(
-            "vk card gap attribution:   {:9.2} {:7.2} no job, tid {}: {}; between its pushes {}; others: {}{}",
+            "vk card gap attribution:   {:9.2} {:7.2} no job, tid {}: {}; between its pushes {}; others: {}{}{}",
             at(g.from),
             ms(g.to - g.from),
             g.by.map_or("?".into(), |t| threads[t].tid.to_string()),
             text(&g.did),
             g.ran.map_or("?".into(), on_cpu),
             text(&g.others),
-            open(g)
+            open(g),
+            slept(asleep(std::iter::once(*g)))
         );
     }
     if let Some(per_tick) = per_tick {
@@ -702,6 +826,7 @@ mod tests {
             to,
             calls: 1,
             ran: 0,
+            on: None,
         }
     }
 
@@ -829,6 +954,77 @@ mod tests {
         report(&items, &subs, &threads, 0, 1e6, true);
     }
 
+    /// A wait of the title's own has its time where none of our calls has it,
+    /// also inside the recording of a list, and is told by what it was for.
+    #[test]
+    fn vk_cpu_p99_a_gap_says_what_the_title_slept_on() {
+        use Title::*;
+        let on = |id| On {
+            what: "semaphore",
+            id,
+            by: [0x1784d5, 0x5c3a0, 0],
+        };
+        let wait = |kind, from, to, id| Burst {
+            on: Some(on(id)),
+            ..burst(kind, from, to)
+        };
+        let threads = [thread(
+            1,
+            vec![
+                burst(Record, 90, 130),
+                wait(WaitObj, 95, 120, 7),
+                burst(DstorageWait, 140, 170),
+                wait(Sleep, 145, 160, 1),
+                wait(WaitObj, 180, 195, 7),
+            ],
+            vec![(50, 1000), (200, 1090)],
+        )];
+        let items = [item(0, 100), item(250, 300)];
+        let subs = [idle(60, 200)];
+        let got = gaps(&items, &subs, &threads);
+        let did = [
+            (Some(WaitObj), 20 + 15),
+            (Some(Record), 10),
+            (Some(DstorageWait), 30),
+            (None, 10 + 10 + 5),
+        ];
+        assert_eq!(got[0].did, spent(did));
+        assert_eq!(
+            asleep(got.iter()),
+            [(on(7), 20 + 15, 2), (on(1), 15, 1)],
+            "by what it is, longest first"
+        );
+        assert_eq!(on(7).to_string(), "semaphore:0x7@+0x1784d5<+0x5c3a0");
+        report(&items, &subs, &threads, 0, 1e6, true);
+    }
+
+    /// Waits for one thing in a row are one span, for two things two.
+    #[test]
+    fn vk_cpu_p99_waits_for_different_things_stay_apart() {
+        let t0 = Instant::now();
+        let us = |n| t0 + Duration::from_micros(n);
+        let mut o = Open {
+            t: thread_at(7),
+            open: [None; N],
+        };
+        let on = |id| {
+            Some(On {
+                id,
+                ..On::default()
+            })
+        };
+        for (k, id) in [(0, 1), (1, 1), (2, 2), (3, 1)] {
+            o.note_on(Title::WaitObj, us(k * 310), us(k * 310 + 300), 0, on(id));
+        }
+        let t = o.take();
+        let got: Vec<_> = t
+            .spans
+            .iter()
+            .map(|s| (s.on.unwrap().id, s.calls))
+            .collect();
+        assert_eq!(got, [(1, 2), (2, 1), (1, 1)]);
+    }
+
     /// A list's thread had a processor for its cycles' share of the list, also
     /// of the part of it that a gap covers; our other calls in it stand apart.
     #[test]
@@ -920,6 +1116,16 @@ mod tests {
         let used = || {
             let _s = span(Title::SyncHeaps);
             nap();
+            // (A short one is not asked what it is for.)
+            waited(Title::WaitObj, Instant::now(), || unreachable!());
+            if open() {
+                let t = Instant::now();
+                nap();
+                waited(Title::Sleep, t, || On {
+                    id: 2,
+                    ..On::default()
+                });
+            }
         };
         used();
         assert!(mine(take()).is_none(), "no window");
@@ -943,7 +1149,12 @@ mod tests {
         drop(q);
         let t = mine(super::super::take().expect("a clock").title).expect("this thread");
         super::super::shutdown(&k.dev.device);
-        for kind in [Title::SyncHeaps, Title::Record, Title::EventWait] {
+        for kind in [
+            Title::SyncHeaps,
+            Title::Record,
+            Title::EventWait,
+            Title::Sleep,
+        ] {
             let s: Vec<_> = t.spans.iter().filter(|s| s.kind == kind).collect();
             assert_eq!(s.len(), 1, "{kind:?}");
             assert!(s[0].to - s[0].from >= Duration::from_millis(2));
