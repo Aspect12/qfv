@@ -701,6 +701,47 @@ pub enum RingPrefetch {
     Release { want: bool, need: u64 },
 }
 
+/// The glue's early ring sync ([`ring_early_on`]): the copies a release's ring
+/// DMA would take in the release hook, on queue `queue_idx`, taken now.
+pub enum RingEarly {
+    /// The sync is done (`None`: no page was written).
+    Taken(Option<crate::mem::release::RingCopies>),
+    /// Not now (no ring, or its write-watch drain is still under way): the
+    /// release hook does it.
+    Later,
+}
+
+/// Asked at the start of a release that syncs the ring
+/// (`vk_arenas::take_ring_early`).
+static RING_EARLY_HOOK: std::sync::OnceLock<fn(usize) -> RingEarly> = std::sync::OnceLock::new();
+
+/// Sets the [`RING_EARLY_HOOK`] (the first call wins).
+pub fn set_ring_early_hook(f: fn(usize) -> RingEarly) {
+    let _ = RING_EARLY_HOOK.set(f);
+}
+
+/// `VICTORY_VK_RING_EARLY` (default on; `=0` off): a release sends its ring
+/// DMA before its memory half, not after it from the release hook.
+///
+/// Why (`drive-heavy`): the memory half takes 9 ms in a slow frame, 44 at the
+/// 99th percentile, and the ring's copy, on a queue of its own, stood behind
+/// it with the card idle.
+///
+/// Why it is sound: the memory half neither writes the ring's pages nor its
+/// copy on the card, and the DMA reads nothing the memory half decides. Every
+/// ring byte the release's lists read was written before the newest of them
+/// was stamped ([`ring_ww_seq`]), and the drain the sync uses covers that
+/// stamp whenever it is taken in the release. The batch still waits for the
+/// DMA's value (`State::ring_tx`), each DMA for the one before it. A page the
+/// title writes after the sync is a later one's, as before. On the copy
+/// lane's own timeline (no ring lane) the DMA takes the next transfer value
+/// before the memory half's binds take theirs, the order
+/// `VICTORY_VK_BIND_AFTER_DMA` wants.
+pub fn ring_early_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("VICTORY_VK_RING_EARLY").map_or(true, |v| v.trim() != "0"))
+}
+
 /// Sets the [`RING_PREFETCH_HOOK`] (the first call wins).
 pub fn set_ring_prefetch_hook(f: fn(RingPrefetch)) {
     let _ = RING_PREFETCH_HOOK.set(f);
@@ -3526,7 +3567,9 @@ impl Shared {
         let mut prep_wrote = false;
         // H18a: the copy lane's scratch pool and the transfer value of this
         // release's ring DMA, if it made one.
-        let mut ring_dma: Option<(Scratch, u64)> = None;
+        // (Two: one before the memory half, and the hook's, for a ring made
+        // meanwhile.)
+        let mut ring_dma: Vec<(Scratch, u64)> = Vec::new();
         // The memory half runs for every released segment's list (L4): a
         // later segment pushes the CPU writes made while it was held, and
         // claims again.
@@ -3559,6 +3602,26 @@ impl Shared {
                     need: ww_need,
                 });
             }
+            // The ring's DMA first ([`ring_early_on`]). Its zero fill is taken
+            // after the copies: a ring they are for was queued for it before.
+            let mut ring_early = false;
+            if !skip_ring
+                && ring_early_on()
+                && ring_on_copy_lane(dev)
+                && let Some(take) = RING_EARLY_HOOK.get()
+                && let RingEarly::Taken(copies) = take(qi)
+            {
+                ring_early = true;
+                let zero = crate::mem::host_import::take_ring_zero();
+                if !zero.is_empty() || copies.is_some() {
+                    let t_dma = std::time::Instant::now();
+                    let (tsc, v) =
+                        self.ring_dma(d, core, sent, *ring_tx, &zero, copies.as_ref())?;
+                    *ring_tx = v;
+                    ring_dma.push((tsc, v));
+                    cg::host(cg::Host::RingEarly, t_dma);
+                }
+            }
             // The binds are flushed inside `before`, always signalling
             // (agreed 12-02), so the value is handed as soon as it is given.
             let given = *sent;
@@ -3585,8 +3648,10 @@ impl Shared {
                 self.bind_slot(core, bind_tx, given)
             };
             // H29: a remap's bind after this release's ring DMA, while the
-            // card has work to drain (`bind_after_dma_on`).
-            let defer_remap = crate::mem::release::bind_after_dma_on() && self.card_busy(&given);
+            // card has work to drain (`bind_after_dma_on`). Sent already, it
+            // is behind it as it is.
+            let defer_remap =
+                crate::mem::release::bind_after_dma_on() && !ring_early && self.card_busy(&given);
             let t_before = std::time::Instant::now();
             let r = if qbinds {
                 crate::mem::sparse::with_bind_outbox(|| {
@@ -3600,7 +3665,7 @@ impl Shared {
             let mut p = r?;
             posted?;
             cg::host(cg::Host::MemBefore, t_before);
-            p.skip_ring_sync = skip_ring;
+            p.skip_ring_sync = skip_ring || ring_early;
             p.queue_idx = qi as u8;
             p.ring_transfer = ring_on_copy_lane(dev);
             if let Some((v, _)) = p.binds_sent {
@@ -3648,7 +3713,9 @@ impl Shared {
             let zero = crate::mem::host_import::take_ring_zero();
             let copies = p.ring_copies.take();
             if !zero.is_empty() || copies.is_some() {
-                ring_dma = Some(self.ring_dma(d, core, sent, *ring_tx, &zero, copies.as_ref())?);
+                let (tsc, v) = self.ring_dma(d, core, sent, *ring_tx, &zero, copies.as_ref())?;
+                *ring_tx = v;
+                ring_dma.push((tsc, v));
             }
             // H29: the remap binds `before` left queued, now behind the ring
             // DMA on the transfer timeline and ahead of this batch (its waits
@@ -3690,15 +3757,13 @@ impl Shared {
             binds_at = p.binds_at;
             prepared = Some(p);
         }
-        let ring_made = ring_dma.is_some();
+        let ring_made = !ring_dma.is_empty();
         // H33: a ring-lane DMA's pool, retired once this batch passes (its
         // first item waits for the DMA's ring value, below).
-        let mut ring_sc = None;
-        if let Some((tsc, v)) = ring_dma {
-            debug_assert!(v > st.ring_tx, "transfer values only grow");
-            st.ring_tx = v;
+        let mut ring_sc = Vec::new();
+        for (tsc, v) in ring_dma {
             if self.ring_tl.is_some() {
-                ring_sc = Some(tsc);
+                ring_sc.push(tsc);
             } else {
                 self.retire_scratch(tsc, epoch_with(st, crate::submit_core::TRANSFER, v));
             }
@@ -4171,7 +4236,7 @@ impl Shared {
         debug_assert_eq!(st.sent[qi], last);
         // H33: the ring-lane DMA's pool, once this batch (which waited for
         // it) passes.
-        if let Some(sc) = ring_sc {
+        for sc in ring_sc {
             debug_assert!(st.ring_waited[qi] >= st.ring_tx, "the batch waited");
             self.retire_scratch(sc, epoch_with(st, qi, last));
         }
@@ -8139,6 +8204,153 @@ mod tests {
         FORCE_RING_TRANSFER.store(0, Ordering::Relaxed);
         r.end(dev);
         for b in [&src, &dst, &back_g, &back_c] {
+            dev.free(b);
+        }
+        mr.finish();
+        k.vvl_check().unwrap();
+    }
+
+    thread_local! {
+        /// What the early ring hook gives the next release on this thread
+        /// (`None`: `Later`), so that other tests' releases are left alone.
+        static EARLY: std::cell::RefCell<Option<RingEarly>> =
+            const { std::cell::RefCell::new(None) };
+    }
+
+    fn early_from_test(_: usize) -> RingEarly {
+        EARLY.with(|e| e.borrow_mut().take().unwrap_or(RingEarly::Later))
+    }
+
+    /// `VICTORY_VK_RING_EARLY`: the ring's DMA is on the card, and done,
+    /// while the release's memory half still reads the title's bytes; the
+    /// hook is told that the ring is synced; graphics and then compute see
+    /// the new bytes. In between, a release whose sync comes too late for it
+    /// (the hook's DMA, after the memory half), and one with both: the
+    /// hook's copy is behind the early one. No validation message.
+    #[test]
+    fn vk_gpu_p99_ring_early_dma_runs_beside_the_memory_half() {
+        use crate::mem::release::{RingCopies, tests as rt};
+        use std::sync::atomic::AtomicU32;
+        let Some(k) = crate::testkit::Kit::for_test() else {
+            return;
+        };
+        let dev = &k.dev;
+        let d = &dev.device;
+        set_ring_early_hook(early_from_test);
+        FORCE_RING_TRANSFER.store(2, Ordering::Relaxed);
+        if !ring_on_copy_lane(dev) || !ring_early_on() {
+            eprintln!("note: no copy lane here, or the switch is off; nothing to test");
+            FORCE_RING_TRANSFER.store(0, Ordering::Relaxed);
+            return;
+        }
+        const LEN: u64 = 4 << 20;
+        let host = vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT;
+        let from = vk::BufferUsageFlags::TRANSFER_SRC;
+        let to = vk::BufferUsageFlags::TRANSFER_DST;
+        // The ring's bytes early, and those the hook copies over them.
+        let src = dev.buffer_copy_lane(LEN, from, host).unwrap();
+        let src2 = dev.buffer_copy_lane(LEN, from, host).unwrap();
+        let dst = dev
+            .buffer_copy_lane(LEN, from | to, vk::MemoryPropertyFlags::DEVICE_LOCAL)
+            .unwrap();
+        let back = || dev.buffer_copy_lane(LEN, to, host).unwrap();
+        let (back_g, back_c) = (back(), back());
+        let (sb, sb2, db) = (src.buffer, src2.buffer, dst.buffer);
+        let copies = move |src: vk::Buffer| RingCopies {
+            src,
+            dst: db,
+            regions: vec![vk::BufferCopy::default().size(LEN)],
+        };
+        // Whether the next release's hook copies, and what it was told.
+        let (hook_copies, told) = (
+            Arc::new(AtomicBool::new(false)),
+            Arc::new(AtomicU32::new(0)),
+        );
+        let hook: ReleaseHook = {
+            let (hook_copies, told) = (hook_copies.clone(), told.clone());
+            Box::new(move |_, _, p| {
+                told.store(1 + u32::from(p.skip_ring_sync), Ordering::SeqCst);
+                if hook_copies.swap(false, Ordering::SeqCst) {
+                    p.ring_copies = Some(copies(sb2));
+                }
+            })
+        };
+        let mr = rt::Rig::new(k, 63, rt::RING, false);
+        let mem = MemRelease::new(mr.engine.clone(), mr.staging.clone(), mr.pool.clone());
+        let r = rig_with(k, Some(mem), Some(hook));
+        let copy_to = |to: vk::Buffer| {
+            move |cb: vk::CommandBuffer| {
+                let region = [vk::BufferCopy::default().size(LEN)];
+                // SAFETY: recording; the test's buffers.
+                unsafe { d.cmd_copy_buffer(cb, db, to, &region) };
+                dev.host_read_barrier(cb);
+            }
+        };
+        let words = (LEN / 4) as usize;
+        for (round, early, late) in [
+            (1u32, true, false),
+            (2, true, false),
+            (3, false, true),
+            (4, true, true),
+            (5, true, false),
+        ] {
+            let salt = round.wrapping_mul(0x9E37_79B1);
+            for i in 0..words {
+                src.words()[i] = i as u32 ^ salt;
+                src2.words()[i] = i as u32 ^ !salt;
+            }
+            let ring_before = lock(&r.s.sh.st).ring_tx;
+            EARLY.with(|e| *e.borrow_mut() = early.then(|| RingEarly::Taken(Some(copies(sb)))));
+            hook_copies.store(late, Ordering::SeqCst);
+            // The list names a new page, so the memory half reads its bytes:
+            // there, the DMA must be on the card already, and end by itself.
+            mr.page_at(u64::from(round), round, round as u8);
+            let ended = Arc::new(AtomicU32::new(0));
+            {
+                let (sh, ended) = (r.s.sh.clone(), ended.clone());
+                mr.bytes.on_next_read(move || {
+                    let tl = sh.ring_tl.as_ref().unwrap_or(&sh.tl[2]);
+                    let limit = if early { 5 * SECOND } else { SECOND / 50 };
+                    let ran = tl.wait(&sh.dev, ring_before + 1, limit).unwrap();
+                    ended.store(1 + u32::from(ran), Ordering::SeqCst);
+                });
+            }
+            let gc = copy_to(back_g.buffer);
+            let mut lg = r.list(dev, vec![(None, vec![], &gc)]);
+            lg.named = vec![victory_mem::Range::new(mr.va(u64::from(round)), 64)];
+            let eg =
+                r.s.submit(dev, QueueKind::Graphics, vec![lg], round)
+                    .unwrap();
+            let ended = ended.load(Ordering::SeqCst);
+            assert_ne!(ended, 0, "round {round}: the memory half read the page");
+            if early || r.s.sh.ring_tl.is_some() {
+                assert_eq!(ended == 2, early, "round {round}: the DMA beside it");
+            }
+            assert_eq!(told.load(Ordering::SeqCst) == 2, early, "round {round}");
+            let cc = copy_to(back_c.buffer);
+            let lc = r.list_on(dev, QueueKind::Compute, vec![(None, vec![], &cc)]);
+            let ec =
+                r.s.submit(dev, QueueKind::Compute, vec![lc], round)
+                    .unwrap();
+            assert!(r.h.wait_epoch(eg, 5 * SECOND).unwrap());
+            assert!(r.h.wait_epoch(ec, 5 * SECOND).unwrap());
+            // The hook's bytes where it copied: its DMA was the later one.
+            let want = if late { !salt } else { salt };
+            for (name, b) in [("graphics", &back_g), ("compute", &back_c)] {
+                let bad = (0..words).find(|&i| b.words()[i] != i as u32 ^ want);
+                assert_eq!(bad, None, "round {round}: {name}");
+            }
+            let st = lock(&r.s.sh.st);
+            if r.s.sh.ring_tl.is_some() {
+                let n = u64::from(early) + u64::from(late);
+                assert_eq!(st.ring_tx, ring_before + n, "round {round}");
+            }
+            assert_eq!(st.ring_waited[0], st.ring_tx, "graphics waited on the last");
+            assert_eq!(st.ring_waited[1], st.ring_tx, "compute waited on the last");
+        }
+        FORCE_RING_TRANSFER.store(0, Ordering::Relaxed);
+        r.end(dev);
+        for b in [&src, &src2, &dst, &back_g, &back_c] {
             dev.free(b);
         }
         mr.finish();

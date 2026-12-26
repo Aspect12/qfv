@@ -237,6 +237,7 @@ fn text(a: &Snap, b: &Snap, pk: &Peaks, ms: f64, mem: [u64; 4], n: [u64; 4]) -> 
     // parts, sparse binds, the queue lock and call, pending waits.
     let phases = [
         ("mem_before", h(Host::MemBefore).2),
+        ("ring_early", h(Host::RingEarly).2),
         ("tex_hook", pk.hook[2] as f64 / 1e6),
         ("ring_ww", pk.hook[0] as f64 / 1e6),
         ("ring_sync", pk.hook[1] as f64 / 1e6),

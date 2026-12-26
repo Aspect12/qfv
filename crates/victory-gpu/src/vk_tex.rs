@@ -367,6 +367,8 @@ pub fn attach(backend: &'static victory_vk::backend::Backend) {
     // H24 Cut 1: each release's memory half starts the ring's write-watch
     // drain on `vk-ring-ww` (`vram_home::ring_ww_async`).
     victory_vk::submit::set_ring_prefetch_hook(crate::vram_home::ring_prefetch_kick);
+    // `VICTORY_VK_RING_EARLY`: and its DMA goes before the memory half.
+    victory_vk::submit::set_ring_early_hook(crate::vk_arenas::take_ring_early);
 }
 
 /// Registers [`attach`] with `on_vk_engine` once (the call-site functions

@@ -809,6 +809,33 @@ pub(crate) fn ring_prefetch_kick(k: RingPrefetch) {
 #[cfg(windows)]
 use victory_vk::submit::RingPrefetch;
 
+/// The longest the early ring sync waits for its drain (the drain itself is
+/// ~0.45 ms): past it the memory half goes first and the hook syncs, as
+/// without `VICTORY_VK_RING_EARLY`.
+#[cfg(windows)]
+const PREFETCH_SOON: std::time::Duration = std::time::Duration::from_micros(600);
+
+/// Whether the drain this release needs is done, now or within
+/// [`PREFETCH_SOON`] (true when it asked for none: the take drains itself).
+/// The need stays noted for the take.
+#[cfg(windows)]
+pub(crate) fn ring_prefetch_soon() -> bool {
+    let need = PREFETCH_NEED.load(Relaxed);
+    let t = std::time::Instant::now();
+    let mut g = prefetch_lock();
+    while g.done_seq < need {
+        let left = PREFETCH_SOON.saturating_sub(t.elapsed());
+        if left.is_zero() {
+            return false;
+        }
+        g = PREFETCH_CV
+            .wait_timeout(g, left)
+            .unwrap_or_else(|p| p.into_inner())
+            .0;
+    }
+    true
+}
+
 /// [`take_vk_ring_vram_dirty_spans_for`] for the release hook: waits (at most
 /// [`prefetch_wait`]) for a drain that covers this release's `need`, then
 /// takes the spans with no syscall of its own; with none asked (or the wait
@@ -1402,6 +1429,13 @@ mod tests {
         };
         let take = |prefetched: bool| -> BTreeSet<usize> {
             let spans = if prefetched {
+                // As the early sync asks (`VICTORY_VK_RING_EARLY`); the need
+                // stays for the take, whatever it says.
+                let need = PREFETCH_NEED.load(Relaxed);
+                if ring_prefetch_soon() {
+                    assert!(prefetch_lock().done_seq >= need);
+                }
+                assert_eq!(PREFETCH_NEED.load(Relaxed), need);
                 take_vk_ring_vram_dirty_spans_prefetched().0
             } else {
                 take_vk_ring_vram_dirty_spans()

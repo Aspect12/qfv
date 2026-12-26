@@ -132,6 +132,8 @@ pub enum Host {
     PresentGate,
     /// A release's host wait for a list still pending (`wait_pending`).
     WaitPending,
+    /// The ring DMA sent before the memory half (`submit::ring_early_on`).
+    RingEarly,
 }
 
 impl Host {
@@ -146,6 +148,7 @@ impl Host {
             Host::PresentKhr => "present_khr",
             Host::PresentGate => "present_gate",
             Host::WaitPending => "wait_pending",
+            Host::RingEarly => "ring_early",
         }
     }
 }
@@ -554,7 +557,7 @@ pub fn host(kind: Host, t0: Instant) {
 // ---- H35a: per-frame host totals for the slow-frame line ----------------------
 
 /// Every [`Host`] kind, in its `as usize` order.
-pub const HOSTS: [Host; 9] = [
+pub const HOSTS: [Host; 10] = [
     Host::Release,
     Host::MemBefore,
     Host::Hook,
@@ -564,6 +567,7 @@ pub const HOSTS: [Host; 9] = [
     Host::PresentKhr,
     Host::PresentGate,
     Host::WaitPending,
+    Host::RingEarly,
 ];
 
 /// Whether [`host`] keeps the per-frame totals (victory-gpu's slow-frame

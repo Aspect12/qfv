@@ -22,7 +22,10 @@ All notable changes to QFV are documented in this file.
 - **The rest of the release's helpers run above the game's job threads while a caller waits for them:** the hash, fill and copy pool (`VICTORY_VK_REL_CEILING`) and the descriptor sync's (`VICTORY_VK_SYNC_CEILING`). Hashes under 512 KiB stay on the submit thread (`VICTORY_VK_REL_PAR_MIN_KB`, `0` for no floor).
 - **No burst of page look-ups one frame in 16 (`VICTORY_MEM_DONE_STAGGER`):** each frame now re-checks a sixteenth of the named pages.
 - **Shorter guard re-arms:** re-armed hot runs are matched in one pass (`VICTORY_VK_UNKEPT_LINEAR`), and a release that backs new pages holds the protect locks for those pages only (`VICTORY_VK_ARM_SPLIT_BACKED`).
-- The slow-frame log line names the longest part of a release's memory work (`mem_top=`).
+- **The descriptor ring's copy goes to the card before a release's memory work (`VICTORY_VK_RING_EARLY`):** it used to wait behind it, up to 44 ms in a slow frame, although neither needs the other.
+- **New pages are write-guarded on a helper thread, 32 at a time (`VICTORY_VK_ARM_FRESH_ASYNC`):** a burst of 3,600 held the submit thread, and every game thread that mapped memory, for over 30 ms. Each page is copied once its own guard is set.
+- **A release of an earlier frame no longer makes every named page be looked up again:** the graphics and compute queues are often a frame apart, and the staggered re-check took that for a restart.
+- The slow-frame log line names the longest part of a release's memory work (`mem_top=`), with the part of `begin` that it was (`begin.take`, ...), the copies of new pages apart from the hash (`fill`), and the early ring copy (`ring_early`).
 - It also tells an acquire's and a present's wait for the swapchain's lock from the driver call (`acquire_ms=(lock=)`, `pres_lock_ms=`, `spare=`), and the ray-tracing line has the busiest frame's builds (`upkeep=`).
 - **Streamed texture levels no longer hold the graphics queue behind a copy-back (`VICTORY_VK_IMAGE_ITEM_GFX`):** their copies already ran on that queue, but waited for the last copy-back or sparse bind first, and everything after them waited too.
 
