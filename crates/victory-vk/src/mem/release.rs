@@ -61,9 +61,11 @@ use crate::device::{Buf, Device};
 use crate::error::{Error, Result};
 use crate::list::Recorded;
 use crate::mem::sparse::{BindWhat, FullWhy, SparsePool};
-use crate::mem::staging::{Direction, StagingRing, Ticket};
+use crate::mem::staging::{StagingRing, Ticket};
 use crate::submit::Retire;
 
+mod carve;
+pub(crate) mod hot_early;
 mod scan;
 mod shrink;
 mod slice;
@@ -1351,10 +1353,42 @@ static REL_SUB_MAX: [AtomicU64; 15] = [const { AtomicU64::new(0) }; 15];
 /// with the hash after them, they were `hash`.
 static REL_FILL_NS: AtomicU64 = AtomicU64::new(0);
 
+thread_local! {
+    /// The phases of the release under way, while the card timeline's window is
+    /// open ([`crate::list::card_gap::sub`]).
+    static REL_SUB_NOW: std::cell::Cell<[u64; 15]> = const { std::cell::Cell::new([0; 15]) };
+}
+
 /// Phase `i` took `ns`.
 fn rel_sub(i: usize, ns: u64) {
     REL_SUB_NS[i].fetch_add(ns, Ordering::Relaxed);
+    rel_sub_max(i, ns);
+}
+
+fn rel_sub_max(i: usize, ns: u64) {
     REL_SUB_MAX[i].fetch_max(ns, Ordering::Relaxed);
+    if crate::list::card_gap::stamping() {
+        REL_SUB_NOW.with(|c| {
+            let mut now = c.get();
+            now[i] += ns;
+            c.set(now);
+        });
+    }
+}
+
+/// Tells the card timeline this release's longest phase (`begin` by its part).
+fn note_longest_phase() {
+    if !crate::list::card_gap::stamping() {
+        return;
+    }
+    let (mut what, mut ns) = longest_phase(REL_SUB_NOW.with(|c| c.replace([0; 15])));
+    if what == "begin" {
+        let part = victory_mem::engine::last_begin_part();
+        if part.1 * 2 > ns {
+            (what, ns) = part;
+        }
+    }
+    crate::list::card_gap::sub::mem_part(what, ns);
 }
 
 /// The phase of the memory half with the longest single time since the last
@@ -2379,6 +2413,7 @@ fn epoch_text(e: Option<Option<GpuEpoch>>) -> String {
 struct Sink<'a> {
     dev: &'a Device,
     ring: &'a StagingRing,
+    carve: carve::Carve,
     copies: Vec<CopyOp>,
     tickets: Vec<Ticket>,
     overflow: Vec<Buf>,
@@ -2397,15 +2432,16 @@ impl Sink<'_> {
         if self.err.is_some() || len == 0 {
             return None;
         }
-        if let Ok(s) = self.ring.take(Direction::Up, len, ALIGN) {
-            self.tickets.push(s.ticket);
-            self.copies.push(CopyOp {
-                src: s.buffer,
-                src_offset: s.offset,
+        let took = self.carve.take(self.ring, len, budget, &mut self.tickets);
+        if let Some((ptr, src, src_offset)) = took {
+            let op = CopyOp {
+                src,
+                src_offset,
                 dst_offset: dst,
                 len,
-            });
-            return Some(s.ptr);
+            };
+            self.carve.push(&mut self.copies, op);
+            return Some(ptr);
         }
         let padded = len.next_multiple_of(ALIGN);
         let fits = matches!(self.spill, Some((i, used)) if used + padded <= self.overflow[i].size);
@@ -2524,7 +2560,7 @@ struct Flushed {
 pub type SendBind<'a> = &'a dyn Fn(crate::mem::sparse::BindCall) -> Result<()>;
 
 /// How [`MemRelease::before_opts`] goes about a release.
-#[derive(Clone, Copy, Default)]
+#[derive(Default)]
 pub struct BeforeOpts<'a> {
     /// Wave 50: skips re-hashing `carry.hot` on back-to-back batches in the
     /// same `pump_batches` call whose queue already flushed hot units.
@@ -2536,6 +2572,8 @@ pub struct BeforeOpts<'a> {
     pub defer_remap_flush: bool,
     /// [`bind_early_on`]: the binds go here as soon as they are known.
     pub early: Option<SendBind<'a>>,
+    /// The hot runs' hash, begun already ([`hot_early::start`]).
+    pub(crate) hot: Option<hot_early::HotTicket>,
 }
 
 /// `VICTORY_VK_BIND_EARLY` (on; `=0` / `off`): with a queue of their own
@@ -2832,6 +2870,7 @@ impl MemRelease {
             skip_hot,
             defer_remap_flush,
             early,
+            hot,
         } = opts;
         let _t = Meter(&BEFORE_NS, std::time::Instant::now());
         // Wave 28B (`victory_mem::w28b`), read once for this release.
@@ -2855,8 +2894,11 @@ impl MemRelease {
                 par_run(w28, threads.min(items).max(1), items, f)
             };
             let t = std::time::Instant::now();
+            // The wait for a hash made ahead is `begin.hot`'s too.
+            engine.set_hot_early(hot.and_then(hot_early::HotTicket::finish));
+            victory_mem::engine::note_begin_hot(t.elapsed().as_nanos() as u64);
             let plan = engine.begin_submission_opts(frame, &named, skip_hot, Some(&par));
-            REL_SUB_MAX[13].fetch_max(t.elapsed().as_nanos() as u64, Ordering::Relaxed);
+            rel_sub_max(13, t.elapsed().as_nanos() as u64);
             plan
         };
         // The budget's reclaim, before the binds are taken so its zero binds
@@ -3096,6 +3138,7 @@ impl MemRelease {
         let mut sink = Sink {
             dev,
             ring: &self.staging,
+            carve: carve::Carve::new(carve::on()),
             copies: Vec::new(),
             tickets: Vec::new(),
             overflow: Vec::new(),
@@ -3442,7 +3485,7 @@ impl MemRelease {
         );
         rel_sub(3, par_hash_ns);
         REL_FILL_NS.fetch_add(fill_ns, Ordering::Relaxed);
-        REL_SUB_MAX[14].fetch_max(fill_ns, Ordering::Relaxed);
+        rel_sub_max(14, fill_ns);
         rel_sub(4, judge_ns);
         rel_sub(5, copy_ns);
         victory_mem::w28b::add(w28, victory_mem::w28b::C_HASH_NS, par_hash_ns);
@@ -3586,6 +3629,7 @@ impl MemRelease {
         rel_sub(7, early_ns + t_post.elapsed().as_nanos() as u64);
         victory_mem::w28b::add(w28, victory_mem::w28b::C_RELEASES, 1);
         victory_mem::w28b::add_since(w28, victory_mem::w28b::C_BEFORE_NS, t_w28);
+        note_longest_phase();
 
         Ok(Prepared {
             base,

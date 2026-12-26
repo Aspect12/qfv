@@ -63,7 +63,7 @@ pub(crate) enum Phase {
     MapResplit,
     /// Inside `map_kernel`: each system call (`VirtualFree`,
     /// `MapViewOfFile3`, `VirtualAlloc` commit, `UnmapViewOfFile2`), and
-    /// commits left out (`VICTORY_MAP_CUTS=1`, no time).
+    /// commits left out (`VICTORY_MAP_CUTS`, no time).
     MapVirtualFree,
     MapView,
     MapCommit,

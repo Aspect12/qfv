@@ -66,6 +66,11 @@
 
 use std::sync::atomic::{AtomicU8, AtomicU64, Ordering::Relaxed};
 
+#[path = "hot_early.rs"]
+mod early;
+pub(super) use early::HotEarly;
+pub use early::HotHashes;
+
 use super::{Engine, SubmissionPlan, locked};
 use crate::guard::{GuardTable, PrehashedRun, Prejudged};
 use crate::log::{TEXTURE_GAP, union_ranges};
@@ -202,7 +207,7 @@ pub fn take_hot_prejudge_report() -> String {
          rearm={} rearm_streak={} rearmed={} rearm_capped={} \
          judge_ms={:.1} judge_wait_ms={:.1} judge_held_ms={:.1} pf={} \
          memo={} memo_hit={} memo_look={} memo_reset={} \
-         hash_setup_ms={:.1} hash_run_ms={:.1} hash_give_ms={:.1}]",
+         hash_setup_ms={:.1} hash_run_ms={:.1} hash_give_ms={:.1} {}]",
         u8::from(hot_prejudge_on()),
         c[KEPT],
         c[KEPT_UNITS],
@@ -231,6 +236,7 @@ pub fn take_hot_prejudge_report() -> String {
         m[4] as f64 / 1e6,
         m[5] as f64 / 1e6,
         m[6] as f64 / 1e6,
+        early::take_report(),
     )
 }
 
@@ -388,101 +394,22 @@ impl Engine {
         hot: Vec<PhysRange>,
         par: Option<ParRun<'_>>,
     ) -> (Vec<PhysRange>, Vec<PhysRange>, Vec<(TextureId, Range)>) {
-        let Some(bytes) = self.page_bytes.get() else {
+        if self.page_bytes.get().is_none() {
             return (hot, Vec::new(), Vec::new());
-        };
+        }
         let t = std::time::Instant::now();
-        let n = hot.len();
-        let par = par.filter(|_| {
-            n >= PAR_MIN
-                && hot_prejudge_par_on()
-                && hot.iter().map(|r| u64::from(r.len)).sum::<u64>() >= super::p99::par_min_bytes()
-        });
+        let early = self.take_hot_early(&hot);
         let mut ran_par = false;
         let (push, kept, changed, other) = PREJUDGE_SCRATCH.with(|cell| {
             let mut sc = cell.borrow_mut();
-            let PrejudgeScratch {
-                pages,
-                idx,
-                base,
-                ends,
-                pre,
-                verdicts,
-                ..
-            } = &mut *sc;
-            fill_page_index(&hot, pages, idx);
-            pre.clear();
-            pre.resize(n, None);
-            // H20: when the bytes were lent and when the hash ended (the
-            // hash time's setup, hashing and give-back parts).
-            let (mut t_in, mut t_out) = (t, t);
-            // No engine lock is held here, and `f` calls nothing of the engine
-            // (nor does the runner's work: it only reads the lent bytes).
-            bytes.with(pages, &mut |ptrs| {
-                t_in = std::time::Instant::now();
-                // As addresses, so the runner's threads can read them; every
-                // share returns before the runner does, inside this call.
-                base.clear();
-                base.extend(ptrs.iter().map(|p| p.map_or(0, |nn| nn.as_ptr() as usize)));
-                match par {
-                    Some(run) => {
-                        ran_par = true;
-                        // Shares cut by bytes (a run is 4 to 64 KiB).
-                        ends.clear();
-                        let mut acc = 0u64;
-                        ends.extend(hot.iter().map(|r| {
-                            acc += u64::from(r.len);
-                            acc
-                        }));
-                        let total = acc;
-                        let out = pre.as_mut_ptr() as usize;
-                        let (hot, idx, base, ends) = (&hot[..], &idx[..], &base[..], &ends[..]);
-                        run(n, &|share, shares| {
-                            // Every slot of `0..n` is in exactly one share: the
-                            // first starts at 0, the last ends at `n`, and the
-                            // cuts only go up.
-                            let cut = |s: usize| -> usize {
-                                if s == 0 {
-                                    0
-                                } else if s >= shares {
-                                    n
-                                } else {
-                                    let want = total * s as u64 / shares as u64;
-                                    ends.partition_point(|&e| e <= want)
-                                }
-                            };
-                            let (lo, hi) = (cut(share), cut(share + 1));
-                            if lo >= hi {
-                                return;
-                            }
-                            // SAFETY: `pre` outlives the runner's call (it waits
-                            // for every share), and the shares' slices are
-                            // disjoint (above).
-                            let slots = unsafe {
-                                std::slice::from_raw_parts_mut(
-                                    (out as *mut Option<PrehashedRun>).add(lo),
-                                    hi - lo,
-                                )
-                            };
-                            // SAFETY: `PageBytes::with` lends `PAGE` bytes at
-                            // every nonzero `base[k]` for this call, and the
-                            // runner returns inside it.
-                            unsafe { hash_runs(hot, idx, base, lo, slots) };
-                        });
-                    }
-                    // SAFETY: as above, on this thread.
-                    None => unsafe { hash_runs(&hot, idx, base, 0, pre) },
+            match early {
+                Some(h) => {
+                    sc.pre = h.pre;
+                    ran_par = h.par;
                 }
-                t_out = std::time::Instant::now();
-            });
-            let t_end = std::time::Instant::now();
-            let hash_ns = (t_end - t).as_nanos() as u64;
-            C[HASH_NS].fetch_add(hash_ns, Relaxed);
-            if t_in > t {
-                M[4].fetch_add((t_in - t).as_nanos() as u64, Relaxed);
-                M[5].fetch_add((t_out - t_in).as_nanos() as u64, Relaxed);
-                M[6].fetch_add((t_end - t_out).as_nanos() as u64, Relaxed);
+                None => ran_par = self.hash_hot(&hot, par, &mut sc),
             }
+            let PrejudgeScratch { pre, verdicts, .. } = &mut *sc;
             let t_judge = std::time::Instant::now();
             self.guards.prejudge_hot_into(pre, verdicts);
             M[3].fetch_add(t_judge.elapsed().as_nanos() as u64, Relaxed);
@@ -518,6 +445,111 @@ impl Engine {
         C[OTHER].fetch_add(other, Relaxed);
         C[NS].fetch_add(t.elapsed().as_nanos() as u64, Relaxed);
         (push, kept, textures)
+    }
+
+    /// Hashes the hot runs `hot` into `sc.pre`, on `par` if they are worth it
+    /// (whether they were). No engine lock is held.
+    fn hash_hot(
+        &self,
+        hot: &[PhysRange],
+        par: Option<ParRun<'_>>,
+        sc: &mut PrejudgeScratch,
+    ) -> bool {
+        let t = std::time::Instant::now();
+        let n = hot.len();
+        let par = par.filter(|_| {
+            n >= PAR_MIN
+                && hot_prejudge_par_on()
+                && hot.iter().map(|r| u64::from(r.len)).sum::<u64>() >= super::p99::par_min_bytes()
+        });
+        let mut ran_par = false;
+        let PrejudgeScratch {
+            pages,
+            idx,
+            base,
+            ends,
+            pre,
+            ..
+        } = sc;
+        let Some(bytes) = self.page_bytes.get() else {
+            pre.clear();
+            pre.resize(n, None);
+            return false;
+        };
+        fill_page_index(hot, pages, idx);
+        pre.clear();
+        pre.resize(hot.len(), None);
+        // H20: when the bytes were lent and when the hash ended (the
+        // hash time's setup, hashing and give-back parts).
+        let (mut t_in, mut t_out) = (t, t);
+        // No engine lock is held here, and `f` calls nothing of the engine
+        // (nor does the runner's work: it only reads the lent bytes).
+        bytes.with(pages, &mut |ptrs| {
+            t_in = std::time::Instant::now();
+            // As addresses, so the runner's threads can read them; every
+            // share returns before the runner does, inside this call.
+            base.clear();
+            base.extend(ptrs.iter().map(|p| p.map_or(0, |nn| nn.as_ptr() as usize)));
+            match par {
+                Some(run) => {
+                    ran_par = true;
+                    // Shares cut by bytes (a run is 4 to 64 KiB).
+                    ends.clear();
+                    let mut acc = 0u64;
+                    ends.extend(hot.iter().map(|r| {
+                        acc += u64::from(r.len);
+                        acc
+                    }));
+                    let total = acc;
+                    let out = pre.as_mut_ptr() as usize;
+                    let (idx, base, ends) = (&idx[..], &base[..], &ends[..]);
+                    run(n, &|share, shares| {
+                        // Every slot of `0..n` is in exactly one share: the
+                        // first starts at 0, the last ends at `n`, and the
+                        // cuts only go up.
+                        let cut = |s: usize| -> usize {
+                            if s == 0 {
+                                0
+                            } else if s >= shares {
+                                n
+                            } else {
+                                let want = total * s as u64 / shares as u64;
+                                ends.partition_point(|&e| e <= want)
+                            }
+                        };
+                        let (lo, hi) = (cut(share), cut(share + 1));
+                        if lo >= hi {
+                            return;
+                        }
+                        // SAFETY: `pre` outlives the runner's call (it waits
+                        // for every share), and the shares' slices are
+                        // disjoint (above).
+                        let slots = unsafe {
+                            std::slice::from_raw_parts_mut(
+                                (out as *mut Option<PrehashedRun>).add(lo),
+                                hi - lo,
+                            )
+                        };
+                        // SAFETY: `PageBytes::with` lends `PAGE` bytes at
+                        // every nonzero `base[k]` for this call, and the
+                        // runner returns inside it.
+                        unsafe { hash_runs(hot, idx, base, lo, slots) };
+                    });
+                }
+                // SAFETY: as above, on this thread.
+                None => unsafe { hash_runs(hot, idx, base, 0, pre) },
+            }
+            t_out = std::time::Instant::now();
+        });
+        let t_end = std::time::Instant::now();
+        let hash_ns = (t_end - t).as_nanos() as u64;
+        C[HASH_NS].fetch_add(hash_ns, Relaxed);
+        if t_in > t {
+            M[4].fetch_add((t_in - t).as_nanos() as u64, Relaxed);
+            M[5].fetch_add((t_out - t_in).as_nanos() as u64, Relaxed);
+            M[6].fetch_add((t_end - t_out).as_nanos() as u64, Relaxed);
+        }
+        ran_par
     }
 
     /// The kept runs by page: sorted (by page and offset) and the `(lo,
@@ -957,6 +989,8 @@ mod tests {
         prejudge: bool,
         /// W42-1: the pre-judge hashes on [`scoped_runner`].
         par: bool,
+        /// The hot runs are hashed before the release begins (`early`).
+        early: bool,
         /// Units the release found changed and uploaded, per submission.
         uploaded: Vec<(PhysPage, u16)>,
         /// Kept runs the last arm sent back into the pushes.
@@ -994,6 +1028,7 @@ mod tests {
                 card: HashMap::new(),
                 prejudge,
                 par: false,
+                early: false,
                 uploaded: Vec::new(),
                 unkept: 0,
             }
@@ -1016,6 +1051,11 @@ mod tests {
         fn release(&mut self, frame: u32) -> SubmissionPlan {
             let all = [Range::new(BASE, u64::from(PAGES) * PAGE)];
             let par: Option<ParRun<'_>> = if self.par { Some(&scoped_runner) } else { None };
+            if self.early {
+                let hot = self.e.hot_early_runs();
+                let hot = hot.map(|runs| self.e.hash_hot_early(runs, par));
+                self.e.set_hot_early(hot);
+            }
             let mut plan = self
                 .e
                 .begin_submission_par(frame, &all, false, self.prejudge, par);
@@ -1329,8 +1369,18 @@ mod tests {
     /// guard state, carried hot runs and counters.
     #[test]
     fn hot_prejudge_par_hash_is_the_serial_one_exactly() {
+        as_the_serial_hash(false);
+    }
+
+    /// The same with the hash made before `begin_submission`.
+    #[test]
+    fn p99_an_early_hash_is_the_serial_one_exactly() {
+        as_the_serial_hash(true);
+    }
+
+    fn as_the_serial_hash(ahead: bool) {
         let (mut a, mut b) = (Side::new(true), Side::new(true));
-        b.par = true;
+        (b.par, b.early) = (true, ahead);
         for s in [&a, &b] {
             s.e.textures
                 .watch(TextureId(7), Range::new(BASE + PAGE + 0x2000, PAGE));
@@ -1394,6 +1444,7 @@ mod tests {
             RUNNER_CALLS.load(Relaxed) > calls,
             "the runner was lent and used"
         );
+        assert!(!ahead || super::early::USED[0].load(Relaxed) > 100, "used");
         assert!(kept > 1000 && pushed > 100, "kept {kept}, pushed {pushed}");
     }
 

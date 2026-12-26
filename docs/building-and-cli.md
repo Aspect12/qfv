@@ -114,6 +114,11 @@ Common switches:
 | `VICTORY_VK_SPARSE_REMAP_EXACT_WAIT=0` | A page that the title replaced waits for every view and descriptor that covers it, not only for work that names it |
 | `VICTORY_VK_BIND_EARLY=0` | Send a release's sparse binds after its hashes and copies, not before |
 | `VICTORY_VK_SPARSE_SPARES=<blocks>` | Blocks of the sparse pool made ahead of need on a thread of their own (4; none from 85 % of the budget); `0`: each in the release that needs it |
+| `VICTORY_VK_ARM_HELP=0` | Only the `vk-arm` helper sets a release's write guards; the submit thread and the copy pool wait for it |
+| `VICTORY_VK_STAGE_CARVE=0` | A staging piece of its own for each run of bytes a release uploads |
+| `VICTORY_VK_STAGING_SPARE=0` | Make a staging slab only when an upload finds the others full |
+| `VICTORY_VK_HOT_EARLY=0` | Hash the often-written pages after the ring's copy is sent, not beside it |
+| `VICTORY_MAP_CUTS=0` | Commit the pages of every new view of game memory, committed already or not |
 | `VICTORY_VK_SPARSE_COMPACT=0` | Do not move live pages out of thin blocks of the sparse pool when the card is nearly full |
 | `VICTORY_VK_MID_VRAM=0` | Give a 16 GB card the buffer sizes of a larger one (`VICTORY_VK_ALIAS_HDR_ZERO_CLEAR` then is off too) |
 | `VICTORY_VK_ALIAS_HDR_ZERO_CLEAR=0` | Keep the float HDR render targets off the shared target memory on cards of up to 17 GiB |

@@ -118,9 +118,9 @@ pub use ds_overwrite::{
 };
 pub use gpu_read::ClassCCounters;
 pub use hot_prejudge::{
-    PAR_MIN, ParRun, hot_fx_memo_on, hot_prejudge_lean_on, hot_prejudge_on, hot_prejudge_par_on,
-    set_hot_fx_memo, set_hot_prejudge, set_hot_prejudge_lean, set_hot_prejudge_par,
-    take_hot_prejudge_report,
+    HotHashes, PAR_MIN, ParRun, hot_fx_memo_on, hot_prejudge_lean_on, hot_prejudge_on,
+    hot_prejudge_par_on, set_hot_fx_memo, set_hot_prejudge, set_hot_prejudge_lean,
+    set_hot_prejudge_par, take_hot_prejudge_report,
 };
 use std::sync::OnceLock;
 use std::sync::atomic::AtomicU64 as StdAtomicU64;
@@ -868,6 +868,8 @@ pub struct Engine {
     /// H20 (`VICTORY_VK_HOT_FX_MEMO`): the hot pre-judge's kept pages'
     /// aliases (`engine/hot_prejudge.rs`).
     hot_fx_memo: Mutex<crate::page::AliasMemo>,
+    /// The hot runs' hashes made ahead of the next `begin_submission`.
+    hot_early: hot_prejudge::HotEarly,
     /// The final class's verifier (`VICTORY_VK_FINAL_CHECK`;
     /// `final_class.rs`): each final unit's hash when it became final.
     final_check: Mutex<crate::final_class::FinalCheck>,
@@ -935,6 +937,25 @@ pub fn take_begin_sub_max() -> (&'static str, u64) {
     let ns: [u64; 6] = std::array::from_fn(|i| BEGIN_SUB_MAX[i].swap(0, Ordering::Relaxed));
     let i = (0..ns.len()).max_by_key(|&i| ns[i]).unwrap_or(0);
     (BEGIN_SUB_NAMES[i], ns[i])
+}
+
+thread_local! {
+    /// The parts of this thread's last `begin_submission`.
+    static BEGIN_SUB_LAST: Cell<[u64; 6]> = const { Cell::new([0; 6]) };
+}
+
+/// The longest part of the calling thread's last `begin_submission`, and its
+/// time (ns).
+pub fn last_begin_part() -> (&'static str, u64) {
+    let ns = BEGIN_SUB_LAST.get();
+    let i = (0..ns.len()).max_by_key(|&i| ns[i]).unwrap_or(0);
+    (BEGIN_SUB_NAMES[i], ns[i])
+}
+
+/// The release waited `ns` for the hot runs' hash before `begin_submission`:
+/// counted as `begin.hot`.
+pub fn note_begin_hot(ns: u64) {
+    BEGIN_SUB_MAX[1].fetch_max(ns, Ordering::Relaxed);
 }
 
 /// Takes and zeroes the `begin_submission` sub-phase ns totals:
@@ -1179,6 +1200,7 @@ impl Engine {
             claim_unbacked: AtomicU64::new(0),
             hot_fetch: Mutex::new(Default::default()),
             hot_fx_memo: Mutex::new(Default::default()),
+            hot_early: Mutex::new(None),
             final_check: Mutex::new(Default::default()),
             final_violations: Mutex::new(Vec::new()),
             final_by_source: Default::default(),
@@ -1861,10 +1883,9 @@ impl Engine {
             self.drop_kept(&mut hot_kept, |p| gave.contains(&p));
         }
         let t_parked = t4.elapsed().as_nanos() as u64;
-        for (max, ns) in BEGIN_SUB_MAX
-            .iter()
-            .zip([t_name, t_hot, t_drain, t_plan, t_take, t_parked])
-        {
+        let parts = [t_name, t_hot, t_drain, t_plan, t_take, t_parked];
+        BEGIN_SUB_LAST.set(parts);
+        for (max, ns) in BEGIN_SUB_MAX.iter().zip(parts) {
             max.fetch_max(ns, Ordering::Relaxed);
         }
         BEGIN_SUB_NS[0].fetch_add(t_name, Ordering::Relaxed);
@@ -2230,17 +2251,7 @@ impl Engine {
         step(0);
         let (mut done, mut n_ops) = (0, 0);
         for some in ops.fresh.chunks(p99::ARM_CHUNK) {
-            let held = self.lock_protect_pages(some);
-            // A section dropped since has no backing any more, and its guards
-            // are forgotten under these shards: either before now (its pages
-            // are left out here) or after.
-            let mut live: Vec<PhysPage> = some.to_vec();
-            let mut backed = self.pages.backed_pages(some).into_iter();
-            live.retain(|_| backed.next() == Some(true));
-            let now = self.guards.arm_fresh(&live);
-            protector.protect_as(Vp::Arm, &now);
-            drop(held);
-            n_ops += now.len() as u64;
+            n_ops += self.arm_fresh_some(protector.as_ref(), some);
             done += some.len();
             step(done);
         }
@@ -2258,6 +2269,58 @@ impl Engine {
             crate::w28b::C_ARM_OS,
             os_protects_now().saturating_sub(os0),
         );
+    }
+
+    /// The guards and protects of the newly backed pages `some`, under their
+    /// own shards. How many ops that was.
+    fn arm_fresh_some(&self, protector: &dyn Protector, some: &[PhysPage]) -> u64 {
+        let held = self.lock_protect_pages(some);
+        // A section dropped since has no backing any more, and its guards
+        // are forgotten under these shards: either before now (its pages
+        // are left out here) or after.
+        let mut live: Vec<PhysPage> = some.to_vec();
+        let mut backed = self.pages.backed_pages(some).into_iter();
+        live.retain(|_| backed.next() == Some(true));
+        let now = self.guards.arm_fresh(&live);
+        protector.protect_as(Vp::Arm, &now);
+        drop(held);
+        now.len() as u64
+    }
+
+    /// A part of [`arm_protect`](Engine::arm_protect): the re-arms `rearm` of
+    /// [`ArmOps::ops`], then the pages `fresh` of [`ArmOps::fresh`]. Any
+    /// thread, and several parts at once: every op of an arm write-guards, a
+    /// page is in one of them, and each part holds only its own pages' shards.
+    pub fn arm_protect_part(
+        &self,
+        ops: &ArmOps,
+        rearm: std::ops::Range<usize>,
+        fresh: std::ops::Range<usize>,
+    ) {
+        let Some(protector) = self.protector.get() else {
+            return;
+        };
+        let t = std::time::Instant::now();
+        let os0 = os_protects_now();
+        if !rearm.is_empty() {
+            protector.protect_as(Vp::Arm, &ops.ops[rearm]);
+        }
+        let n_ops = if fresh.is_empty() {
+            0
+        } else {
+            self.arm_fresh_some(protector.as_ref(), &ops.fresh[fresh])
+        };
+        let ns = t.elapsed().as_nanos() as u64;
+        {
+            use crate::w23b::{A_OPS, A_VP_NS, ARM, add, side};
+            let k = &ARM[side(crate::w23b::on())];
+            add(k, A_VP_NS, ns);
+            add(k, A_OPS, n_ops);
+        }
+        use crate::w28b::{C_ARM_OPS, C_ARM_OS, C_ARM_VP_NS, add};
+        add(ops.on, C_ARM_OPS, n_ops);
+        add(ops.on, C_ARM_VP_NS, ns);
+        add(ops.on, C_ARM_OS, os_protects_now().saturating_sub(os0));
     }
 
     /// The final class's verifier (`VICTORY_VK_FINAL_CHECK=1`; the backend

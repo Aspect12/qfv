@@ -322,6 +322,7 @@ fn dump_timeline(b: &mut Books, d: &ash::Device) {
         );
     }
     let ticks = |t: Instant| calib.map(|c| card_gap::to_ticks(c, period, t));
+    let subs = taken.as_ref().map_or(Vec::new(), |t| sub_ticks(t, period));
     let window = taken
         .as_ref()
         .and_then(|t| Some((ticks(t.open?)?, ticks(t.close?)?)));
@@ -450,6 +451,25 @@ fn dump_timeline(b: &mut Books, d: &ash::Device) {
         "vk card timeline: end"
     );
     card_gap::summary(&items, &host, period, &notes);
+    let window = window.unwrap_or((t0, last_end));
+    card_gap::sub::report(&items, &subs, window, t0, period, dump_path().is_none());
+}
+
+/// What the submit thread did at each moment, in card ticks (nothing without a
+/// calibration).
+fn sub_ticks(t: &card_gap::Taken, period_ns: f64) -> Vec<card_gap::sub::SubSpan<u64>> {
+    let Some(c) = t.calib else {
+        return Vec::new();
+    };
+    let ticks = |i: Instant| card_gap::to_ticks(c, period_ns, i);
+    let spans = t.subs.iter().map(|s| card_gap::sub::SubSpan {
+        state: s.state,
+        what: s.what,
+        what_ns: s.what_ns,
+        from: ticks(s.from),
+        to: ticks(s.to),
+    });
+    card_gap::sub::flat(spans.collect())
 }
 
 /// One step of the window ([`Mode::Steps`] with [`dump_path`]).
@@ -470,7 +490,8 @@ struct Step {
 /// The window's steps as text, a record a line, times in card ticks:
 /// `P` ns a tick; `C` a calibration (`open` / `close`: ticks, ns since the
 /// Unix epoch); `W` the window's bounds (ns since the epoch); `N` a label's
-/// name; `X` a span outside the lists (kind, queue, start, end); `S` a step
+/// name; `X` a span outside the lists (kind, queue, start, end); `H` a state of
+/// the submit thread (its name, start, end; `card_gap::sub`); `S` a step
 /// (queue, command buffer, start, end, the mark that began it, then
 /// `label:calls:groups` for what it ran). Names are the title's: the file
 /// stays on this PC.
@@ -500,6 +521,9 @@ fn write_steps(
         }
         for s in &t.spans {
             writeln!(w, "X {} {} {} {}", s.kind.name(), s.q, s.start, s.end)?;
+        }
+        for s in sub_ticks(t, period_ns) {
+            writeln!(w, "H {} {} {}", s.label(), s.from, s.to)?;
         }
     }
     let mut used: Vec<u64> = notes.iter().map(|n| n.label).collect();

@@ -10,54 +10,42 @@
 //! with the inline arm. A ticket that is dropped waits too.
 //!
 //! A release that newly backs pages leaves those to the helper too
-//! (`VICTORY_VK_ARM_FRESH_ASYNC`, [`Engine::arm_split_fresh`]). The helper does
-//! the re-arms first, then the new pages in order, and the release waits for
+//! (`VICTORY_VK_ARM_FRESH_ASYNC`, [`Engine::arm_split_fresh`]), and waits for
 //! what it reads next only: the re-arms before it hashes the pushes
 //! ([`ArmTicket::wait_pushes`]), each new page before it copies that page
 //! ([`ArmTicket::wait_fresh`]).
+//!
+//! **A wait does the work** (`VICTORY_VK_ARM_HELP`, [`super::arm_work`]). The
+//! helper is one thread, at the title's own priority until it runs. On a busy
+//! PC the release slept until the helper got a processor, for a protect of a
+//! few microseconds, and the pool's threads copied the new pages at the pace
+//! of the helper's guards (~8 us a page). Now whoever needs a protect that
+//! nobody has begun does it, and an arm of [`INLINE_OPS`] or fewer never goes
+//! to the helper.
 //!
 //! One helper, FIFO: a second release (another queue's) queues behind the
 //! first. If the helper can't be started, the protect runs inline.
 
 use std::collections::VecDeque;
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock, PoisonError};
+use std::sync::{Arc, Condvar, Mutex, OnceLock, PoisonError};
 
-use victory_mem::engine::ArmOps;
+use super::arm_work::ArmWork;
+use victory_mem::engine::p99;
 use victory_mem::{Engine, PhysPage};
 
-struct Job {
-    engine: Arc<Engine>,
-    ops: ArmOps,
-    steps: Arc<Steps>,
+/// An arm of so few re-arms is done at once: waking the helper costs as much.
+const INLINE_OPS: usize = 2;
+
+enum Job {
+    Arm(Arc<ArmWork>),
+    /// Other work of the release's (`release::hot_early`).
+    Run(Box<dyn FnOnce() + Send>),
 }
 
-/// How far a job is: 0 not begun, `1 + k` once the re-arms and the first `k`
-/// new pages are done, `usize::MAX` once it is over.
-#[derive(Default)]
-struct Steps(AtomicUsize);
-
-#[derive(Default)]
-struct State {
-    jobs: VecDeque<Job>,
-    /// Jobs queued so far (a job's number is this after its push).
-    queued: u64,
-    /// A job panicked on the helper (its waiter panics too).
-    panicked: bool,
-}
-
+/// The jobs to do, and where the helper waits for one.
 struct Helper {
-    state: Mutex<State>,
-    /// The helper waits here for a job.
+    jobs: Mutex<VecDeque<Job>>,
     work: Condvar,
-    /// Waiters wait here for `done`.
-    finished: Condvar,
-    /// Jobs finished so far (in order).
-    done: AtomicU64,
-}
-
-fn lock(h: &Helper) -> MutexGuard<'_, State> {
-    h.state.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
 /// The helper, started on first use; `None` if its thread could not start.
@@ -65,10 +53,8 @@ fn helper() -> Option<&'static Helper> {
     static H: OnceLock<Option<&'static Helper>> = OnceLock::new();
     *H.get_or_init(|| {
         let h: &'static Helper = Box::leak(Box::new(Helper {
-            state: Mutex::new(State::default()),
+            jobs: Mutex::default(),
             work: Condvar::new(),
-            finished: Condvar::new(),
-            done: AtomicU64::new(0),
         }));
         std::thread::Builder::new()
             .name("vk-arm".into())
@@ -86,45 +72,52 @@ fn run(h: &'static Helper) {
         // The release waits for the protect, which holds the views' stripes.
         crate::feed_prio::apply_shared(2);
         let job = {
-            let mut s = lock(h);
+            let mut jobs = h.jobs.lock().unwrap_or_else(PoisonError::into_inner);
             loop {
-                if let Some(j) = s.jobs.pop_front() {
+                if let Some(j) = jobs.pop_front() {
                     break j;
                 }
-                s = h.work.wait(s).unwrap_or_else(PoisonError::into_inner);
+                jobs = h.work.wait(jobs).unwrap_or_else(PoisonError::into_inner);
             }
         };
-        let ok = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            job.engine.arm_protect_steps(&job.ops, &mut |k| {
-                job.steps.0.store(1 + k, Ordering::Release);
-                // The lock: a waiter that saw the old step is asleep by then.
-                drop(lock(h));
-                h.finished.notify_all();
-            });
-        }))
-        .is_ok();
-        let steps = job.steps.clone();
-        drop(job);
-        let mut s = lock(h);
-        if !ok {
-            s.panicked = true;
+        match job {
+            // (A protect that panics is the waiter's panic: `ArmWork::need`.)
+            Job::Arm(w) => {
+                let run = || std::panic::AssertUnwindSafe(|| w.run_all());
+                while std::panic::catch_unwind(run()).is_err() {}
+            }
+            Job::Run(f) => {
+                let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(f));
+            }
         }
-        steps.0.store(usize::MAX, Ordering::Release);
-        h.done.fetch_add(1, Ordering::Release);
-        drop(s);
-        h.finished.notify_all();
     }
 }
 
-/// A protect under way on the helper (or done inline). Wait before reading
-/// any byte of the submission.
+fn push(h: &Helper, job: Job) {
+    h.jobs
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .push_back(job);
+    h.work.notify_one();
+}
+
+fn post(h: &Helper, work: &Arc<ArmWork>) {
+    push(h, Job::Arm(work.clone()));
+}
+
+/// `f` on the helper, behind what it has to do. `false` (not run) without one.
+pub(super) fn post_run(f: Box<dyn FnOnce() + Send>) -> bool {
+    helper().map(|h| push(h, Job::Run(f))).is_some()
+}
+
+/// A protect under way (or done inline). Wait before reading any byte of the
+/// submission.
 pub(crate) struct ArmTicket {
-    /// The job's number on the helper (0: nothing to wait for).
-    n: u64,
+    /// `None`: nothing to wait for.
+    work: Option<Arc<ArmWork>>,
     /// Its counters' side.
     on: bool,
-    steps: Arc<Steps>,
-    /// The new pages, each with its place in the helper's order.
+    /// The new pages, each with its place in [`ArmWork::fresh`].
     fresh: victory_mem::fxhash::FxHashMap<PhysPage, usize>,
 }
 
@@ -132,91 +125,58 @@ impl ArmTicket {
     /// Nothing under way.
     fn done(on: bool) -> ArmTicket {
         ArmTicket {
-            n: 0,
+            work: None,
             on,
-            steps: Arc::default(),
             fresh: Default::default(),
         }
     }
 
-    /// Waits until the job's step is `at` or later.
-    fn wait_step(&self, at: usize) {
-        if self.n == 0 || self.steps.0.load(Ordering::Acquire) >= at {
-            return;
-        }
-        let Some(h) = helper() else {
-            return;
-        };
-        let mut spins = 0u32;
-        while spins < 2000 {
-            if self.steps.0.load(Ordering::Acquire) >= at {
-                return;
-            }
-            std::hint::spin_loop();
-            spins += 1;
-        }
-        let mut s = lock(h);
-        while self.steps.0.load(Ordering::Acquire) < at {
-            s = h.finished.wait(s).unwrap_or_else(PoisonError::into_inner);
+    fn of(work: Arc<ArmWork>, on: bool) -> ArmTicket {
+        let fresh = work.fresh().iter().copied().zip(0..).collect();
+        ArmTicket {
+            work: Some(work),
+            on,
+            fresh,
         }
     }
 
     /// Waits until the bytes of the pushed `pages` may be read: for the
     /// re-arms, and for any of them that is newly backed.
     pub(crate) fn wait_pushes(&self, pages: impl Iterator<Item = PhysPage>) {
-        if self.n == 0 {
+        let Some(work) = &self.work else {
             return;
-        }
-        let t = std::time::Instant::now();
-        let at = if self.fresh.is_empty() {
-            1
-        } else {
-            1 + pages
-                .filter_map(|p| self.fresh.get(&p))
-                .map(|&k| k + 1)
-                .max()
-                .unwrap_or(0)
         };
-        self.wait_step(at);
+        let t = std::time::Instant::now();
+        work.rearm_parts().for_each(|i| work.need(i));
+        if !self.fresh.is_empty() {
+            for p in pages {
+                if let Some(&k) = self.fresh.get(&p) {
+                    work.need(work.part_of(k));
+                }
+            }
+        }
         victory_mem::w28b::add_since(self.on, victory_mem::w28b::C_ARM_WAIT_NS, t);
     }
 
     /// Waits until the bytes of the newly backed `page` may be read (any
-    /// thread; a page that is not this job's: for the whole job).
+    /// thread; a page that is not this arm's: for all of it).
     pub(crate) fn wait_fresh(&self, page: PhysPage) {
-        if self.n != 0 {
-            self.wait_step(self.fresh.get(&page).map_or(usize::MAX, |&k| k + 2));
+        let Some(work) = &self.work else {
+            return;
+        };
+        match self.fresh.get(&page) {
+            Some(&k) => work.need(work.part_of(k)),
+            None => work.all_parts().for_each(|i| work.need(i)),
         }
     }
 
-    /// Waits for the protect (once; later calls return at once).
+    /// Waits for the whole arm (once; later calls return at once).
     pub(crate) fn wait(&mut self) {
-        let n = std::mem::take(&mut self.n);
-        if n == 0 {
-            return;
-        }
-        let Some(h) = helper() else {
+        let Some(work) = self.work.take() else {
             return;
         };
-        if h.done.load(Ordering::Acquire) >= n {
-            return;
-        }
         let t = std::time::Instant::now();
-        // A short spin: the protect is often a few microseconds from done.
-        let mut spins = 0u32;
-        while h.done.load(Ordering::Acquire) < n && spins < 2000 {
-            std::hint::spin_loop();
-            spins += 1;
-        }
-        if h.done.load(Ordering::Acquire) < n {
-            let mut s = lock(h);
-            while h.done.load(Ordering::Acquire) < n {
-                s = h.finished.wait(s).unwrap_or_else(PoisonError::into_inner);
-            }
-            let panicked = s.panicked;
-            drop(s);
-            assert!(!panicked, "vk-arm: a release's protect panicked");
-        }
+        work.all_parts().for_each(|i| work.need(i));
         victory_mem::w28b::add_since(self.on, victory_mem::w28b::C_ARM_WAIT_NS, t);
     }
 }
@@ -225,15 +185,8 @@ impl Drop for ArmTicket {
     fn drop(&mut self) {
         if !std::thread::panicking() {
             self.wait();
-        } else if self.n != 0 {
-            // Unwinding already: still never leave a protect running past
-            // the release, but don't panic again.
-            if let Some(h) = helper() {
-                let mut s = lock(h);
-                while h.done.load(Ordering::Acquire) < self.n {
-                    s = h.finished.wait(s).unwrap_or_else(PoisonError::into_inner);
-                }
-            }
+        } else if let Some(work) = self.work.take() {
+            work.abandon();
         }
     }
 }
@@ -253,45 +206,39 @@ pub(crate) fn arm(engine: &Arc<Engine>, plan: &victory_mem::SubmissionPlan, on: 
             .or_else(|| engine.arm_split_fresh(plan, on))
             .or_else(|| engine.arm_split_backed(plan, on))
     {
+        let help = p99::arm_help_on();
         if ops.is_empty() {
             // Nothing to wait for: the protector's (empty) call inline, as
             // `arm` makes it.
             engine.arm_protect(&ops);
             return ArmTicket::done(on);
         }
-        let Some(h) = helper() else {
+        let few = help && ops.fresh().is_empty() && ops.ops().len() <= INLINE_OPS;
+        let Some(h) = (if few { None } else { helper() }) else {
             victory_mem::w28b::add(on, victory_mem::w28b::C_ARM_INLINE, 1);
             engine.arm_protect(&ops);
             return ArmTicket::done(on);
         };
         victory_mem::w28b::add(on, victory_mem::w28b::C_ARM_ASYNC, 1);
-        let steps = Arc::<Steps>::default();
-        let fresh = ops.fresh().iter().copied().zip(0..).collect();
-        let n = {
-            let mut s = lock(h);
-            s.jobs.push_back(Job {
-                engine: engine.clone(),
-                ops,
-                steps: steps.clone(),
-            });
-            s.queued += 1;
-            s.queued
-        };
-        h.work.notify_one();
-        return ArmTicket {
-            n,
-            on,
-            steps,
-            fresh,
-        };
+        let work = Arc::new(ArmWork::new(engine.clone(), ops, help));
+        post(h, &work);
+        return ArmTicket::of(work, on);
     }
     engine.arm(plan);
     ArmTicket::done(on)
 }
 
+/// `work` on the helper, for [`super::arm_work`]'s benchmark.
+#[cfg(test)]
+pub(super) fn post_for_bench(work: &Arc<ArmWork>) -> ArmTicket {
+    post(helper().expect("helper"), work);
+    ArmTicket::of(work.clone(), true)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use victory_mem::engine::ArmOps;
 
     /// A protector that records each call's ops after a delay, so a ticket
     /// that did not wait would see nothing recorded.
@@ -342,19 +289,9 @@ mod tests {
                 units: 0xffff,
                 to: victory_mem::guard::Protect::WriteGuard,
             }]);
-            let n = {
-                let mut s = lock(h);
-                s.jobs.push_back(Job {
-                    engine: e.clone(),
-                    ops,
-                    steps: Arc::default(),
-                });
-                s.queued += 1;
-                s.queued
-            };
-            h.work.notify_one();
-            let mut t = ArmTicket::done(true);
-            t.n = n;
+            let work = Arc::new(ArmWork::new(e.clone(), ops, round == 2));
+            post(h, &work);
+            let mut t = ArmTicket::of(work, true);
             t.wait();
             assert_eq!(
                 seen.lock().unwrap().len(),
@@ -410,7 +347,11 @@ mod tests {
             .collect();
         assert_eq!(backed.len() as u32, N);
         e.backed_many(&backed);
-        let mut t = arm(&e, &plan, true);
+        // The helper alone does the parts.
+        let ops = e.arm_split_fresh(&plan, true).expect("newly backed");
+        let work = Arc::new(ArmWork::new(e.clone(), ops, false));
+        post(helper().expect("helper"), &work);
+        let mut t = ArmTicket::of(work, true);
         // Dropped before the ticket, so a failed check cannot leave it waiting.
         let go = go;
         // Nothing pushed: nothing to wait for but the job's start.
