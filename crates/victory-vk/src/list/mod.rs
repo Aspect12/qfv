@@ -3299,6 +3299,8 @@ pub struct Recorder {
     gpu_writes: Vec<victory_mem::Range>,
     named: Vec<victory_mem::Range>,
     named_weak: Vec<victory_mem::Range>,
+    /// Strong names whose length is our guess (`strong::UNKNOWN_SRV`).
+    named_unknown: Vec<victory_mem::Range>,
     staged: Vec<Ticket>,
     counters: ListCounters,
     /// The set-2 record in use per bind point (D3).
@@ -3704,6 +3706,7 @@ impl Recorder {
             gpu_writes: Vec::new(),
             named: Vec::new(),
             named_weak: Vec::new(),
+            named_unknown: Vec::new(),
             staged: Vec::new(),
             counters: ListCounters::default(),
             rv: [RvRec::new(), RvRec::new()],
@@ -3810,7 +3813,15 @@ impl Recorder {
         if crate::vram::named_sites_on() {
             crate::vram::note_named_site(r.start, r.end.saturating_sub(r.start), site);
         }
-        crate::mem::sparse::strong::kinds::note(r, site);
+        use crate::mem::sparse::strong;
+        if site == strong::UNKNOWN_SRV && strong::unknown_exact().is_some() {
+            // Named as strongly as any other (`finish`), but not to be waited
+            // for beyond its start by a page's remap.
+            crate::trace_hook::named(r.start, r.end.saturating_sub(r.start));
+            push_unless_last(&mut self.named_unknown, r);
+            return;
+        }
+        strong::kinds::note(r, site);
         self.note_named(r);
     }
 
@@ -7413,7 +7424,12 @@ impl Recorder {
         named.extend_from_slice(&gpu_writes);
         let mut named_exact = {
             use crate::mem::sparse::strong;
-            strong::narrow(&named, strong::strong_max())
+            strong::narrow_unknown(
+                &mut named,
+                &std::mem::take(&mut self.named_unknown),
+                strong::strong_max(),
+                strong::unknown_exact().unwrap_or(u64::MAX),
+            )
         };
         named_exact.iter_mut().for_each(coalesce_pages);
         coalesce_pages(&mut named);
@@ -8577,6 +8593,29 @@ mod tests {
             assert_eq!(rec.named, [if broad { long } else { small }]);
             assert_eq!(rec.named_exact, on.then(|| vec![small]));
         }
+    }
+
+    /// Of a root SRV in no known buffer only the start is an exact name; one with
+    /// a known buffer is exact whole. Both are named whole.
+    #[test]
+    fn vk_gpu_p99_an_unknown_root_srv_is_exact_at_its_start_only() {
+        use crate::mem::sparse::strong;
+        use victory_mem::Range;
+        let Some(k) = Kit::for_test() else { return };
+        let Some(exact) = strong::unknown_exact().filter(|_| strong::strong_max() >= 4 << 20)
+        else {
+            return;
+        };
+        let w = world(&k.dev, "unknown");
+        let mut r = w.recorder(&k.dev);
+        let view = |mb: u64| Range::new((1 << 32) + (mb << 20), 4 << 20);
+        r.note_named_as(view(0), "root-srv-unknown");
+        r.note_named_as(view(8), "root-srv");
+        let rec = r.finish().unwrap();
+        assert_eq!(rec.named, [view(0), view(8)]);
+        let start = Range::new(view(0).start, exact);
+        assert_eq!(rec.named_exact, Some(vec![start, view(8)]));
+        k.vvl_check().unwrap();
     }
 
     #[test]

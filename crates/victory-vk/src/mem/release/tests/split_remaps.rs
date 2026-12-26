@@ -367,3 +367,82 @@ fn vk_gpu_random_remaps_always_show_the_titles_bytes() {
     }
     assert!(put_off > 100, "{put_off} put off, {two} split");
 }
+
+/// The title replaces a page in the tail of a root SRV that graphics reads. If
+/// the view's buffer is not known the length is our guess, and the bind lands
+/// while graphics runs; if it is, the bind waits, as it does for a page at the
+/// unknown view's start. Every page of the view is backed and shows the title's
+/// bytes in all three, and the old backing is freed once graphics is done, not
+/// before.
+#[test]
+fn vk_gpu_p99_a_replaced_page_waits_only_for_a_view_whose_length_is_known() {
+    let Some(k) = Kit::for_test() else { return };
+    if !unmap_stamp_on() || !sparse_hold_on() {
+        return;
+    }
+    /// 4 MiB, as the frontend's guess.
+    const N: u64 = 64;
+    for (slot, known, at, waits) in [
+        (76, false, 40, false),
+        (77, true, 40, true),
+        (78, false, 0, true),
+    ] {
+        let rig = rig(k, slot);
+        for i in 0..N {
+            rig.page_at(i, i as u32, 7);
+        }
+        let gone = PhysPage {
+            section: SectionId(9400 + slot as u32),
+            page: 0,
+        };
+        rig.bytes.put(gone, pattern(9, PAGE as usize));
+        rig.engine.map(rig.va(at), gone);
+        let view = [Range::new(rig.va(0), N * PAGE)];
+        let mut reads = recorded(&view, &[]);
+        if !known {
+            let mut none = Vec::new();
+            reads.named_exact = strong::narrow_unknown(&mut none, &view, 16 << 20, PAGE);
+            assert_eq!(none, view);
+            assert_eq!(reads.named_exact, Some(vec![Range::new(rig.va(0), PAGE)]));
+        }
+        let e = rig.release(&[&reads]).epoch;
+        rig.retire_through(e);
+        for i in 0..N {
+            let want = pattern(if i == at { 9 } else { 7 }, 64);
+            same(&rig.pool_read(rig.va(i), 64), &want, "backed and pushed");
+        }
+        let old = rig.engine.pages.backing(gone).expect("backed");
+        // Graphics 5 runs, and the title takes the page away.
+        rig.rel.stamp_given(0, 5, None, &[&reads], [5, 0]);
+        rig.engine.unmap(rig.va(at));
+        rig.engine.drop_section(gone.section);
+        rig.page_at(at, 100, 8);
+        let (p, sent) = before(&rig, &reads, 5, 0);
+        let bind = p.binds_at.expect("the new page is bound");
+        let landed = rig.t.wait(&k.dev, bind, SHORT).unwrap();
+        assert_eq!(landed, !waits, "slot {slot}: {sent:?}");
+        let what = if waits {
+            BindWhat::RemapWaits
+        } else {
+            BindWhat::Remap
+        };
+        assert_eq!(sent, [(bind, what)], "slot {slot}");
+        if waits {
+            rig.signal_graphics(5);
+        }
+        rig.submit(&p);
+        same(&rig.pool_read(rig.va(at), 64), &pattern(8, 64), "new page");
+        let done = GpuEpoch([6, 0, 0]);
+        rig.after_at(p, &[&reads], done, done);
+        for v in 1..6 {
+            rig.retire_through(GpuEpoch([v, 0, 0]));
+            assert!(!is_free(&rig, old), "graphics is at {v}");
+        }
+        rig.retire_through(done);
+        assert!(is_free(&rig, old), "nothing can read it");
+        if !waits {
+            rig.signal_graphics(5);
+        }
+        end(rig);
+    }
+}

@@ -1,5 +1,7 @@
 //! What the exact names of 1 to 16 MiB are that remaps wait for: views of which
-//! kind, and how long each was as the title named it.
+//! kind, and how long each was as the title named it. (`srv_unk`: a root SRV in
+//! no buffer that we know, whose length is our guess. It shows here only with
+//! `VICTORY_VK_SPARSE_SRV_UNKNOWN_BROAD=0`: else all but its start is broad.)
 //!
 //! The recorder joins a list's names before the pool sees them, so a span of
 //! 5 MiB may be one view or eighty small ones. This keeps the names of the last
@@ -16,8 +18,8 @@ const MIB: u64 = 1 << 20;
 const FROM: u64 = MIB;
 const TO: u64 = 16 * MIB;
 
-const KINDS: [&str; 9] = [
-    "srv", "uav", "cbv", "vb", "ib", "args", "rt", "copy", "other",
+const KINDS: [&str; 10] = [
+    "srv", "uav", "cbv", "vb", "ib", "args", "rt", "copy", "srv_unk", "other",
 ];
 const OTHER: usize = KINDS.len() - 1;
 const SIZES: [&str; 3] = ["1-4m", "4-8m", "8-16m"];
@@ -26,6 +28,7 @@ fn kind_of(site: &str) -> usize {
     match site {
         "vertex" => 3,
         "index" => 4,
+        super::UNKNOWN_SRV => 8,
         _ if site.starts_with("root-srv") => 0,
         _ if site.contains("uav") => 1,
         _ if site.contains("cbv") => 2,
@@ -172,7 +175,8 @@ mod tests {
     #[test]
     fn vk_cpu_every_naming_site_has_its_kind() {
         for (site, kind) in [
-            ("root-srv-unknown", "srv"),
+            ("root-srv", "srv"),
+            ("root-srv-unknown", "srv_unk"),
             ("root-uav", "uav"),
             ("table-uav", "uav"),
             ("root-cbv", "cbv"),

@@ -14,6 +14,13 @@
 //! after ranges were joined: many small ones in a row stay exact, and so does a
 //! page that a small range names inside a broad one.
 //!
+//! **A root SRV in no buffer that we know** is named to the end of its 4 MiB
+//! cell, which is a guess of ours and no length of the title's. In run 2900 80 %
+//! of the waits left were for names of 1 to 4 MiB, nearly all root SRVs. So only
+//! its first `VICTORY_VK_SPARSE_SRV_UNKNOWN_EXACT_KB` (64) are exact, and the
+//! rest is broad (`VICTORY_VK_SPARSE_SRV_UNKNOWN_BROAD`, on; `=0` off). A view
+//! whose buffer is known keeps its length.
+//!
 //! For all else a broad name is as strong as before: its pages are backed,
 //! pushed and claimed, the release that names a new page waits for its bind,
 //! and a page that the title still has waits for its broad readers. The old
@@ -59,6 +66,56 @@ pub(crate) fn narrow(named: &[Range], max: u64) -> Option<Vec<Range>> {
     let widest = named.iter().map(len).max().filter(|&l| l > max)?;
     BROAD_MAX.fetch_max(widest, Relaxed);
     Some(named.iter().copied().filter(|r| len(r) <= max).collect())
+}
+
+/// The site at which the frontend names a root SRV that is in no known buffer.
+pub(crate) const UNKNOWN_SRV: &str = "root-srv-unknown";
+
+/// The bytes at the start of an [`UNKNOWN_SRV`] name that are exact, or `None`
+/// if it is a name like any other (module notes).
+pub(crate) fn unknown_exact() -> Option<u64> {
+    static N: OnceLock<Option<u64>> = OnceLock::new();
+    *N.get_or_init(|| {
+        let var = |name| std::env::var(name).ok();
+        parse_unknown(
+            var("VICTORY_VK_SPARSE_SRV_UNKNOWN_BROAD").as_deref(),
+            var("VICTORY_VK_SPARSE_SRV_UNKNOWN_EXACT_KB").as_deref(),
+        )
+    })
+}
+
+fn parse_unknown(broad: Option<&str>, kb: Option<&str>) -> Option<u64> {
+    let on = !matches!(broad.map(str::trim), Some("0" | "off"));
+    let kb = kb.and_then(|v| v.trim().parse::<u64>().ok()).unwrap_or(64);
+    on.then(|| kb.saturating_mul(1 << 10))
+}
+
+/// [`narrow`] of `named` and of the starts of `unknown`, the [`UNKNOWN_SRV`]
+/// names, which are put behind `named`: whole, they are strong names.
+pub(crate) fn narrow_unknown(
+    named: &mut Vec<Range>,
+    unknown: &[Range],
+    max: u64,
+    exact: u64,
+) -> Option<Vec<Range>> {
+    let len = |r: &Range| r.end.saturating_sub(r.start);
+    let known = narrow(named, max);
+    let out = if unknown.iter().any(|r| len(r) > exact) {
+        let mut some = known.unwrap_or_else(|| named.clone());
+        let starts = unknown.iter().map(|r| Range {
+            start: r.start,
+            end: r.end.min(r.start.saturating_add(exact)),
+        });
+        some.extend(starts.filter(|r| r.end > r.start));
+        Some(some)
+    } else {
+        known.map(|mut some| {
+            some.extend_from_slice(unknown);
+            some
+        })
+    };
+    named.extend_from_slice(unknown);
+    out
 }
 
 /// Batches whose names [`Log`] keeps.
@@ -129,7 +186,7 @@ pub(super) fn take_report() -> String {
     format!(
         "strong_by=[ours={} buf<=1m={} buf1-4m={} buf4-8m={} buf8-16m={} buf>16m={} other={}] \
          strong_kinds=[{}] \
-         broad[max_mb={} saved={} widest_mb={}]",
+         broad[max_mb={} srv_unknown_kb={} saved={} widest_mb={}]",
         s[0],
         s[1],
         s[2],
@@ -139,6 +196,7 @@ pub(super) fn take_report() -> String {
         s[LOST],
         kinds::take_report(),
         if max == u64::MAX { 0 } else { max >> 20 },
+        unknown_exact().map_or("off".to_string(), |b| (b >> 10).to_string()),
         SAVED.swap(0, Relaxed),
         BROAD_MAX.swap(0, Relaxed) >> 20,
     )
@@ -163,6 +221,39 @@ mod tests {
         named.push(Range::new(0, (16 << 20) + 1));
         assert_eq!(narrow(&named, 16 << 20), Some(row));
         assert_eq!(narrow(&named, u64::MAX), None);
+    }
+
+    #[test]
+    fn vk_cpu_p99_only_the_start_of_an_unknown_srv_is_exact() {
+        assert_eq!(parse_unknown(None, None), Some(64 << 10));
+        assert_eq!(parse_unknown(Some("1"), Some(" 128 ")), Some(128 << 10));
+        assert_eq!(parse_unknown(Some(" 0"), Some("128")), None);
+        const KB: u64 = 1 << 10;
+        const MB: u64 = 1 << 20;
+        let split = |named: &[Range], unknown: &[Range], exact| {
+            let mut all = named.to_vec();
+            let some = narrow_unknown(&mut all, unknown, 16 * MB, exact);
+            // Every name is still a strong one, whole.
+            assert_eq!(all, [named, unknown].concat());
+            some
+        };
+        let known = Range::new(8 * MB, 16 * MB);
+        let guess = Range::new(MB + 0x340, 3 * MB - 0x340);
+        let start = Range::new(MB + 0x340, 64 * KB);
+        assert_eq!(split(&[known], &[guess], 64 * KB), Some(vec![known, start]));
+        assert_eq!(split(&[], &[guess], 0), Some(vec![]));
+        // A short one is exact whole.
+        let short = Range::new(4 * MB - 0x100, 0x100);
+        assert_eq!(split(&[known], &[short], 64 * KB), None);
+        let wide = Range::new(0, 17 * MB);
+        assert_eq!(
+            split(&[wide, known], &[short], 64 * KB),
+            Some(vec![known, short])
+        );
+        assert_eq!(split(&[wide], &[guess], 64 * KB), Some(vec![start]));
+        assert_eq!(split(&[known], &[], 64 * KB), None);
+        // The same range, known elsewhere in the list: exact.
+        assert_eq!(split(&[guess], &[guess], 64 * KB), Some(vec![guess, start]));
     }
 
     #[test]
