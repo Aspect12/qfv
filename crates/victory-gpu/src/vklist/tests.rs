@@ -19,6 +19,7 @@ mod console;
 mod fixed_state;
 mod gpu_compute;
 mod gpu_draws;
+mod gpu_record_bench;
 mod graphics;
 mod harness;
 mod phases;
