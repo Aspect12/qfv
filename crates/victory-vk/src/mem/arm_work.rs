@@ -145,6 +145,20 @@ impl ArmWork {
         );
     }
 
+    /// Returns once `parts` are done. Of the free ones it takes the last
+    /// first: the helper goes from the front, and one that came the same way
+    /// met it at each part and waited there, with the rest still free.
+    pub(super) fn need_all(&self, parts: std::ops::Range<usize>) {
+        if self.help {
+            for i in parts.clone().rev() {
+                if self.parts[i].load(Ordering::Relaxed) == FREE {
+                    self.take(i);
+                }
+            }
+        }
+        parts.for_each(|i| self.need(i));
+    }
+
     /// Waits for part `i`, whoever does it.
     fn wait_done(&self, i: usize) {
         // A short spin: a protect is often a few microseconds from done.

@@ -204,3 +204,86 @@ fn vk_cpu_p99_bench_arm_help() {
         });
     }
 }
+
+/// Re-arms shared by the helper and a wait, 8 us an op: the wait from the front
+/// (the helper's way) against [`ArmWork::need_all`]. `late`: the wait begins
+/// that many us after the helper was asked (the binds and the copy plan).
+#[test]
+#[ignore]
+fn vk_cpu_p99_bench_rearm_wait() {
+    struct Os;
+    impl victory_mem::engine::Protector for Os {
+        fn protect(&self, ops: &[GuardOp]) {
+            let t = Instant::now();
+            while t.elapsed() < Duration::from_micros(8 * ops.len() as u64) {
+                std::hint::spin_loop();
+            }
+        }
+    }
+    for n in [40u32, 100, 200, 400] {
+        for late in [0u64, 100] {
+            let time = |front: bool| {
+                let mut us: Vec<f64> = (0..200)
+                    .map(|_| {
+                        let e = Arc::new(Engine::new(Range::new(BASE, PAGE)));
+                        e.set_protector(Box::new(Os));
+                        let work = Arc::new(ArmWork::new(e, ArmOps::for_tests(ops(n)), true));
+                        std::thread::sleep(Duration::from_micros(300));
+                        let t = Instant::now();
+                        let ticket = super::super::arm_async::post_for_bench(&work);
+                        while t.elapsed() < Duration::from_micros(late) {
+                            std::hint::spin_loop();
+                        }
+                        let t = Instant::now();
+                        if front {
+                            work.rearm_parts().for_each(|i| work.need(i));
+                        } else {
+                            work.need_all(work.rearm_parts());
+                        }
+                        let us = t.elapsed().as_secs_f64() * 1e6;
+                        drop(ticket);
+                        us
+                    })
+                    .collect();
+                us.sort_by(f64::total_cmp);
+                [us[100], us[190]]
+            };
+            let (front, back) = (time(true), time(false));
+            println!(
+                "bench {n} re-arms, waited for after {late} us: from the front {front:.0?} us, \
+                 the free ones from the back {back:.0?} us (p50, p95)"
+            );
+        }
+    }
+}
+
+fn ops(n: u32) -> Vec<GuardOp> {
+    let op = |k| GuardOp {
+        page: page(k),
+        units: 0xffff,
+        to: Protect::WriteGuard,
+    };
+    (0..n).map(op).collect()
+}
+
+/// A wait for several parts leaves the helper the first ones: it does the free
+/// ones from the back, each op once.
+#[test]
+fn vk_cpu_p99_a_wait_for_all_begins_at_the_other_end() {
+    const N: u32 = 3 * p99::ARM_CHUNK as u32;
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let e = Arc::new(Engine::new(Range::new(BASE, PAGE)));
+    e.set_protector(Box::new(Rec(seen.clone())));
+    let w = ArmWork::new(e, ArmOps::for_tests(ops(N)), true);
+    assert_eq!(w.rearm_parts(), 0..3);
+    w.need_all(1..3);
+    let pages: Vec<u32> = seen.lock().unwrap().iter().map(|o| o.page.page).collect();
+    let c = p99::ARM_CHUNK as u32;
+    assert_eq!(pages, (2 * c..3 * c).chain(c..2 * c).collect::<Vec<_>>());
+    std::thread::scope(|s| {
+        s.spawn(|| w.run_all());
+        w.need_all(w.all_parts());
+        assert_eq!(seen.lock().unwrap().len() as u32, N);
+    });
+    assert_eq!(seen.lock().unwrap().len() as u32, N);
+}
