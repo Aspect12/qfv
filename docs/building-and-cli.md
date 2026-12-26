@@ -122,6 +122,13 @@ Common switches:
 | `VICTORY_VK_STAGING_SPARE=0` | Make a staging slab only when an upload finds the others full |
 | `VICTORY_VK_STAGING_SPARE_ASIDE=0` | Make the spare staging slab on the submit watcher, from half a slab free, and not while the PC is short of memory |
 | `VICTORY_VK_HOT_EARLY=0` | Hash the often-written pages after the ring's copy is sent, not beside it |
+| `VICTORY_MEM_NAME_COVER=0` | Name every range of a release's lists, also those inside a wide one named before |
+| `VICTORY_MEM_TAKE_DENSE=0` | Look a named page's backing up by the page, not by its address |
+| `VICTORY_VK_STAMP_AFTER_SUBMIT=0` | Note what each batch reads right after it is handed out, not once the whole group is |
+| `VICTORY_VK_STAMP_MANY=0` | Note it a range at a time, not in one pass |
+| `VICTORY_VK_FILL_BESIDE=0` | Copy a release's new pages before its other bytes are hashed and copied, not meanwhile |
+| `VICTORY_VK_RING_OVERLAP=0` | Wait up to 0.6 ms for the descriptor ring's write watch before the release's memory work begins |
+| `VICTORY_VK_SCRATCH_AHEAD=0` | Reset the submitter's command pools as they are taken, not ahead on the `vk-scratch` thread |
 | `VICTORY_MAP_CUTS=0` | Commit the pages of every new view of game memory, committed already or not |
 | `VICTORY_ALIAS_CUTS=0` | Commit a page of game memory again through QFV's own view of it, though the game's mapping has done it, and the other way round |
 | `VICTORY_DSTORAGE_CEILING=0` | Leave a storage worker at its own low priority while it holds the lock that the game's requests need |
