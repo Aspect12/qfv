@@ -41,6 +41,7 @@ pub mod chain_trace;
 pub mod clamp_pool;
 pub mod indirect;
 pub mod indirect_vis;
+mod lean;
 mod programs;
 pub mod rgb9e5;
 /// DLSS Ray Reconstruction's guides and the SR/RR bias mask (Wave C).
@@ -518,14 +519,14 @@ pub(crate) use stage_track::{IdleProbe, Narrow, StageTrack};
 impl Recorder {
     /// Counts what [`StageTrack::emit`] did to a barrier.
     #[inline]
-    fn count_narrow(how: Narrow) {
+    fn count_narrow(&mut self, how: Narrow) {
         match how {
             Narrow::No => {}
             Narrow::All => {
-                DRAIN_COUNTERS[DC_NARROWED].fetch_add(1, Ordering::Relaxed);
+                self.counts.drain[DC_NARROWED] += 1;
             }
             Narrow::Gfx => {
-                DRAIN_COUNTERS[DC_GFX_NARROWED].fetch_add(1, Ordering::Relaxed);
+                self.counts.drain[DC_GFX_NARROWED] += 1;
             }
         }
     }
@@ -1435,6 +1436,15 @@ impl CmdArena {
             }
         }
         Ok((self.rv_key_of(ring), base + at))
+    }
+
+    /// [`Self::rv_address`] if there is a set-2 ring (nothing is made).
+    #[inline]
+    fn rv_bound_at(&self) -> Option<vk::DeviceAddress> {
+        match &self.rv_rings.get(self.rv_at)?.mem {
+            RvMem::Own(b) => Some(b.address),
+            RvMem::Chunk(_) => self.rv_global.as_ref().map(|g| g.address()),
+        }
     }
 
     /// The key of the buffer new records come from (`RvRec::ring`'s match).
@@ -2622,6 +2632,19 @@ struct StageArgs {
     words: [u32; MAX_WORDS],
 }
 
+/// The room words of the views `rooms` of `part` (see [`put_rooms`]).
+#[inline]
+fn rooms_of(part: &StageArgs, rooms: u32, limit: u64) -> impl Iterator<Item = u32> + '_ {
+    let views = (0..MAX_VIEWS).filter(move |i| rooms & (1 << i) != 0);
+    views.map(move |i| {
+        if part.views[i] == 0 {
+            0
+        } else {
+            u32::try_from(part.ranges[i].min(limit) / 4).unwrap_or(u32::MAX)
+        }
+    })
+}
+
 /// Wave 30: writes stage `sp`'s room words into `block` (the push block's
 /// bytes): each room-checked view's length in 32-bit words, as a bounded
 /// descriptor's `OpArrayLength` would be (its range cut to the card's
@@ -2641,15 +2664,7 @@ fn put_rooms(
         debug_assert!(false, "a stage's room words pass the push block");
         return false;
     }
-    let mut bits = sp.rooms;
-    while bits != 0 {
-        let i = bits.trailing_zeros() as usize;
-        bits &= bits - 1;
-        let room = if i >= MAX_VIEWS || part.views[i] == 0 {
-            0
-        } else {
-            u32::try_from(part.ranges[i].min(limit) / 4).unwrap_or(u32::MAX)
-        };
+    for room in rooms_of(part, sp.rooms, limit) {
         block[at..][..4].copy_from_slice(&room.to_le_bytes());
         at += 4;
     }
@@ -2840,6 +2855,11 @@ struct Shadow {
     depth_bounds: (f32, f32),
     index: Option<(vk::Buffer, u64, u64, vk::IndexType)>,
     vertex: [Option<VertexView>; MAX_VERTEX_SLOTS],
+    /// `vertex` as the bind takes it, and what the set pipelines ask ([`lean`]).
+    vertex_args: lean::VertexArgs,
+    facts: [lean::Facts; 2],
+    /// The bind point's pipeline is not the one its block was last pushed for.
+    push_whole: [bool; 2],
     // What the open command buffer lacks.
     /// The bound pipeline of each bind point is not on this command buffer.
     pipe_dirty: [bool; 2],
@@ -2879,6 +2899,9 @@ impl Shadow {
             depth_bounds: (0.0, 1.0),
             index: None,
             vertex: [None; MAX_VERTEX_SLOTS],
+            vertex_args: lean::VertexArgs::new(),
+            facts: [lean::Facts::default(); 2],
+            push_whole: [true; 2],
             pipe_dirty: [true; 2],
             args_dirty: [true; 2],
             push_owner: None,
@@ -2903,6 +2926,7 @@ impl Shadow {
         self.rv_bound = [None; 2];
         self.restart = None;
         self.dirty = D_ALL;
+        self.vertex_args.forget();
     }
 }
 
@@ -3389,6 +3413,10 @@ pub struct Recorder {
     w30_counts: [u64; W30_N],
     /// Wave 35: this recording's [`w35::COUNTS`], added at drop.
     w35_counts: [u64; w35::N],
+    /// `VICTORY_VK_REC_LEAN` ([`lean`]).
+    lean: bool,
+    /// This recording's drain, pass and sync counters, added at drop.
+    counts: lean::Counts,
     /// The first failure; later calls do nothing and `finish` returns it.
     fail: Option<Error>,
     /// Wave 17B: a list of the title's compute queue ([`Recorder::begin_on`]
@@ -3582,6 +3610,7 @@ impl Drop for Recorder {
                 c.fetch_add(n, Ordering::Relaxed);
             }
         }
+        self.counts.add();
         // A list abandoned without `finish`: its arena is free again (its
         // buffers were never submitted; the pool's reset thread resets it).
         if let Some(mut a) = self.arena.take() {
@@ -3740,6 +3769,8 @@ impl Recorder {
             w30: crate::shader::layout::w30_bda_roots() != 0 && heaps.root_views.sink != 0,
             w30_counts: [0; W30_N],
             w35_counts: [0; w35::N],
+            lean: lean::on(),
+            counts: lean::Counts::new(),
             fail: None,
             compute_list: queue == crate::submit::QueueKind::Compute,
             compute_only,
@@ -3920,10 +3951,10 @@ impl Recorder {
             self.pass_open = false;
             // Wave 37: the pass's storage writes come before what follows.
             self.part_dirty |= std::mem::take(&mut self.pass_dirty);
-            DRAIN_COUNTERS[0].fetch_add(1, Ordering::Relaxed);
-            PASS_COUNTERS[why as usize].fetch_add(1, Ordering::Relaxed);
+            self.counts.drain[0] += 1;
+            self.counts.pass[why as usize] += 1;
             if self.pass_work == 0 {
-                PASS_COUNTERS[PC_EMPTY_PASSES].fetch_add(1, Ordering::Relaxed);
+                self.counts.pass[PC_EMPTY_PASSES] += 1;
             }
         }
     }
@@ -3952,7 +3983,7 @@ impl Recorder {
     #[inline]
     fn merge_pending(&mut self, dep: Dep) {
         if self.pending_barrier.is_some() {
-            DRAIN_COUNTERS[DC_COALESCED].fetch_add(1, Ordering::Relaxed);
+            self.counts.drain[DC_COALESCED] += 1;
         }
         self.pending_barrier = Some(merge_dep(self.pending_barrier, dep));
     }
@@ -3974,7 +4005,7 @@ impl Recorder {
     fn flush_barrier_images(&mut self) {
         if barrier_narrow_on() {
             if !self.deferred_values.is_empty() {
-                DRAIN_COUNTERS[DC_VALUE_KEPT].fetch_add(1, Ordering::Relaxed);
+                self.counts.drain[DC_VALUE_KEPT] += 1;
             }
             self.emit_barrier();
         } else {
@@ -4197,7 +4228,7 @@ impl Recorder {
         let src = std::mem::take(&mut self.pending_src);
         debug_assert!(!self.pass_open, "flush_barrier called inside an open pass");
         let (dep, narrowed) = self.stages.emit(barrier_opt_on(), want);
-        Self::count_narrow(narrowed);
+        self.count_narrow(narrowed);
         let (ss, sa, ds, da) = self.exact(dep);
         let idle = self.w4.judge((ss, sa, ds, da), self.seg_work);
         for (on, i) in [
@@ -4206,7 +4237,7 @@ impl Recorder {
             (idle.unexplained, DC_W4_UNEXPLAINED),
         ] {
             if on {
-                DRAIN_COUNTERS[i].fetch_add(1, Ordering::Relaxed);
+                self.counts.drain[i] += 1;
             }
         }
         chain_trace::note(|| {
@@ -4234,24 +4265,23 @@ impl Recorder {
         self.tracker.recorded += 1;
         self.seg_work += 1;
         self.w4.emitted((ss, sa, ds, da), self.seg_work);
-        DRAIN_COUNTERS[1].fetch_add(1, Ordering::Relaxed);
+        self.counts.drain[1] += 1;
         if ss.contains(vk::PipelineStageFlags2::ALL_COMMANDS) {
-            DRAIN_COUNTERS[DC_SRC_ALL].fetch_add(1, Ordering::Relaxed);
+            self.counts.drain[DC_SRC_ALL] += 1;
         }
         if ss.contains(vk::PipelineStageFlags2::ALL_COMMANDS)
             || ds.contains(vk::PipelineStageFlags2::ALL_COMMANDS)
         {
-            DRAIN_COUNTERS[2].fetch_add(1, Ordering::Relaxed);
+            self.counts.drain[2] += 1;
             for (i, bit) in [SRC_TITLE, SRC_VALUE, SRC_FULL].into_iter().enumerate() {
                 if src & bit != 0 {
-                    DRAIN_COUNTERS[DC_ALL_TITLE + i].fetch_add(1, Ordering::Relaxed);
+                    self.counts.drain[DC_ALL_TITLE + i] += 1;
                 }
             }
             if src == 0 {
-                DRAIN_COUNTERS[DC_ALL_TITLE + 3].fetch_add(1, Ordering::Relaxed);
+                self.counts.drain[DC_ALL_TITLE + 3] += 1;
             }
         }
-        report_drain_counters();
     }
 
     /// `dep` as it is recorded: without the indirect-argument read, unless
@@ -4357,7 +4387,7 @@ impl Recorder {
             self.max_fb,
             &loads,
         );
-        PASS_COUNTERS[PC_PASSES].fetch_add(1, Ordering::Relaxed);
+        self.counts.pass[PC_PASSES] += 1;
         chain_trace::note(|| format!("pass begin cb={:?}", self.cb));
         #[cfg(test)]
         self.fence_log.push(FenceEv::Pass);
@@ -4831,7 +4861,13 @@ impl Recorder {
         // Wave H14d: stack buffer aligned to 8 bytes with direct slice copies
         // on little-endian x86_64, skipping empty stage parts.
         let mut block = [0u8; PUSH_BLOCK];
-        for (part, sp) in self.st.args[b].iter().zip(&p.push) {
+        let mut parts = self.push_parts(b);
+        while parts != 0 {
+            let s = parts.trailing_zeros() as usize;
+            parts &= parts - 1;
+            let (Some(part), Some(sp)) = (self.st.args[b].get(s), p.push.get(s)) else {
+                break;
+            };
             let views = usize::from(sp.root_views).min(MAX_VIEWS);
             let words = usize::from(sp.user_words).min(MAX_WORDS);
             if views == 0 && words == 0 && sp.rooms == 0 {
@@ -4938,6 +4974,9 @@ impl Recorder {
         if self.gfx_refused("draw") {
             return false;
         }
+        if self.lean && self.st.pipeline[GFX].is_some() {
+            return self.flush_graphics_lean(indexed);
+        }
         let Some(p) = self.st.pipeline[GFX] else {
             debug_assert!(false, "a draw without a pipeline");
             return false;
@@ -4948,59 +4987,17 @@ impl Recorder {
             return false;
         }
         self.push_block(GFX, &p);
+        self.fixed_state(p.strip_cut);
+        if indexed && self.st.dirty & D_INDEX != 0 {
+            self.bind_index();
+        }
         let (d, cb) = (&self.dev, self.cb);
         let st = &mut self.st;
-        let m = st.dirty;
         // Wave 30: Vulkan commands issued here (the `vk w30 rec` line).
         let mut cmds = 0u64;
-        // SAFETY: recording; every pipeline has these states dynamic
-        // (`DYNAMIC_STATES`), and the buffers are alive until the list has
-        // run (the frontend names them).
+        // SAFETY: recording; the buffers are alive until the list has run
+        // (the frontend names them).
         unsafe {
-            if m & D_VIEWPORT != 0 && !st.viewports.is_empty() {
-                d.cmd_set_viewport_with_count(cb, &st.viewports);
-                cmds += 1;
-            }
-            if m & D_SCISSOR != 0 && !st.scissors.is_empty() {
-                d.cmd_set_scissor_with_count(cb, &st.scissors);
-                cmds += 1;
-            }
-            if m & D_TOPOLOGY != 0 {
-                d.cmd_set_primitive_topology(cb, st.topology);
-                cmds += 1;
-            }
-            let restart = restarts(p.strip_cut, st.topology);
-            if st.restart != Some(restart) {
-                d.cmd_set_primitive_restart_enable(cb, restart);
-                cmds += 1;
-                st.restart = Some(restart);
-            }
-            if m & D_BLEND != 0 {
-                d.cmd_set_blend_constants(cb, &st.blend);
-                cmds += 1;
-            }
-            if m & D_STENCIL != 0 {
-                d.cmd_set_stencil_reference(
-                    cb,
-                    vk::StencilFaceFlags::FRONT_AND_BACK,
-                    st.stencil_ref,
-                );
-                cmds += 1;
-            }
-            if m & D_BOUNDS != 0 {
-                d.cmd_set_depth_bounds(cb, st.depth_bounds.0, st.depth_bounds.1);
-                cmds += 1;
-            }
-            st.dirty &= D_INDEX | D_VERTEX;
-            if indexed && st.dirty & D_INDEX != 0 {
-                if let Some((buffer, offset, _len, ty)) = st.index {
-                    d.cmd_bind_index_buffer(cb, buffer, offset, ty);
-                    cmds += 1;
-                    st.dirty &= !D_INDEX;
-                } else {
-                    debug_assert!(false, "an indexed draw without an index buffer");
-                }
-            }
             if st.dirty & D_VERTEX != 0 {
                 let mut slot = 0;
                 while slot < MAX_VERTEX_SLOTS {
@@ -5050,6 +5047,67 @@ impl Recorder {
         true
     }
 
+    /// The dynamic state that changed, but the index and vertex buffers.
+    fn fixed_state(&mut self, strip_cut: bool) {
+        let (d, cb) = (&self.dev, self.cb);
+        let st = &mut self.st;
+        let m = st.dirty;
+        let mut cmds = 0u64;
+        // SAFETY: recording; every pipeline has these states dynamic
+        // (`DYNAMIC_STATES`).
+        unsafe {
+            if m & D_VIEWPORT != 0 && !st.viewports.is_empty() {
+                d.cmd_set_viewport_with_count(cb, &st.viewports);
+                cmds += 1;
+            }
+            if m & D_SCISSOR != 0 && !st.scissors.is_empty() {
+                d.cmd_set_scissor_with_count(cb, &st.scissors);
+                cmds += 1;
+            }
+            if m & D_TOPOLOGY != 0 {
+                d.cmd_set_primitive_topology(cb, st.topology);
+                cmds += 1;
+            }
+            let restart = restarts(strip_cut, st.topology);
+            if st.restart != Some(restart) {
+                d.cmd_set_primitive_restart_enable(cb, restart);
+                cmds += 1;
+                st.restart = Some(restart);
+            }
+            if m & D_BLEND != 0 {
+                d.cmd_set_blend_constants(cb, &st.blend);
+                cmds += 1;
+            }
+            if m & D_STENCIL != 0 {
+                d.cmd_set_stencil_reference(
+                    cb,
+                    vk::StencilFaceFlags::FRONT_AND_BACK,
+                    st.stencil_ref,
+                );
+                cmds += 1;
+            }
+            if m & D_BOUNDS != 0 {
+                d.cmd_set_depth_bounds(cb, st.depth_bounds.0, st.depth_bounds.1);
+                cmds += 1;
+            }
+        }
+        st.dirty &= D_INDEX | D_VERTEX;
+        self.w30_counts[W30_VK_CMDS] += cmds;
+    }
+
+    /// The index buffer, which changed.
+    fn bind_index(&mut self) {
+        let Some((buffer, offset, _len, ty)) = self.st.index else {
+            debug_assert!(false, "an indexed draw without an index buffer");
+            return;
+        };
+        // SAFETY: recording; the buffer is alive until the list has run (the
+        // frontend names it).
+        unsafe { self.dev.cmd_bind_index_buffer(self.cb, buffer, offset, ty) };
+        self.st.dirty &= !D_INDEX;
+        self.w30_counts[W30_VK_CMDS] += 1;
+    }
+
     /// Wave 30: counts one draw (`GFX`) or dispatch (`CMP`) about to be
     /// recorded with the bound pipeline: the call itself is a Vulkan command.
     #[inline]
@@ -5066,6 +5124,9 @@ impl Recorder {
 
     /// Everything a dispatch needs: no pass, the pipeline, heaps and push block.
     fn flush_compute(&mut self) -> bool {
+        if self.lean && self.st.pipeline[CMP].is_some() {
+            return self.flush_compute_lean();
+        }
         let Some(p) = self.st.pipeline[CMP] else {
             debug_assert!(false, "a dispatch without a pipeline");
             return false;
@@ -5095,6 +5156,8 @@ impl Recorder {
         });
         if self.st.pipeline[b] != Some(*p) {
             self.st.pipeline[b] = Some(*p);
+            self.st.facts[b] = lean::Facts::of(p, self.needs_rv(p));
+            self.st.push_whole[b] = true;
             self.st.pipe_dirty[b] = true;
             // Another pipeline: its layout and part offsets may differ.
             self.st.args_dirty[b] = true;
@@ -5401,9 +5464,15 @@ impl Recorder {
             first + views.len() <= MAX_VERTEX_SLOTS,
             "vertex slot past 31"
         );
-        for (slot, v) in self.st.vertex.iter_mut().skip(first).zip(views) {
+        for (i, v) in views
+            .iter()
+            .enumerate()
+            .take(MAX_VERTEX_SLOTS - first.min(MAX_VERTEX_SLOTS))
+        {
+            let slot = &mut self.st.vertex[first + i];
             if *slot != Some(*v) {
                 *slot = Some(*v);
+                self.st.vertex_args.put(first + i, *v);
                 self.st.dirty |= D_VERTEX;
             }
         }
@@ -6459,7 +6528,7 @@ impl Recorder {
     pub fn full_barrier(&mut self) {
         live!(self);
         chain_trace::note(|| "full barrier (ours)".to_string());
-        DRAIN_COUNTERS[3].fetch_add(1, Ordering::Relaxed);
+        self.counts.drain[3] += 1;
         self.end_pass(PassEnd::Barrier);
         use vk::AccessFlags2 as A;
         use vk::PipelineStageFlags2 as S;
@@ -6526,7 +6595,7 @@ impl Recorder {
         }
         live!(self);
         self.end_pass(PassEnd::Barrier);
-        DRAIN_COUNTERS[DC_NARROWED].fetch_add(1, Ordering::Relaxed);
+        self.counts.drain[DC_NARROWED] += 1;
         self.queue_barrier(ss, sa, ds, da);
     }
 
@@ -6692,8 +6761,7 @@ impl Recorder {
         } else {
             2
         };
-        SYNC_COUNTS[kind].fetch_add(1, Ordering::Relaxed);
-        report_sync_counts();
+        self.counts.sync[kind] += 1;
         if kind < 2 {
             return;
         }
@@ -6735,7 +6803,7 @@ impl Recorder {
             self.pending_src |= SRC_TITLE;
             if keep_values {
                 if !self.deferred_values.is_empty() {
-                    DRAIN_COUNTERS[DC_VALUE_KEPT].fetch_add(1, Ordering::Relaxed);
+                    self.counts.drain[DC_VALUE_KEPT] += 1;
                 }
             } else {
                 self.flush_values(FlushWhy::Title);
@@ -6785,7 +6853,7 @@ impl Recorder {
         {
             if Tracker::dependency(b).is_some() {
                 // The discard's ALL_COMMANDS barrier cleared `shader_dirty`.
-                DRAIN_COUNTERS[DC_DROPPED].fetch_add(1, Ordering::Relaxed);
+                self.counts.drain[DC_DROPPED] += 1;
             }
             chain_trace::note(|| format!("title barrier DROPPED after a discard {b:?}"));
             return true;
@@ -6837,14 +6905,14 @@ impl Recorder {
         let mut n_mem = 1;
         if barrier_narrow_on() {
             if !self.deferred_values.is_empty() {
-                DRAIN_COUNTERS[DC_VALUE_KEPT].fetch_add(1, Ordering::Relaxed);
+                self.counts.drain[DC_VALUE_KEPT] += 1;
             }
             if let Some(want) = self.pending_barrier.take() {
                 self.pending_src = 0;
                 let (dep, narrowed) = self.stages.emit(barrier_opt_on(), want);
-                Self::count_narrow(narrowed);
+                self.count_narrow(narrowed);
                 let (ss, sa, ds, da) = self.exact(dep);
-                DRAIN_COUNTERS[DC_COALESCED].fetch_add(1, Ordering::Relaxed);
+                self.counts.drain[DC_COALESCED] += 1;
                 // Kept beside the global one: it may name the host stage
                 // (value writes), which `ALL_COMMANDS` does not cover.
                 mem[1] = vk::MemoryBarrier2::default()
@@ -6900,9 +6968,8 @@ impl Recorder {
                 self.seg_work,
             );
         }
-        DRAIN_COUNTERS[DC_DISCARDS].fetch_add(1, Ordering::Relaxed);
-        DRAIN_COUNTERS[DC_SRC_ALL].fetch_add(1, Ordering::Relaxed);
-        report_drain_counters();
+        self.counts.drain[DC_DISCARDS] += 1;
+        self.counts.drain[DC_SRC_ALL] += 1;
         // Every stage and write before it is waited for and made visible:
         // later barriers chain from here (T2.6(1)).
         self.stages = StageTrack::COVERED;
@@ -6973,7 +7040,7 @@ impl Recorder {
         live!(self);
         // Stores to one address stay in title order.
         self.flush_values(FlushWhy::Other);
-        DRAIN_COUNTERS[4].fetch_add(1, Ordering::Relaxed);
+        self.counts.drain[4] += 1;
         self.may_write = true;
         self.part_dirty = true;
         self.end_pass(PassEnd::Value);
@@ -7034,11 +7101,11 @@ impl Recorder {
             return;
         }
         live!(self);
-        DRAIN_COUNTERS[4].fetch_add(1, Ordering::Relaxed);
+        self.counts.drain[4] += 1;
         self.may_write = true;
         if value_defer_on() {
             // T2.6b: no drain and no pass break here; see `flush_values`.
-            DRAIN_COUNTERS[DC_VALUE_DEFERRED].fetch_add(1, Ordering::Relaxed);
+            self.counts.drain[DC_VALUE_DEFERRED] += 1;
             self.deferred_values.push((buffer, offset, w));
             self.writes.push(w);
             self.gpu_writes.push(victory_mem::Range::new(
@@ -7097,12 +7164,12 @@ impl Recorder {
         if self.deferred_values.is_empty() || self.fail.is_some() {
             return;
         }
-        DRAIN_COUNTERS[DC_VALUE_FLUSHES].fetch_add(1, Ordering::Relaxed);
-        DRAIN_COUNTERS[why as usize].fetch_add(1, Ordering::Relaxed);
+        self.counts.drain[DC_VALUE_FLUSHES] += 1;
+        self.counts.drain[why as usize] += 1;
         if barrier_narrow_on() {
             let dead = drop_overwritten(&mut self.deferred_values);
             if dead > 0 {
-                DRAIN_COUNTERS[DC_VALUE_DEAD].fetch_add(dead as u64, Ordering::Relaxed);
+                self.counts.drain[DC_VALUE_DEAD] += dead as u32;
             }
         }
         self.end_pass(PassEnd::Value);
@@ -7278,7 +7345,7 @@ impl Recorder {
     pub fn wait_value(&mut self, w: ValueWait) {
         live!(self);
         self.may_write = true;
-        PASS_COUNTERS[PC_WAITS].fetch_add(1, Ordering::Relaxed);
+        self.counts.pass[PC_WAITS] += 1;
         // Nothing recorded in this command buffer yet (no command, no queued
         // value write, no open pass): `VICTORY_VK_WAIT_MERGE`.
         let empty = self.seg_work == 0
@@ -7286,14 +7353,14 @@ impl Recorder {
             && self.writes.is_empty()
             && !self.pass_open;
         if empty {
-            PASS_COUNTERS[PC_WAIT_ON_EMPTY].fetch_add(1, Ordering::Relaxed);
+            self.counts.pass[PC_WAIT_ON_EMPTY] += 1;
             if wait_merge_on() {
                 let merged = match self.wait {
                     None => Some(w),
                     Some(cur) => stronger_wait(&cur, &w),
                 };
                 if let Some(m) = merged {
-                    PASS_COUNTERS[PC_WAIT_MERGED].fetch_add(1, Ordering::Relaxed);
+                    self.counts.pass[PC_WAIT_MERGED] += 1;
                     self.wait = Some(m);
                     return;
                 }
@@ -7314,9 +7381,9 @@ impl Recorder {
         self.end_pass(PassEnd::Segment);
         self.flush_barrier();
         self.card_mark(card_time::END);
-        PASS_COUNTERS[PC_SEGMENTS].fetch_add(1, Ordering::Relaxed);
+        self.counts.pass[PC_SEGMENTS] += 1;
         if self.seg_work == 0 {
-            PASS_COUNTERS[PC_EMPTY_SEGMENTS].fetch_add(1, Ordering::Relaxed);
+            self.counts.pass[PC_EMPTY_SEGMENTS] += 1;
         }
         // SAFETY: `cb` is recording and no pass is open.
         let ended = unsafe { self.dev.end_command_buffer(self.cb) }
@@ -7627,6 +7694,8 @@ mod tests {
     mod d32s8_tests;
 
     // The counters every recording thread adds to.
+    mod lean_tests;
+    mod rec_cost_tests;
     mod tally_tests;
 
     // Wave 19A: whole-target clears as the next pass's load op.

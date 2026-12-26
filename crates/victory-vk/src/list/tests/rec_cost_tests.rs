@@ -1,0 +1,377 @@
+//! What a draw and a dispatch cost to record: the whole of it with the
+//! driver, and the recorder's own part with a driver that does nothing.
+
+use std::ffi::{CStr, c_void};
+use std::time::{Duration, Instant};
+
+use super::*;
+
+/// Calls a list records, and the state changes among them (as a title's: a
+/// root view and a push word a call, now and then a pipeline or a buffer).
+const CALLS: u64 = 3000;
+
+/// A command that does nothing (Win64 and System V callers clean up).
+unsafe extern "system" fn nothing() {}
+
+/// `d` with every function a no-op: only for the commands a recorder records.
+fn deaf(d: &ash::Device) -> ash::Device {
+    let load = |_: &CStr| nothing as *const () as *const c_void;
+    // SAFETY: the bench calls only `vkCmd*` through it, which return nothing.
+    unsafe { ash::Device::load_with(load, d.handle()) }
+}
+
+/// The ns a call takes on each of `threads` threads, over `ms`.
+fn per_call(
+    (w, dev): (&World, &Device),
+    threads: usize,
+    ms: u64,
+    (mute, lean): (bool, bool),
+    call: &(dyn Fn(&mut Recorder, u64) + Sync),
+) -> f64 {
+    let until = Instant::now() + Duration::from_millis(ms);
+    let one = || {
+        let mut best = f64::MAX;
+        while Instant::now() < until {
+            let mut r = w.recorder(dev);
+            r.lean = lean;
+            let real = mute.then(|| std::mem::replace(&mut r.dev, deaf(&dev.device)));
+            let t = Instant::now();
+            for i in 0..CALLS {
+                call(&mut r, i);
+                // (The tests' logs grow, which no list of the title's does.)
+                r.fence_log.clear();
+                r.exact_log.clear();
+            }
+            best = best.min(t.elapsed().as_nanos() as f64 / CALLS as f64);
+            if let Some(d) = real {
+                // The pass that the driver never heard of.
+                r.pass_open = false;
+                r.dev = d;
+            }
+            // (Dropped: never submitted.)
+        }
+        best
+    };
+    std::thread::scope(|s| {
+        let all: Vec<_> = (0..threads).map(|_| s.spawn(one)).collect();
+        all.into_iter().map(|t| t.join().unwrap()).sum::<f64>() / threads as f64
+    })
+}
+
+/// Prints what a draw and a dispatch cost; asserts nothing about time.
+#[test]
+fn vk_gpu_p99_bench_draw_and_dispatch() {
+    let Some(k) = crate::testkit::Kit::for_test() else {
+        return;
+    };
+    let dev = &k.dev;
+    let w = world(dev, "rec-cost");
+    let count = counter_pipeline(&w);
+    let tri = w.tri;
+    let buf = dev
+        .buffer(
+            1 << 20,
+            vk::BufferUsageFlags::INDEX_BUFFER | vk::BufferUsageFlags::VERTEX_BUFFER,
+            vk::MemoryPropertyFlags::DEVICE_LOCAL,
+        )
+        .unwrap();
+    let b = buf.buffer;
+    let begin = |r: &mut Recorder| {
+        setup(r, &w, 0);
+        let views: Vec<_> = (0..4).map(|s| (b, s * 65536, 65536, 16)).collect();
+        r.set_vertex_buffers(0, &views);
+        r.set_index_buffer(b, 0, 65536, vk::IndexType::UINT16);
+    };
+    let uav = ConsoleBarrier::Uav {
+        image: None,
+        buffer: None,
+    };
+    type Call<'a> = Box<dyn Fn(&mut Recorder, u64) + Sync + 'a>;
+    let calls: Vec<(&str, Call<'_>)> = vec![
+        (
+            "draw, nothing changed",
+            Box::new(|r, i| {
+                if i == 0 {
+                    begin(r);
+                }
+                r.draw_indexed(3, 1, 0, 0, 0);
+            }),
+        ),
+        (
+            "draw, a push word",
+            Box::new(|r, i| {
+                if i == 0 {
+                    begin(r);
+                }
+                r.set_pipeline(&tri);
+                r.set_user_data(Bind::Graphics, Stage::Pixel, 0, &[i as u32]);
+                r.draw_indexed(3, 1, 0, 0, 0);
+            }),
+        ),
+        (
+            "draw, a push word, index and one of 4 vertex buffers",
+            Box::new(|r, i| {
+                if i == 0 {
+                    begin(r);
+                }
+                r.set_pipeline(&tri);
+                r.set_user_data(Bind::Graphics, Stage::Pixel, 0, &[i as u32]);
+                r.set_index_buffer(b, i % 64 * 2, 4096, vk::IndexType::UINT16);
+                r.set_vertex_buffers(1, &[(b, i % 64 * 16, 4096, 16)]);
+                r.draw_indexed(3, 1, 0, 0, 0);
+            }),
+        ),
+        (
+            "dispatch, a root view",
+            Box::new(|r, i| {
+                r.set_pipeline(&count);
+                r.set_root_view(Bind::Compute, Stage::Compute, 0, 0x1000 + i * 256);
+                r.dispatch(1, 1, 1);
+            }),
+        ),
+        (
+            "dispatch, a root view and a barrier",
+            Box::new(|r, i| {
+                r.set_pipeline(&count);
+                r.set_root_view(Bind::Compute, Stage::Compute, 0, 0x1000 + i * 256);
+                r.barrier_scoped(&[uav], false);
+                r.dispatch(1, 1, 1);
+            }),
+        ),
+    ];
+    for (what, call) in &calls {
+        let mut out = format!("{what}:");
+        for threads in [1, 4] {
+            // In turns, the best of each.
+            let mut best = [f64::MAX; 4];
+            for _ in 0..4 {
+                for (i, b) in best.iter_mut().enumerate() {
+                    let how = (i & 1 != 0, i & 2 != 0);
+                    *b = b.min(per_call((&w, dev), threads, 80, how, call));
+                }
+            }
+            let [all, ours, lean, lean_ours] = best;
+            out += &format!(
+                " on {threads}: {all:.0} -> {lean:.0} ns (ours {ours:.0} -> {lean_ours:.0});"
+            );
+        }
+        eprintln!("{out}");
+    }
+    dev.free(&buf);
+    drop(calls);
+    w.end(dev);
+}
+
+/// What the driver takes for each command a draw or dispatch may need.
+/// Prints; asserts nothing about time.
+#[test]
+fn vk_gpu_p99_bench_driver_commands() {
+    let Some(k) = crate::testkit::Kit::for_test() else {
+        return;
+    };
+    let dev = &k.dev;
+    let w = world(dev, "driver-cost");
+    let count = counter_pipeline(&w);
+    let buf = dev
+        .buffer(
+            1 << 20,
+            vk::BufferUsageFlags::INDEX_BUFFER | vk::BufferUsageFlags::VERTEX_BUFFER,
+            vk::MemoryPropertyFlags::DEVICE_LOCAL,
+        )
+        .unwrap();
+    let (d, b) = (&dev.device, buf.buffer);
+    let bind = |cb, i: u64, n: usize| {
+        let at: [u64; 4] = std::array::from_fn(|s| s as u64 * 65536 + i % 64 * 16);
+        // SAFETY: recording; ranges inside the buffer.
+        unsafe {
+            d.cmd_bind_vertex_buffers2(
+                cb,
+                0,
+                &[b; 4][..n],
+                &at[..n],
+                Some(&[4096; 4][..n]),
+                Some(&[16; 4][..n]),
+            )
+        }
+    };
+    let mb = [vk::MemoryBarrier2::default()
+        .src_stage_mask(vk::PipelineStageFlags2::COMPUTE_SHADER)
+        .src_access_mask(vk::AccessFlags2::SHADER_WRITE)
+        .dst_stage_mask(vk::PipelineStageFlags2::COMPUTE_SHADER)
+        .dst_access_mask(vk::AccessFlags2::SHADER_READ)];
+    type Cmd<'a> = Box<dyn Fn(vk::CommandBuffer, u64) + 'a>;
+    // SAFETY (all): recording with the state `setup` and one call emitted.
+    let gfx: Vec<(&str, Cmd<'_>)> = vec![
+        (
+            "draw",
+            Box::new(|cb, _| unsafe { d.cmd_draw_indexed(cb, 3, 1, 0, 0, 0) }),
+        ),
+        (
+            "push 4 bytes",
+            Box::new(|cb, i| unsafe {
+                d.cmd_push_constants(
+                    cb,
+                    w.tri.layout,
+                    vk::ShaderStageFlags::ALL,
+                    16,
+                    &(i as u32).to_le_bytes(),
+                );
+            }),
+        ),
+        (
+            "push 32 bytes",
+            Box::new(|cb, i| unsafe {
+                d.cmd_push_constants(
+                    cb,
+                    w.tri.layout,
+                    vk::ShaderStageFlags::ALL,
+                    0,
+                    &[i as u8; 32],
+                );
+            }),
+        ),
+        (
+            "index buffer",
+            Box::new(|cb, i| unsafe {
+                d.cmd_bind_index_buffer(cb, b, i % 64 * 2, vk::IndexType::UINT16);
+            }),
+        ),
+        ("1 vertex buffer", Box::new(|cb, i| bind(cb, i, 1))),
+        ("4 vertex buffers", Box::new(|cb, i| bind(cb, i, 4))),
+        (
+            "graphics pipeline",
+            Box::new(|cb, _| unsafe {
+                d.cmd_bind_pipeline(cb, vk::PipelineBindPoint::GRAPHICS, w.tri.pipeline);
+            }),
+        ),
+        (
+            "topology",
+            Box::new(|cb, i| unsafe {
+                d.cmd_set_primitive_topology(
+                    cb,
+                    if i & 1 == 0 {
+                        vk::PrimitiveTopology::TRIANGLE_LIST
+                    } else {
+                        vk::PrimitiveTopology::TRIANGLE_STRIP
+                    },
+                );
+            }),
+        ),
+    ];
+    let compute: Vec<(&str, Cmd<'_>)> = vec![
+        (
+            "dispatch",
+            Box::new(|cb, _| unsafe { d.cmd_dispatch(cb, 1, 1, 1) }),
+        ),
+        (
+            "compute pipeline",
+            Box::new(|cb, _| unsafe {
+                d.cmd_bind_pipeline(cb, vk::PipelineBindPoint::COMPUTE, count.pipeline);
+            }),
+        ),
+        (
+            "compute barrier",
+            Box::new(|cb, _| unsafe {
+                d.cmd_pipeline_barrier2(cb, &vk::DependencyInfo::default().memory_barriers(&mb));
+            }),
+        ),
+    ];
+    let say = |set: &[(&str, Cmd<'_>)], pass: bool| {
+        for (what, cmd) in set {
+            // Alone, and with a draw or dispatch behind each.
+            let [alone, with] = [false, true].map(|behind| {
+                let mut best = f64::MAX;
+                for _ in 0..30 {
+                    let mut r = w.recorder(dev);
+                    if pass {
+                        setup(&mut r, &w, 0);
+                        r.set_index_buffer(b, 0, 65536, vk::IndexType::UINT16);
+                        r.draw_indexed(3, 1, 0, 0, 0);
+                    } else {
+                        r.set_pipeline(&count);
+                        r.dispatch(1, 1, 1);
+                    }
+                    let cb = r.cb();
+                    let t = Instant::now();
+                    for i in 0..CALLS {
+                        cmd(cb, i);
+                        if behind {
+                            set[0].1(cb, i);
+                        }
+                    }
+                    best = best.min(t.elapsed().as_nanos() as f64 / CALLS as f64);
+                }
+                best
+            });
+            eprintln!("{what}: {alone:.0} ns, with a call behind it {with:.0} ns");
+        }
+    };
+    say(&gfx, true);
+    say(&compute, false);
+    drop((gfx, compute));
+    dev.free(&buf);
+    w.end(dev);
+}
+
+/// What a command pool's reset takes, and the recording after it, with its
+/// memory kept and given back. Prints; asserts nothing about time.
+#[test]
+fn vk_gpu_p99_bench_arena_resets() {
+    let Some(k) = crate::testkit::Kit::for_test() else {
+        return;
+    };
+    let dev = &k.dev;
+    let d = &dev.device;
+    let w = world(dev, "reset-cost");
+    let count = counter_pipeline(&w);
+    for (calls, bufs) in [(500u64, 1), (4000, 1), (4000, 6), (12000, 1), (12000, 6)] {
+        let mut out = format!("{calls} dispatches in {bufs} buffers:");
+        for flags in [
+            vk::CommandPoolResetFlags::empty(),
+            vk::CommandPoolResetFlags::RELEASE_RESOURCES,
+        ] {
+            let ci = vk::CommandPoolCreateInfo::default()
+                .flags(vk::CommandPoolCreateFlags::TRANSIENT)
+                .queue_family_index(dev.family);
+            let (mut reset, mut rec) = (Vec::new(), Vec::new());
+            // SAFETY: a pool of ours, whose buffers are never submitted.
+            unsafe {
+                let pool = d.create_command_pool(&ci, None).unwrap();
+                let ai = vk::CommandBufferAllocateInfo::default()
+                    .command_pool(pool)
+                    .command_buffer_count(bufs);
+                let cbs = d.allocate_command_buffers(&ai).unwrap();
+                for _ in 0..12 {
+                    let t = Instant::now();
+                    for &cb in &cbs {
+                        begin_cb(d, cb).unwrap();
+                        w.heap
+                            .bind(dev, &w.samplers, cb, count.layout, count.bind_point);
+                        d.cmd_bind_pipeline(cb, count.bind_point, count.pipeline);
+                        for i in 0..calls / u64::from(bufs) {
+                            let at = (0x1000 + i * 256).to_le_bytes();
+                            let all = vk::ShaderStageFlags::ALL;
+                            d.cmd_push_constants(cb, count.layout, all, 0, &at);
+                            d.cmd_dispatch(cb, 1, 1, 1);
+                        }
+                        d.end_command_buffer(cb).unwrap();
+                    }
+                    rec.push(t.elapsed().as_nanos() as f64 / 1e3);
+                    let t = Instant::now();
+                    d.reset_command_pool(pool, flags).unwrap();
+                    reset.push(t.elapsed().as_nanos() as f64 / 1e3);
+                }
+                d.destroy_command_pool(pool, None);
+            }
+            for v in [&mut reset, &mut rec] {
+                v.sort_unstable_by(f64::total_cmp);
+            }
+            out += &format!(
+                " {flags:?} reset {:.0} us, recording {:.0} us;",
+                reset[6], rec[6]
+            );
+        }
+        eprintln!("{out}");
+    }
+    w.end(dev);
+}

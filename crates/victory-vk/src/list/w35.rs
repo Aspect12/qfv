@@ -168,6 +168,14 @@ impl PushMemo {
         Some((first, hi))
     }
 
+    /// The held block, to change as it is pushed, if it is one of `len` bytes
+    /// pushed with `layout`.
+    #[inline]
+    pub(super) fn held(&mut self, layout: vk::PipelineLayout, len: usize) -> Option<&mut [u8]> {
+        let ok = self.layout == Some(layout) && usize::from(self.len) == len;
+        ok.then(|| &mut self.bytes[..len])
+    }
+
     /// Updates the memo slice `[offset..offset + bytes.len()]` after a partial
     /// push under the same layout.
     #[inline]
