@@ -7,7 +7,9 @@
 //! them: how many pieces of the heaps the sync's threads did
 //! ([`super::piece`]), the records in them and how many had changed, and the
 //! longest that one piece took on any thread. Many pieces are a burst of the
-//! title's; one long piece is a thread that waited inside it.
+//! title's; one long piece is a thread that waited inside it. `mine=9/41`: the
+//! submitting thread did 9 of the 41 pieces itself; all of a large burst means
+//! that no helper came in time.
 
 use std::cell::Cell;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
@@ -51,6 +53,8 @@ const NAMES: [&str; 8] = [
 
 thread_local! {
     static PARTS: Cell<[u64; NAMES.len()]> = const { Cell::new([0; NAMES.len()]) };
+    /// Pieces that this thread has done, ever.
+    static MINE: Cell<u64> = const { Cell::new(0) };
 }
 
 /// The longest wait for a shard since the last sync began, on any thread.
@@ -77,6 +81,7 @@ pub(crate) fn shard_waited(from: Instant) {
 /// A thread did `pieces` pieces of `records` records, `changed` of them changed,
 /// the longest piece in `longest` ns.
 pub(super) fn pieces_done(pieces: u64, records: u64, changed: u64, longest: u64) {
+    MINE.set(MINE.get() + pieces);
     DONE[0].fetch_add(pieces, Relaxed);
     DONE[1].fetch_add(records, Relaxed);
     DONE[2].fetch_add(changed, Relaxed);
@@ -92,6 +97,8 @@ pub(super) struct Sync {
     cycles: u64,
     ticks: u64,
     joined_ns: u64,
+    /// The thread's [`MINE`] then.
+    mine: u64,
 }
 
 impl Sync {
@@ -104,6 +111,7 @@ impl Sync {
             cycles: crate::sync_join::thread_cycles(),
             ticks: tsc(),
             joined_ns: crate::sync_join::waited_ns(),
+            mine: MINE.get(),
         }
     }
 }
@@ -126,6 +134,7 @@ impl Drop for Sync {
                     &PARTS.with(Cell::get),
                     crate::sync_join::waited_ns().saturating_sub(self.joined_ns),
                     SHARD_WAIT_NS.load(Relaxed),
+                    MINE.get() - self.mine,
                     DONE.each_ref().map(|d| d.load(Relaxed)),
                 )
             );
@@ -139,6 +148,7 @@ fn line(
     parts: &[u64],
     joined_ns: u64,
     shard_ns: u64,
+    mine: u64,
     [pieces, records, changed, longest]: [u64; 4],
 ) -> String {
     let ms = |ns: u64| ns as f64 / 1e6;
@@ -152,7 +162,7 @@ fn line(
     }
     out + &format!(
         " (waited for joined helpers {:.2}, longest for a shard {:.2}; \
-         {pieces} pieces, {changed} of {records} records changed, longest piece {:.2})",
+         mine={mine}/{pieces} pieces, {changed} of {records} records changed, longest piece {:.2})",
         ms(joined_ns),
         ms(shard_ns),
         ms(longest)
@@ -181,12 +191,24 @@ mod tests {
                 &parts,
                 90_000,
                 0,
+                120,
                 [310, 79_360, 9_000, 2_400_000]
             ),
             "6.40 ms, on a processor 1% of it: ticks=6.10 pages=0.15 \
              (waited for joined helpers 0.09, longest for a shard 0.00; \
-             310 pieces, 9000 of 79360 records changed, longest piece 2.40)"
+             mine=120/310 pieces, 9000 of 79360 records changed, longest piece 2.40)"
         );
+    }
+
+    #[test]
+    fn a_threads_own_pieces_are_told_from_the_helpers() {
+        let before = MINE.get();
+        std::thread::scope(|s| {
+            s.spawn(|| pieces_done(7, 1792, 0, 5));
+        });
+        assert_eq!(MINE.get(), before, "another thread's");
+        pieces_done(3, 768, 0, 5);
+        assert_eq!(MINE.get() - before, 3);
     }
 
     #[test]

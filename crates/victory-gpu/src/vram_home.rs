@@ -757,6 +757,8 @@ struct Prefetch {
     done: u64,
     req_seq: u64,
     done_seq: u64,
+    /// A flush's early drain was left to the next one ([`ring_ww_coalesce`]).
+    left: bool,
 }
 
 #[cfg(windows)]
@@ -765,6 +767,7 @@ static PREFETCH: std::sync::Mutex<Prefetch> = std::sync::Mutex::new(Prefetch {
     done: 0,
     req_seq: 0,
     done_seq: 0,
+    left: false,
 });
 #[cfg(windows)]
 static PREFETCH_CV: std::sync::Condvar = std::sync::Condvar::new();
@@ -778,9 +781,11 @@ static PREFETCH_DONE_CV: std::sync::Condvar = std::sync::Condvar::new();
 static PREFETCH_NEED: AtomicU64 = AtomicU64::new(0);
 /// `[release kicks, helper drains, ns in them, takes that used a prefetch,
 /// ns takes waited for one, takes whose wait ran out, early kicks (H26),
-/// takes whose drain was done already (H26)]` since the last line.
+/// takes whose drain was done already (H26), early kicks left to the next
+/// one, and those that a release had to ask for after all
+/// ([`ring_ww_coalesce`])]` since the last line.
 #[cfg(windows)]
-static PREFETCH_DIAG: [AtomicU64; 8] = [const { AtomicU64::new(0) }; 8];
+static PREFETCH_DIAG: [AtomicU64; 10] = [const { AtomicU64::new(0) }; 10];
 
 #[cfg(windows)]
 fn prefetch_lock() -> std::sync::MutexGuard<'static, Prefetch> {
@@ -790,12 +795,14 @@ fn prefetch_lock() -> std::sync::MutexGuard<'static, Prefetch> {
 /// The prefetch's part of the ring line (and zeroes it).
 #[cfg(windows)]
 fn prefetch_report() -> String {
-    let d: [u64; 8] = std::array::from_fn(|i| PREFETCH_DIAG[i].swap(0, Relaxed));
+    let d: [u64; 10] = std::array::from_fn(|i| PREFETCH_DIAG[i].swap(0, Relaxed));
     format!(
-        "ww_async=on={} kicks={} early_kicks={} drains={} drain_ms={:.0} used={} ready={} ring_ww_wait_ms={:.1} timeouts={} wait_cap_us={}",
+        "ww_async=on={} kicks={} early_kicks={} left={} left_asked={} drains={} drain_ms={:.0} used={} ready={} ring_ww_wait_ms={:.1} timeouts={} wait_cap_us={}",
         ring_ww_async(),
         d[0],
         d[6],
+        d[8],
+        d[9],
         d[1],
         d[2] as f64 / 1e6,
         d[3],
@@ -866,6 +873,50 @@ fn prefetch_active() -> bool {
     ring_ww_async() && VK_RING[1].load(Relaxed) != 0 && prefetch_helper()
 }
 
+/// `VICTORY_VK_RING_WW_COALESCE` (on; `=0`: a drain for every flush): with the
+/// card far ahead ([`victory_vk::submit::card_far_ahead`]), a flush's early
+/// drain is left to the flush behind it, or to its release.
+///
+/// Why (run 2906): 2,978 drains of 0.31 ms for 2,163 takes. A flush whose pump
+/// is held (`submit_hold`: the card has 12 ms of work and more) goes out with
+/// the next one, in one release that takes the ring once. The drain for the
+/// first was done by then and the second asked for its own, which covers both:
+/// a drain covers all that was written before it.
+///
+/// Of two flushes at most one is left, so that a pair costs one drain, begun
+/// beside the second one's descriptor sync as ever. If no second comes, the
+/// release asks, and waits for the 0.3 ms; the card has 12 ms to go then. With
+/// less than that ahead nothing is left, and no take waits longer.
+#[cfg(windows)]
+fn ring_ww_coalesce() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        std::env::var("VICTORY_VK_RING_WW_COALESCE").map_or(true, |v| v.trim() != "0")
+    })
+}
+
+/// Whether a flush's early drain is left to the next one now, and notes it.
+#[cfg(windows)]
+fn leave_to_next() -> bool {
+    let far = || ring_ww_coalesce() && victory_vk::submit::card_far_ahead();
+    #[cfg(test)]
+    let far = || match tests::FAR.load(Relaxed) {
+        0 => far(),
+        f => f == 2,
+    };
+    if !far() {
+        return false;
+    }
+    let mut g = prefetch_lock();
+    // This is the second flush.
+    if g.left {
+        return false;
+    }
+    g.left = true;
+    PREFETCH_DIAG[8].fetch_add(1, Relaxed);
+    true
+}
+
 /// Asks the helper for a drain that covers every stamp up to the sequence
 /// now, unless one asked for since covers `need`. Whether it asked.
 #[cfg(windows)]
@@ -877,6 +928,8 @@ fn prefetch_request(need: u64) -> bool {
     g.req += 1;
     // Read under the lock: a drain asked for later reads a later sequence.
     g.req_seq = victory_vk::submit::ring_ww_seq();
+    // (What was left is covered too.)
+    g.left = false;
     drop(g);
     PREFETCH_CV.notify_all();
     true
@@ -892,7 +945,10 @@ fn prefetch_request(need: u64) -> bool {
 pub(crate) fn ring_prefetch_kick(k: RingPrefetch) {
     match k {
         RingPrefetch::Early { stamp } => {
-            if prefetch_active() && prefetch_request(stamp) {
+            if !prefetch_active() || leave_to_next() {
+                return;
+            }
+            if prefetch_request(stamp) {
                 PREFETCH_DIAG[6].fetch_add(1, Relaxed);
             }
         }
@@ -901,8 +957,10 @@ pub(crate) fn ring_prefetch_kick(k: RingPrefetch) {
                 PREFETCH_NEED.store(0, Relaxed);
                 return;
             }
+            let left = prefetch_lock().left;
             if prefetch_request(need) {
                 PREFETCH_DIAG[0].fetch_add(1, Relaxed);
+                PREFETCH_DIAG[9].fetch_add(left.into(), Relaxed);
             }
             PREFETCH_NEED.store(need, Relaxed);
         }
@@ -1830,6 +1888,70 @@ mod tests {
         }
         VK_RING[0].store(0, Relaxed);
         VK_RING[1].store(0, Relaxed);
+    }
+
+    /// Tests: `1` the card is near, `2` it is far ahead, `0` as it is.
+    #[cfg(windows)]
+    pub(super) static FAR: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+
+    /// `VICTORY_VK_RING_WW_COALESCE`: flushes with the card far ahead, two by
+    /// two in one release (as a held pump goes with the next), then one by one.
+    /// Every take has the pages of all its flushes; a pair costs one drain and
+    /// not two, and a flush alone still has its own.
+    #[cfg(windows)]
+    #[test]
+    fn serial_two_flushes_of_one_release_share_a_drain() {
+        let _serial = SERIAL_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        use std::collections::BTreeSet;
+        if !ring_ww_async() {
+            return;
+        }
+        const LEN: usize = 174 << 20;
+        const ROUNDS: usize = 100;
+        let ring = WatchedRing::new(LEN);
+        VK_RING[0].store(ring.base, Relaxed);
+        VK_RING[1].store(LEN, Relaxed);
+        let mut drains = Vec::new();
+        for (far, each) in [(1, 2), (2, 2), (1, 1), (2, 1)] {
+            FAR.store(far, Relaxed);
+            // (Whatever ran before is done.)
+            ring_prefetch_kick(RingPrefetch::Release {
+                want: true,
+                need: victory_vk::submit::ring_ww_stamp(),
+            });
+            take_vk_ring_vram_dirty_spans_prefetched();
+            let _ = prefetch_report();
+            for round in 0..ROUNDS {
+                let (mut want, mut need) = (BTreeSet::new(), 0);
+                for flush in 0..each {
+                    let pages = (0..9).map(|i| (round * 37 + flush * 911 + i * 101) % 40_000);
+                    pages.for_each(|p| {
+                        ring.write(p);
+                        want.insert(p);
+                    });
+                    need = victory_vk::submit::ring_ww_stamp();
+                    ring_prefetch_kick(RingPrefetch::Early { stamp: need });
+                    // Its title side, longer than a drain.
+                    let t = std::time::Instant::now();
+                    std::thread::sleep(std::time::Duration::from_micros(700));
+                    while FAR.load(Relaxed) == 1 && prefetch_lock().done_seq < need {
+                        assert!(t.elapsed().as_secs() < 5);
+                        std::thread::yield_now();
+                    }
+                }
+                ring_prefetch_kick(RingPrefetch::Release { want: true, need });
+                let (spans, _) = take_vk_ring_vram_dirty_spans_prefetched();
+                let got = WatchedRing::pages(&spans);
+                assert!(want.is_subset(&got), "round {round}: {:?}", &want - &got);
+            }
+            let n = PREFETCH_DIAG[1].load(Relaxed);
+            eprintln!("far={}, {each} a release: {}", far == 2, prefetch_report());
+            drains.push(n as usize);
+        }
+        FAR.store(0, Relaxed);
+        VK_RING[0].store(0, Relaxed);
+        VK_RING[1].store(0, Relaxed);
+        assert_eq!(drains, [2 * ROUNDS, ROUNDS, ROUNDS, ROUNDS]);
     }
 
     /// The spans as they were made before [`take_spans`], bit by bit.
