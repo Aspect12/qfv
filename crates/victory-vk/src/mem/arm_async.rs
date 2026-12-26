@@ -322,7 +322,7 @@ mod tests {
                 self.0.lock().unwrap().extend_from_slice(ops);
             }
         }
-        const N: u32 = 100;
+        const N: u32 = 200;
         let base = 0x8_0000_0000;
         let all = Range::new(base, u64::from(N) * PAGE);
         let e = Arc::new(Engine::new(all));
@@ -357,7 +357,11 @@ mod tests {
         // Nothing pushed: nothing to wait for but the job's start.
         t.wait_pushes(std::iter::empty());
         assert!(seen.lock().unwrap().is_empty());
-        let chunk = victory_mem::engine::p99::ARM_CHUNK as u32;
+        let chunk = if p99::arm_coalesce_on() {
+            p99::ARM_RUN_MAX as u32
+        } else {
+            p99::ARM_CHUNK as u32
+        };
         for k in 0..N.div_ceil(chunk) {
             go.send(()).unwrap();
             let last = ((k + 1) * chunk).min(N) - 1;

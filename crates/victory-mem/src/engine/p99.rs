@@ -21,6 +21,9 @@
 //!   does it, [`ARM_CHUNK_SHARED`] new pages at a time. The submitting thread
 //!   slept until `vk-arm` got a processor, and the pool that copies the new
 //!   pages went at the pace of the one thread that guards them.
+//! - `VICTORY_VK_ARM_COALESCE`: the new pages are guarded in the order of
+//!   their addresses, a run of them (up to [`ARM_RUN_MAX`]) at once, where that
+//!   takes fewer OS calls (`engine/arm_parts.rs`).
 //! - `VICTORY_VK_REL_PAR_MIN_KB` (512; `0`: no floor): fewer bytes are hashed
 //!   on the submitting thread. Waking the pool cost more than it saved.
 //! - `VICTORY_MEM_NAME_COVER`: `begin_submission` passes over a strong name
@@ -62,6 +65,12 @@ pub fn arm_help_on() -> bool {
     on(&ON, "VICTORY_VK_ARM_HELP")
 }
 
+/// `VICTORY_VK_ARM_COALESCE` (default on).
+pub fn arm_coalesce_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    on(&ON, "VICTORY_VK_ARM_COALESCE")
+}
+
 /// `VICTORY_MEM_NAME_COVER` (default on).
 pub fn name_cover_on() -> bool {
     #[cfg(test)]
@@ -87,8 +96,12 @@ pub const NAME_COVER_MIN: u64 = 64 * crate::PAGE;
 /// a thread that copies pages waits for no more than this many.
 pub const ARM_CHUNK_SHARED: usize = 8;
 
-/// The most pages one call of the protector gets from an arm on the helper
-/// (under 64, a call holds only its own pages' protect shards).
+/// The most pages of one run in a call of the protector. (From 64 on a call
+/// takes every protect shard; it is one OS call then.)
+pub const ARM_RUN_MAX: usize = 64;
+
+/// The most pages one call of the protector gets from an arm on the helper, but
+/// for a longer run (under 64, a call holds only its own pages' protect shards).
 pub const ARM_CHUNK: usize = 32;
 
 /// The fewest bytes the release hashes on its pool

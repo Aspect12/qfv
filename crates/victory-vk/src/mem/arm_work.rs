@@ -10,7 +10,7 @@
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, PoisonError};
 
-use victory_mem::engine::{ArmOps, p99};
+use victory_mem::engine::ArmOps;
 use victory_mem::{Engine, PhysPage};
 
 const FREE: u8 = 0;
@@ -22,10 +22,9 @@ pub(super) struct ArmWork {
     ops: ArmOps,
     /// Who needs a part may take it.
     help: bool,
-    /// Ops in a part of re-arms, pages in a part of new pages.
-    sizes: [usize; 2],
-    /// Parts of re-arms: the first ones. The rest are new pages'.
-    rearms: usize,
+    /// The ends of the parts of re-arms, the first ones, and of those of the new
+    /// pages ([`Engine::arm_parts`]).
+    ends: [Vec<usize>; 2],
     parts: Box<[AtomicU8]>,
     /// No part before this one is free.
     next: AtomicUsize,
@@ -37,29 +36,13 @@ pub(super) struct ArmWork {
 
 impl ArmWork {
     pub(super) fn new(engine: Arc<Engine>, ops: ArmOps, help: bool) -> ArmWork {
-        // Asynchronous arms call the protector for a few pages at a time; else
-        // the re-arms are one call.
-        let few = p99::arm_fresh_async_on();
-        let sizes = [
-            if few {
-                p99::ARM_CHUNK
-            } else {
-                ops.ops().len().max(1)
-            },
-            if help {
-                p99::ARM_CHUNK_SHARED
-            } else {
-                p99::ARM_CHUNK
-            },
-        ];
-        let rearms = ops.ops().len().div_ceil(sizes[0]);
-        let n = rearms + ops.fresh().len().div_ceil(sizes[1]);
+        let ends = engine.arm_parts(&ops, help);
+        let n = ends[0].len() + ends[1].len();
         ArmWork {
             engine,
             ops,
             help,
-            sizes,
-            rearms,
+            ends,
             parts: (0..n).map(|_| AtomicU8::new(FREE)).collect(),
             next: AtomicUsize::new(0),
             panicked: AtomicBool::new(false),
@@ -75,7 +58,7 @@ impl ArmWork {
 
     /// The parts of the re-arms.
     pub(super) fn rearm_parts(&self) -> std::ops::Range<usize> {
-        0..self.rearms
+        0..self.ends[0].len()
     }
 
     pub(super) fn all_parts(&self) -> std::ops::Range<usize> {
@@ -84,7 +67,7 @@ impl ArmWork {
 
     /// The part of the new page at place `k` of [`fresh`](Self::fresh).
     pub(super) fn part_of(&self, k: usize) -> usize {
-        self.rearms + k / self.sizes[1]
+        self.ends[0].len() + self.ends[1].partition_point(|&end| end <= k)
     }
 
     /// Takes the free parts in turn until none is left.
@@ -123,12 +106,11 @@ impl ArmWork {
             }
         }
         let _finish = Finish(self, i);
-        let part = |i: usize, size: usize, len: usize| i * size..((i + 1) * size).min(len);
-        let (rearm, fresh) = if i < self.rearms {
-            (part(i, self.sizes[0], self.ops.ops().len()), 0..0)
-        } else {
-            let k = i - self.rearms;
-            (0..0, part(k, self.sizes[1], self.ops.fresh().len()))
+        let part = |ends: &[usize], i: usize| i.checked_sub(1).map_or(0, |b| ends[b])..ends[i];
+        let [rearms, new] = &self.ends;
+        let (rearm, fresh) = match i.checked_sub(rearms.len()) {
+            None => (part(rearms, i), 0..0),
+            Some(k) => (0..0, part(new, k)),
         };
         self.engine.arm_protect_part(&self.ops, rearm, fresh);
         true

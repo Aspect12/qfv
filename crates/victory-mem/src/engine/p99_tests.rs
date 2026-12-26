@@ -716,12 +716,15 @@ fn p99_a_section_dropped_under_an_arm_leaves_no_guard() {
     assert_eq!(n, 2 * N);
     e.backed_many(&back);
     let ops = e.arm_split_fresh(&plan, true).expect("newly backed");
+    let mut armed = 0;
     e.arm_protect_steps(&ops, &mut |k| {
-        if k == p99::ARM_CHUNK {
+        if armed == 0 && k > 0 {
+            armed = k;
             assert!(e.guards.tracked(pg(0)).is_some());
             assert_eq!(e.drop_section(SectionId(1)).len() as u32, N);
         }
     });
+    assert!((1..N as usize).contains(&armed), "{armed} at first");
     for p in 0..N {
         assert_eq!(
             e.guards.tracked(pg(p)),

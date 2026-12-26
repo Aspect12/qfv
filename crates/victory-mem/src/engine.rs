@@ -96,6 +96,7 @@
 use std::cell::{Cell, RefCell};
 use std::collections::HashSet;
 
+mod arm_parts;
 mod census;
 #[cfg(test)]
 mod claim_4k_tests;
@@ -310,6 +311,8 @@ pub struct ArmOps {
     /// Pages newly backed, not in the guard table as such yet
     /// ([`Engine::arm_split_fresh`]).
     fresh: Vec<PhysPage>,
+    /// [`p99::arm_coalesce_on`] when the arm was split.
+    joined: bool,
     /// [`crate::w28b::on`] when the arm was split (its counters' side).
     on: bool,
 }
@@ -320,8 +323,16 @@ impl ArmOps {
         ArmOps {
             ops,
             fresh: Vec::new(),
+            joined: p99::arm_coalesce_on(),
             on: crate::w28b::on(),
         }
+    }
+
+    /// As with `VICTORY_VK_ARM_COALESCE` so (tests and benchmarks of either way).
+    #[doc(hidden)]
+    pub fn joined(mut self, on: bool) -> ArmOps {
+        self.joined = on;
+        self
     }
 
     /// The page ops to protect.
@@ -899,6 +910,8 @@ pub struct Engine {
     /// H32 ([`Engine::set_rearm_opt`]): `VICTORY_VK_TEX_REARM_OPT` (0: the
     /// env's, 1 off, 2 on).
     rearm_opt: std::sync::atomic::AtomicU8,
+    /// What protecting a run of pages costs, for [`arm_parts`].
+    run_cost: arm_parts::RunCost,
     /// H32: `VICTORY_VK_TEX_REARM_BUSY_MAX` (`u8::MAX`: the env's).
     rearm_busy_max: std::sync::atomic::AtomicU8,
 }
@@ -1212,6 +1225,7 @@ impl Engine {
             unpin_log_on: std::sync::atomic::AtomicBool::new(false),
             unpin_log: Mutex::new(Vec::new()),
             rearm_opt: std::sync::atomic::AtomicU8::new(0),
+            run_cost: Default::default(),
             rearm_busy_max: std::sync::atomic::AtomicU8::new(u8::MAX),
         }
     }
@@ -2129,6 +2143,7 @@ impl Engine {
         Some(ArmOps {
             ops,
             fresh: Vec::new(),
+            joined: p99::arm_coalesce_on(),
             on,
         })
     }
@@ -2195,6 +2210,7 @@ impl Engine {
         Some(ArmOps {
             ops: rest,
             fresh: Vec::new(),
+            joined: p99::arm_coalesce_on(),
             on,
         })
     }
@@ -2225,6 +2241,10 @@ impl Engine {
             return None;
         };
         ops.fresh = fresh;
+        if ops.joined {
+            // Pages that follow one another, for one OS call ([`arm_parts`]).
+            ops.fresh.sort_unstable();
+        }
         Some(ops)
     }
 
@@ -2241,7 +2261,7 @@ impl Engine {
     /// read from then on.
     ///
     /// With [`p99::arm_fresh_async_on`] the protector is called for
-    /// [`p99::ARM_CHUNK`] pages at a time: it holds the title's view list over
+    /// [`p99::ARM_CHUNK`] pages, or a run of them ([`arm_parts`]), at a time: it holds the title's view list over
     /// a call, and a title thread that maps pages or resolves a fault waits
     /// for it.
     pub fn arm_protect_steps(&self, ops: &ArmOps, step: &mut dyn FnMut(usize)) {
@@ -2252,18 +2272,18 @@ impl Engine {
         };
         let t2 = std::time::Instant::now();
         let os0 = os_protects_now();
-        if p99::arm_fresh_async_on() && !ops.ops.is_empty() {
-            for some in ops.ops.chunks(p99::ARM_CHUNK) {
-                protector.protect_as(Vp::Arm, some);
-            }
-        } else {
-            protector.protect_as(Vp::Arm, &ops.ops);
+        let [rearms, fresh] = self.arm_parts(ops, false);
+        if rearms.is_empty() {
+            protector.protect_as(Vp::Arm, &[]);
+        }
+        for some in arm_parts::ranges(&rearms) {
+            protector.protect_as(Vp::Arm, &ops.ops[some]);
         }
         step(0);
-        let (mut done, mut n_ops) = (0, 0);
-        for some in ops.fresh.chunks(p99::ARM_CHUNK) {
-            n_ops += self.arm_fresh_some(protector.as_ref(), some);
-            done += some.len();
+        let mut n_ops = 0;
+        for some in arm_parts::ranges(&fresh) {
+            let done = some.end;
+            n_ops += self.arm_fresh_some(protector.as_ref(), &ops.fresh[some]);
             step(done);
         }
         crate::w28b::add(ops.on, crate::w28b::C_ARM_OPS, n_ops);
@@ -2293,7 +2313,9 @@ impl Engine {
         let mut backed = self.pages.backed_pages(some).into_iter();
         live.retain(|_| backed.next() == Some(true));
         let now = self.guards.arm_fresh(&live);
+        let os0 = os_protects_now();
         protector.protect_as(Vp::Arm, &now);
+        self.note_run_cost(&live, os_protects_now().saturating_sub(os0));
         drop(held);
         now.len() as u64
     }
