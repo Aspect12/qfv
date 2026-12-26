@@ -307,6 +307,9 @@ pub struct SubmissionPlan {
 /// [`Engine::arm_protect`].
 pub struct ArmOps {
     ops: Vec<GuardOp>,
+    /// Pages newly backed, not in the guard table as such yet
+    /// ([`Engine::arm_split_fresh`]).
+    fresh: Vec<PhysPage>,
     /// [`crate::w28b::on`] when the arm was split (its counters' side).
     on: bool,
 }
@@ -316,6 +319,7 @@ impl ArmOps {
     pub fn for_tests(ops: Vec<GuardOp>) -> ArmOps {
         ArmOps {
             ops,
+            fresh: Vec::new(),
             on: crate::w28b::on(),
         }
     }
@@ -323,6 +327,16 @@ impl ArmOps {
     /// The page ops to protect.
     pub fn ops(&self) -> &[GuardOp] {
         &self.ops
+    }
+
+    /// The newly backed pages to arm, in the order they are armed.
+    pub fn fresh(&self) -> &[PhysPage] {
+        &self.fresh
+    }
+
+    /// Nothing to protect.
+    pub fn is_empty(&self) -> bool {
+        self.ops.is_empty() && self.fresh.is_empty()
     }
 }
 
@@ -901,6 +915,27 @@ pub struct ClaimWrittenCounters {
 
 /// Sub-phase ns totals of `begin_submission`: [name, drain, plan, take, parked].
 static BEGIN_SUB_NS: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
+
+/// The names of [`take_begin_sub_max`]'s parts: `begin.hot` is the pre-judge
+/// of the hot units and their record in the log.
+pub const BEGIN_SUB_NAMES: [&str; 6] = [
+    "begin.name",
+    "begin.hot",
+    "begin.drain",
+    "begin.plan",
+    "begin.take",
+    "begin.park",
+];
+/// Each part's longest single time since [`take_begin_sub_max`].
+static BEGIN_SUB_MAX: [AtomicU64; 6] = [const { AtomicU64::new(0) }; 6];
+
+/// The part of `begin_submission` with the longest single time since the
+/// last call, and that time (ns).
+pub fn take_begin_sub_max() -> (&'static str, u64) {
+    let ns: [u64; 6] = std::array::from_fn(|i| BEGIN_SUB_MAX[i].swap(0, Ordering::Relaxed));
+    let i = (0..ns.len()).max_by_key(|&i| ns[i]).unwrap_or(0);
+    (BEGIN_SUB_NAMES[i], ns[i])
+}
 
 /// Takes and zeroes the `begin_submission` sub-phase ns totals:
 /// `[name, drain, plan, take, parked]`.
@@ -1765,6 +1800,7 @@ impl Engine {
             self.gpu_read.class_c.select(&named_c)
         };
         let t_name = t0.elapsed().as_nanos() as u64;
+        let t_hot = std::time::Instant::now();
         // Hot units stay open, so their writes are pushed every submission
         // unless `skip_hot` (back-to-back batch in the same `pump_batches`).
         let hot = {
@@ -1787,6 +1823,7 @@ impl Engine {
             self.log.record_phys(&hot, Producer::Guard);
         }
         let t1 = std::time::Instant::now();
+        let t_hot = (t1 - t_hot).as_nanos() as u64;
         let (drained, mut push, t_drain, t_plan) = {
             // One step for CPU readers (see `pushed`).
             let mut pushed = locked(&self.pushed);
@@ -1824,6 +1861,12 @@ impl Engine {
             self.drop_kept(&mut hot_kept, |p| gave.contains(&p));
         }
         let t_parked = t4.elapsed().as_nanos() as u64;
+        for (max, ns) in BEGIN_SUB_MAX
+            .iter()
+            .zip([t_name, t_hot, t_drain, t_plan, t_take, t_parked])
+        {
+            max.fetch_max(ns, Ordering::Relaxed);
+        }
         BEGIN_SUB_NS[0].fetch_add(t_name, Ordering::Relaxed);
         BEGIN_SUB_NS[1].fetch_add(t_drain, Ordering::Relaxed);
         BEGIN_SUB_NS[2].fetch_add(t_plan, Ordering::Relaxed);
@@ -2051,7 +2094,11 @@ impl Engine {
         carry.hot = hot;
         carry.unkept = unkept;
         drop(carry);
-        Some(ArmOps { ops, on })
+        Some(ArmOps {
+            ops,
+            fresh: Vec::new(),
+            on,
+        })
     }
 
     /// [`arm_split`](Engine::arm_split) for a release that newly backed pages
@@ -2113,23 +2160,97 @@ impl Engine {
         carry.hot = hot;
         carry.unkept = unkept;
         drop(carry);
-        Some(ArmOps { ops: rest, on })
+        Some(ArmOps {
+            ops: rest,
+            fresh: Vec::new(),
+            on,
+        })
+    }
+
+    /// [`arm_split_backed`](Engine::arm_split_backed) with nothing of the
+    /// newly backed pages done here ([`p99::arm_fresh_async_on`]; `None`,
+    /// nothing done, as there): they are left in the returned ops, and
+    /// [`arm_protect_steps`](Engine::arm_protect_steps) takes them a few at a
+    /// time, each few's table step and protect under their protect shards, as
+    /// `arm` does for all. Until then such a page is what it was before it
+    /// was backed: a store to it is in the bytes the release reads after the
+    /// page's step, and is recorded for a watch that covers it.
+    pub fn arm_split_fresh(&self, plan: &SubmissionPlan, on: bool) -> Option<ArmOps> {
+        if !p99::arm_fresh_async_on() {
+            return None;
+        }
+        self.protector.get()?;
+        let fresh = {
+            let mut carry = locked(&self.carry);
+            if carry.backed.is_empty() {
+                return None;
+            }
+            std::mem::take(&mut carry.backed)
+        };
+        // `carry.backed` is empty now: this is the arm without them.
+        let Some(mut ops) = self.arm_split(plan, on) else {
+            locked(&self.carry).backed.extend(fresh);
+            return None;
+        };
+        ops.fresh = fresh;
+        Some(ops)
     }
 
     /// Wave 28B: the protect of an [`arm_split`](Engine::arm_split) (on
     /// any thread; the protector's own locks order it against faults and
     /// other protects, as when `arm` calls it on the submitting thread).
     pub fn arm_protect(&self, ops: &ArmOps) {
+        self.arm_protect_steps(ops, &mut |_| {});
+    }
+
+    /// [`arm_protect`](Engine::arm_protect), telling `step` how far it is:
+    /// `step(0)` once the re-arms are done, then `step(k)` once the first `k`
+    /// of [`ArmOps::fresh`] are armed. The bytes of what a step covers may be
+    /// read from then on.
+    ///
+    /// With [`p99::arm_fresh_async_on`] the protector is called for
+    /// [`p99::ARM_CHUNK`] pages at a time: it holds the title's view list over
+    /// a call, and a title thread that maps pages or resolves a fault waits
+    /// for it.
+    pub fn arm_protect_steps(&self, ops: &ArmOps, step: &mut dyn FnMut(usize)) {
         let Some(protector) = self.protector.get() else {
+            step(0);
+            step(ops.fresh.len());
             return;
         };
         let t2 = std::time::Instant::now();
         let os0 = os_protects_now();
-        protector.protect_as(Vp::Arm, &ops.ops);
+        if p99::arm_fresh_async_on() && !ops.ops.is_empty() {
+            for some in ops.ops.chunks(p99::ARM_CHUNK) {
+                protector.protect_as(Vp::Arm, some);
+            }
+        } else {
+            protector.protect_as(Vp::Arm, &ops.ops);
+        }
+        step(0);
+        let (mut done, mut n_ops) = (0, 0);
+        for some in ops.fresh.chunks(p99::ARM_CHUNK) {
+            let held = self.lock_protect_pages(some);
+            // A section dropped since has no backing any more, and its guards
+            // are forgotten under these shards: either before now (its pages
+            // are left out here) or after.
+            let mut live: Vec<PhysPage> = some.to_vec();
+            let mut backed = self.pages.backed_pages(some).into_iter();
+            live.retain(|_| backed.next() == Some(true));
+            let now = self.guards.arm_fresh(&live);
+            protector.protect_as(Vp::Arm, &now);
+            drop(held);
+            n_ops += now.len() as u64;
+            done += some.len();
+            step(done);
+        }
+        crate::w28b::add(ops.on, crate::w28b::C_ARM_OPS, n_ops);
         let ns = t2.elapsed().as_nanos() as u64;
         {
-            use crate::w23b::{A_VP_NS, ARM, add, side};
-            add(&ARM[side(crate::w23b::on())], A_VP_NS, ns);
+            use crate::w23b::{A_OPS, A_VP_NS, ARM, add, side};
+            let k = &ARM[side(crate::w23b::on())];
+            add(k, A_VP_NS, ns);
+            add(k, A_OPS, n_ops);
         }
         crate::w28b::add(ops.on, crate::w28b::C_ARM_VP_NS, ns);
         crate::w28b::add(

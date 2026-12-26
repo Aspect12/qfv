@@ -1531,47 +1531,11 @@ pub(crate) fn sync_ring_vram(
     let Some(&(host_buf, vram_buf, len)) = RING_VRAM_DMA.get() else {
         return 0;
     };
-
-    let coalesce_on = {
-        static ON: OnceLock<bool> = OnceLock::new();
-        *ON.get_or_init(|| {
-            std::env::var("VICTORY_VK_RING_COALESCE_BATCH").map_or(true, |v| v != "0")
-        })
-    };
-    if coalesce_on && p.skip_ring_sync {
+    if ring_coalesce_on() && p.skip_ring_sync {
         SKIPPED.fetch_add(1, Relaxed);
         return 0;
     }
-    if let Some(qc) = Q_CALLS.get(p.queue_idx as usize) {
-        qc.fetch_add(1, Relaxed);
-    }
-
-    let t0 = std::time::Instant::now();
-    // H24 Cut 1: the drain this release kicked on `vk-ring-ww`, if any
-    // (`vram_home::ring_ww_async`); `wait_ns` of `ww_ns` waited for it.
-    #[cfg(windows)]
-    let (mut regions, wait_ns) = crate::vram_home::take_vk_ring_vram_dirty_spans_prefetched();
-    #[cfg(not(windows))]
-    let (mut regions, wait_ns): (Vec<ash::vk::BufferCopy>, u64) = (Vec::new(), 0);
-    let ww_ns = t0.elapsed().as_nanos() as u64;
-    WW_NS.fetch_add(ww_ns, Relaxed);
-    WW_WAIT_NS.fetch_add(wait_ns, Relaxed);
-    if regions.is_empty() {
-        EMPTY.fetch_add(1, Relaxed);
-        return wait_ns;
-    }
-    let mut total_bytes = 0u64;
-    regions.retain_mut(|r| {
-        let off = r.src_offset;
-        r.size = r.size.min(len.saturating_sub(off));
-        if r.size == 0 {
-            return false;
-        }
-        total_bytes += r.size;
-        MIN_OFF.fetch_min(off, Relaxed);
-        MAX_END.fetch_max(off + r.size, Relaxed);
-        true
-    });
+    let (regions, wait_ns, total_bytes) = ring_regions(p.queue_idx as usize, len);
     if regions.is_empty() {
         return wait_ns;
     }
@@ -1629,6 +1593,85 @@ pub(crate) fn sync_ring_vram(
     wait_ns
 }
 
+/// `VICTORY_VK_RING_COALESCE_BATCH` (default on): one ring sync a pump.
+fn ring_coalesce_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var("VICTORY_VK_RING_COALESCE_BATCH").map_or(true, |v| v != "0"))
+}
+
+/// The ring's written pages as copies inside its `len` bytes, taken; the ns
+/// waited for the write-watch prefetch; the copies' bytes.
+fn ring_regions(queue_idx: usize, len: u64) -> (Vec<ash::vk::BufferCopy>, u64, u64) {
+    use ring_dma_stats::*;
+    if let Some(qc) = Q_CALLS.get(queue_idx) {
+        qc.fetch_add(1, Relaxed);
+    }
+    let t0 = std::time::Instant::now();
+    // H24 Cut 1: the drain this release kicked on `vk-ring-ww`, if any
+    // (`vram_home::ring_ww_async`); `wait_ns` of `ww_ns` waited for it.
+    #[cfg(windows)]
+    let (mut regions, wait_ns) = crate::vram_home::take_vk_ring_vram_dirty_spans_prefetched();
+    #[cfg(not(windows))]
+    let (mut regions, wait_ns): (Vec<ash::vk::BufferCopy>, u64) = (Vec::new(), 0);
+    WW_NS.fetch_add(t0.elapsed().as_nanos() as u64, Relaxed);
+    WW_WAIT_NS.fetch_add(wait_ns, Relaxed);
+    if regions.is_empty() {
+        EMPTY.fetch_add(1, Relaxed);
+        return (regions, wait_ns, 0);
+    }
+    let mut total_bytes = 0u64;
+    regions.retain_mut(|r| {
+        let off = r.src_offset;
+        r.size = r.size.min(len.saturating_sub(off));
+        if r.size == 0 {
+            return false;
+        }
+        total_bytes += r.size;
+        MIN_OFF.fetch_min(off, Relaxed);
+        MAX_END.fetch_max(off + r.size, Relaxed);
+        true
+    });
+    (regions, wait_ns, total_bytes)
+}
+
+/// The submitter's early ring sync (`victory_vk::submit::ring_early_on`): what
+/// [`sync_ring_vram`] would copy for this release on the copy lane, taken
+/// before the memory half. `Later` while the release's write-watch drain is
+/// not done in a moment (`vram_home::ring_prefetch_soon`): the hook takes it.
+pub(crate) fn take_ring_early(queue_idx: usize) -> victory_vk::submit::RingEarly {
+    use ring_dma_stats::*;
+    use victory_vk::submit::RingEarly;
+    let Some(&(src, dst, len)) = RING_VRAM_DMA.get() else {
+        return RingEarly::Later;
+    };
+    if !ring_coalesce_on() {
+        return RingEarly::Later;
+    }
+    let t0 = std::time::Instant::now();
+    #[cfg(windows)]
+    if !crate::vram_home::ring_prefetch_soon() {
+        LATER.fetch_add(1, Relaxed);
+        return RingEarly::Later;
+    }
+    let waited = t0.elapsed().as_nanos() as u64;
+    let (regions, wait_ns, bytes) = ring_regions(queue_idx, len);
+    victory_vk::submit::note_ring_sync(waited + wait_ns, t0.elapsed().as_nanos() as u64);
+    if regions.is_empty() {
+        return RingEarly::Taken(None);
+    }
+    EARLY.fetch_add(1, Relaxed);
+    TX_SUBS.fetch_add(1, Relaxed);
+    SUBS.fetch_add(1, Relaxed);
+    COPIES.fetch_add(regions.len() as u64, Relaxed);
+    BYTES.fetch_add(bytes, Relaxed);
+    ring_dma_line();
+    RingEarly::Taken(Some(victory_vk::mem::release::RingCopies {
+        src,
+        dst,
+        regions,
+    }))
+}
+
 /// [`sync_ring_vram`]'s counters since its last 10 s line.
 mod ring_dma_stats {
     use std::sync::OnceLock;
@@ -1636,6 +1679,10 @@ mod ring_dma_stats {
     pub(super) static SUBS: AtomicU64 = AtomicU64::new(0);
     /// H18a: of `SUBS`, the DMAs handed to the copy lane.
     pub(super) static TX_SUBS: AtomicU64 = AtomicU64::new(0);
+    /// Of `SUBS`, the DMAs sent before the memory half; and the releases whose
+    /// drain was not done in time for that.
+    pub(super) static EARLY: AtomicU64 = AtomicU64::new(0);
+    pub(super) static LATER: AtomicU64 = AtomicU64::new(0);
     pub(super) static EMPTY: AtomicU64 = AtomicU64::new(0);
     pub(super) static SKIPPED: AtomicU64 = AtomicU64::new(0);
     pub(super) static Q_CALLS: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
@@ -1684,6 +1731,8 @@ fn ring_dma_line() {
         let tx = victory_vk::submit::ring_tx_counts();
         tracing::info!(
             subs,
+            early = EARLY.swap(0, Relaxed),
+            not_early = LATER.swap(0, Relaxed),
             transfer_q = tx_subs > 0,
             tx_subs,
             tx = format_args!("{}/{}/{}/{}", tx[0], tx[1], tx[2], tx[3]),

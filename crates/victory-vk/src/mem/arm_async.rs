@@ -9,20 +9,33 @@
 //! a store after the protect faults and is logged for the next release, as
 //! with the inline arm. A ticket that is dropped waits too.
 //!
+//! A release that newly backs pages leaves those to the helper too
+//! (`VICTORY_VK_ARM_FRESH_ASYNC`, [`Engine::arm_split_fresh`]). The helper does
+//! the re-arms first, then the new pages in order, and the release waits for
+//! what it reads next only: the re-arms before it hashes the pushes
+//! ([`ArmTicket::wait_pushes`]), each new page before it copies that page
+//! ([`ArmTicket::wait_fresh`]).
+//!
 //! One helper, FIFO: a second release (another queue's) queues behind the
 //! first. If the helper can't be started, the protect runs inline.
 
 use std::collections::VecDeque;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock, PoisonError};
 
-use victory_mem::Engine;
 use victory_mem::engine::ArmOps;
+use victory_mem::{Engine, PhysPage};
 
 struct Job {
     engine: Arc<Engine>,
     ops: ArmOps,
+    steps: Arc<Steps>,
 }
+
+/// How far a job is: 0 not begun, `1 + k` once the re-arms and the first `k`
+/// new pages are done, `usize::MAX` once it is over.
+#[derive(Default)]
+struct Steps(AtomicUsize);
 
 #[derive(Default)]
 struct State {
@@ -82,14 +95,21 @@ fn run(h: &'static Helper) {
             }
         };
         let ok = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            job.engine.arm_protect(&job.ops);
+            job.engine.arm_protect_steps(&job.ops, &mut |k| {
+                job.steps.0.store(1 + k, Ordering::Release);
+                // The lock: a waiter that saw the old step is asleep by then.
+                drop(lock(h));
+                h.finished.notify_all();
+            });
         }))
         .is_ok();
+        let steps = job.steps.clone();
         drop(job);
         let mut s = lock(h);
         if !ok {
             s.panicked = true;
         }
+        steps.0.store(usize::MAX, Ordering::Release);
         h.done.fetch_add(1, Ordering::Release);
         drop(s);
         h.finished.notify_all();
@@ -103,9 +123,72 @@ pub(crate) struct ArmTicket {
     n: u64,
     /// Its counters' side.
     on: bool,
+    steps: Arc<Steps>,
+    /// The new pages, each with its place in the helper's order.
+    fresh: victory_mem::fxhash::FxHashMap<PhysPage, usize>,
 }
 
 impl ArmTicket {
+    /// Nothing under way.
+    fn done(on: bool) -> ArmTicket {
+        ArmTicket {
+            n: 0,
+            on,
+            steps: Arc::default(),
+            fresh: Default::default(),
+        }
+    }
+
+    /// Waits until the job's step is `at` or later.
+    fn wait_step(&self, at: usize) {
+        if self.n == 0 || self.steps.0.load(Ordering::Acquire) >= at {
+            return;
+        }
+        let Some(h) = helper() else {
+            return;
+        };
+        let mut spins = 0u32;
+        while spins < 2000 {
+            if self.steps.0.load(Ordering::Acquire) >= at {
+                return;
+            }
+            std::hint::spin_loop();
+            spins += 1;
+        }
+        let mut s = lock(h);
+        while self.steps.0.load(Ordering::Acquire) < at {
+            s = h.finished.wait(s).unwrap_or_else(PoisonError::into_inner);
+        }
+    }
+
+    /// Waits until the bytes of the pushed `pages` may be read: for the
+    /// re-arms, and for any of them that is newly backed.
+    pub(crate) fn wait_pushes(&self, pages: impl Iterator<Item = PhysPage>) {
+        if self.n == 0 {
+            return;
+        }
+        let t = std::time::Instant::now();
+        let at = if self.fresh.is_empty() {
+            1
+        } else {
+            1 + pages
+                .filter_map(|p| self.fresh.get(&p))
+                .map(|&k| k + 1)
+                .max()
+                .unwrap_or(0)
+        };
+        self.wait_step(at);
+        victory_mem::w28b::add_since(self.on, victory_mem::w28b::C_ARM_WAIT_NS, t);
+    }
+
+    /// Waits until the bytes of the newly backed `page` may be read (any
+    /// thread; a page that is not this job's: for the whole job).
+    pub(crate) fn wait_fresh(&self, page: PhysPage) {
+        if self.n != 0 {
+            self.wait_step(self.fresh.get(&page).map_or(usize::MAX, |&k| k + 2));
+        }
+    }
+
     /// Waits for the protect (once; later calls return at once).
     pub(crate) fn wait(&mut self) {
         let n = std::mem::take(&mut self.n);
@@ -167,34 +250,43 @@ pub(crate) fn arm(engine: &Arc<Engine>, plan: &victory_mem::SubmissionPlan, on: 
     if on
         && let Some(ops) = engine
             .arm_split(plan, on)
+            .or_else(|| engine.arm_split_fresh(plan, on))
             .or_else(|| engine.arm_split_backed(plan, on))
     {
-        if ops.ops().is_empty() {
+        if ops.is_empty() {
             // Nothing to wait for: the protector's (empty) call inline, as
             // `arm` makes it.
             engine.arm_protect(&ops);
-            return ArmTicket { n: 0, on };
+            return ArmTicket::done(on);
         }
         let Some(h) = helper() else {
             victory_mem::w28b::add(on, victory_mem::w28b::C_ARM_INLINE, 1);
             engine.arm_protect(&ops);
-            return ArmTicket { n: 0, on };
+            return ArmTicket::done(on);
         };
         victory_mem::w28b::add(on, victory_mem::w28b::C_ARM_ASYNC, 1);
+        let steps = Arc::<Steps>::default();
+        let fresh = ops.fresh().iter().copied().zip(0..).collect();
         let n = {
             let mut s = lock(h);
             s.jobs.push_back(Job {
                 engine: engine.clone(),
                 ops,
+                steps: steps.clone(),
             });
             s.queued += 1;
             s.queued
         };
         h.work.notify_one();
-        return ArmTicket { n, on };
+        return ArmTicket {
+            n,
+            on,
+            steps,
+            fresh,
+        };
     }
     engine.arm(plan);
-    ArmTicket { n: 0, on }
+    ArmTicket::done(on)
 }
 
 #[cfg(test)]
@@ -255,12 +347,14 @@ mod tests {
                 s.jobs.push_back(Job {
                     engine: e.clone(),
                     ops,
+                    steps: Arc::default(),
                 });
                 s.queued += 1;
                 s.queued
             };
             h.work.notify_one();
-            let mut t = ArmTicket { n, on: true };
+            let mut t = ArmTicket::done(true);
+            t.n = n;
             t.wait();
             assert_eq!(
                 seen.lock().unwrap().len(),
@@ -268,5 +362,71 @@ mod tests {
                 "the protect ran before the wait returned"
             );
         }
+    }
+
+    /// Newly backed pages on the helper: a page's wait returns once that
+    /// page's own protect ran, with the rest still to come; the re-arms are
+    /// first; the ticket's wait covers them all.
+    #[test]
+    fn vk_cpu_p99_a_new_page_is_waited_for_alone() {
+        use victory_mem::guard::GuardOp;
+        use victory_mem::{Backing, PAGE, Range, SectionId};
+        /// Records the ops; past the first call, waits to be let go.
+        struct Gated(
+            Arc<Mutex<Vec<GuardOp>>>,
+            Mutex<std::sync::mpsc::Receiver<()>>,
+        );
+        impl victory_mem::engine::Protector for Gated {
+            fn protect(&self, ops: &[GuardOp]) {
+                if ops.is_empty() {
+                    return;
+                }
+                let _ = self.1.lock().unwrap().recv();
+                self.0.lock().unwrap().extend_from_slice(ops);
+            }
+        }
+        const N: u32 = 100;
+        let base = 0x8_0000_0000;
+        let all = Range::new(base, u64::from(N) * PAGE);
+        let e = Arc::new(Engine::new(all));
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let (go, gate) = std::sync::mpsc::channel();
+        e.set_protector(Box::new(Gated(seen.clone(), Mutex::new(gate))));
+        let page = |n: u32| PhysPage {
+            section: SectionId(1),
+            page: n,
+        };
+        for n in 0..N {
+            e.map(base + u64::from(n) * PAGE, page(n));
+        }
+        let plan = e.begin_submission(1, &[all]);
+        let backed: Vec<_> = plan
+            .back
+            .iter()
+            .map(|&p| {
+                let page = p.page;
+                (p, Backing { block: 1, page })
+            })
+            .collect();
+        assert_eq!(backed.len() as u32, N);
+        e.backed_many(&backed);
+        let mut t = arm(&e, &plan, true);
+        // Dropped before the ticket, so a failed check cannot leave it waiting.
+        let go = go;
+        // Nothing pushed: nothing to wait for but the job's start.
+        t.wait_pushes(std::iter::empty());
+        assert!(seen.lock().unwrap().is_empty());
+        let chunk = victory_mem::engine::p99::ARM_CHUNK as u32;
+        for k in 0..N.div_ceil(chunk) {
+            go.send(()).unwrap();
+            let last = ((k + 1) * chunk).min(N) - 1;
+            t.wait_fresh(page(last));
+            let n = seen.lock().unwrap().len() as u32;
+            assert_eq!(n, last + 1, "its own chunk, and no later one");
+            // The last pages are not in the guard table before their turn.
+            assert!(k != 0 || e.guards.tracked(page(N - 1)).is_none());
+        }
+        t.wait();
+        assert_eq!(seen.lock().unwrap().len() as u32, N);
     }
 }

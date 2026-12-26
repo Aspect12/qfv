@@ -1337,12 +1337,15 @@ impl RemapSrc {
 static REL_SUB_NS: [AtomicU64; 13] = [const { AtomicU64::new(0) }; 13];
 /// The phases' names in the slow-frame line, and `begin_submission`'s after
 /// them.
-const REL_SUB_NAMES: [&str; 14] = [
+const REL_SUB_NAMES: [&str; 15] = [
     "arm", "binds", "bytes", "hash", "judge", "copy", "prep", "post", "reclaim", "back", "backed",
-    "flush", "cbase", "begin",
+    "flush", "cbase", "begin", "fill",
 ];
 /// Each phase's longest single time since [`take_frame_phase_max`].
-static REL_SUB_MAX: [AtomicU64; 14] = [const { AtomicU64::new(0) }; 14];
+static REL_SUB_MAX: [AtomicU64; 15] = [const { AtomicU64::new(0) }; 15];
+/// The fills of newly backed pages (ns), and in [`REL_SUB_MAX`] their longest:
+/// with the hash after them, they were `hash`.
+static REL_FILL_NS: AtomicU64 = AtomicU64::new(0);
 
 /// Phase `i` took `ns`.
 fn rel_sub(i: usize, ns: u64) {
@@ -1354,12 +1357,18 @@ fn rel_sub(i: usize, ns: u64) {
 /// call, and that time (ns): what a slow frame's `mem_before` was. `post`
 /// holds `flush` and `cbase`: it is named only if neither is most of it.
 pub fn take_frame_phase_max() -> (&'static str, u64) {
-    longest_phase(std::array::from_fn(|i| {
+    let longest = longest_phase(std::array::from_fn(|i| {
         REL_SUB_MAX[i].swap(0, Ordering::Relaxed)
-    }))
+    }));
+    let begin = victory_mem::engine::take_begin_sub_max();
+    // `begin` by its longest part, when that is most of it.
+    if longest.0 == "begin" && begin.1 * 2 > longest.1 {
+        return (begin.0, longest.1);
+    }
+    longest
 }
 
-fn longest_phase(mut ns: [u64; 14]) -> (&'static str, u64) {
+fn longest_phase(mut ns: [u64; 15]) -> (&'static str, u64) {
     let inside = ns[11].max(ns[12]);
     if inside * 2 > ns[7] {
         ns[7] = 0;
@@ -1526,7 +1535,8 @@ fn take_rel_sub_report() -> String {
         a[2] as f64 / 1e6,
         a[3] as f64 / 1e6,
     ) + &format!(
-        " reback={}/{} reback_age=[{}/{}/{}/{}] late={}",
+        " fill={:.0}ms reback={}/{} reback_age=[{}/{}/{}/{}] late={}",
+        REL_FILL_NS.swap(0, Ordering::Relaxed) as f64 / 1e6,
         REBACK[0].swap(0, Ordering::Relaxed),
         REBACK[1].swap(0, Ordering::Relaxed),
         REBACK_AGE[0].swap(0, Ordering::Relaxed),
@@ -3080,9 +3090,12 @@ impl MemRelease {
         };
         let mut zeros: Vec<u64> = Vec::new();
         let mut gone = vec![false; pages.len()];
-        // Guards before bytes (module doc): the arm's protect is done before
-        // the first byte of this submission is read.
-        armed.wait();
+        // Guards before bytes (module doc): the protect of the pushed pages is
+        // done before their first byte is read, that of a filled page before
+        // that page's (`wait_fresh`, below).
+        let t_armed = std::time::Instant::now();
+        armed.wait_pushes(pushes.iter().map(|p| p.0.page));
+        rel_sub(0, t_armed.elapsed().as_nanos() as u64);
         // Wave 33: fused single `with_page_bytes` pass — parallel hash into a
         // reusable TLS scratch buffer (zero 800 KB alloc/zero per sub), batch
         // `judge_prehashed_opt` inside the same closure (`XPageBytes::with`
@@ -3097,13 +3110,13 @@ impl MemRelease {
                 const { std::cell::RefCell::new(Vec::new()) };
         }
         let t_wpb = std::time::Instant::now();
-        let mut par_hash_ns = 0u64;
+        let (mut fill_ns, mut par_hash_ns) = (0u64, 0u64);
         let mut judge_ns = 0u64;
         let mut copy_ns = 0u64;
         engine.with_page_bytes(&pages, &mut |ptrs| {
             let t_ph = std::time::Instant::now();
             if threads > 1 && fills.len() >= 8 {
-                let mut jobs: Vec<(usize, usize)> = Vec::with_capacity(fills.len());
+                let mut jobs: Vec<(PhysPage, usize, usize)> = Vec::with_capacity(fills.len());
                 for (i, &(page, dst)) in fills.iter().enumerate() {
                     let k = pages.binary_search(&page).expect("listed page");
                     match ptrs[k] {
@@ -3111,7 +3124,7 @@ impl MemRelease {
                             if let Some(dst_ptr) =
                                 sink.reserve(dst, PAGE, (fills.len() - i) as u64 * PAGE)
                             {
-                                jobs.push((p.as_ptr() as usize, dst_ptr as usize));
+                                jobs.push((page, p.as_ptr() as usize, dst_ptr as usize));
                             }
                         }
                         None => {
@@ -3130,6 +3143,7 @@ impl MemRelease {
                         threads,
                     )
                     .min(nf);
+                    let armed = &armed;
                     par_run(w28, fill_threads, nf, |tid, nthreads| {
                         let step = nf.div_ceil(nthreads);
                         let lo = tid * step;
@@ -3137,7 +3151,8 @@ impl MemRelease {
                             return;
                         }
                         let hi = (lo + step).min(nf);
-                        for &(src, dst) in &jobs[lo..hi] {
+                        for &(page, src, dst) in &jobs[lo..hi] {
+                            armed.wait_fresh(page);
                             // SAFETY: each `src` is a pinned `PAGE` title page,
                             // each `dst` is a disjoint reserved staging slice.
                             unsafe {
@@ -3155,6 +3170,7 @@ impl MemRelease {
                     let k = pages.binary_search(&page).expect("listed page");
                     match ptrs[k] {
                         Some(p) => {
+                            armed.wait_fresh(page);
                             // SAFETY: `PageBytes::with` gives `PAGE` readable
                             // bytes at `p` for the length of this call.
                             let bytes =
@@ -3168,6 +3184,8 @@ impl MemRelease {
                     }
                 }
             }
+            fill_ns = t_ph.elapsed().as_nanos() as u64;
+            let t_ph = std::time::Instant::now();
             for (k, ptr) in ptrs.iter().enumerate() {
                 if ptr.is_none() {
                     gone[k] = true;
@@ -3401,19 +3419,22 @@ impl MemRelease {
                 });
             });
         });
+        armed.wait();
         let wpb_total = t_wpb.elapsed().as_nanos() as u64;
         rel_sub(
             2,
-            wpb_total.saturating_sub(par_hash_ns + judge_ns + copy_ns),
+            wpb_total.saturating_sub(fill_ns + par_hash_ns + judge_ns + copy_ns),
         );
         rel_sub(3, par_hash_ns);
+        REL_FILL_NS.fetch_add(fill_ns, Ordering::Relaxed);
+        REL_SUB_MAX[14].fetch_max(fill_ns, Ordering::Relaxed);
         rel_sub(4, judge_ns);
         rel_sub(5, copy_ns);
         victory_mem::w28b::add(w28, victory_mem::w28b::C_HASH_NS, par_hash_ns);
         victory_mem::w28b::add(
             w28,
             victory_mem::w28b::C_WPB_NS,
-            wpb_total.saturating_sub(par_hash_ns + judge_ns + copy_ns),
+            wpb_total.saturating_sub(fill_ns + par_hash_ns + judge_ns + copy_ns),
         );
         counters.filled_bytes = (fills.len() as u64) * PAGE;
         counters.gone_pages = gone.iter().filter(|g| **g).count() as u64;
@@ -4001,6 +4022,9 @@ pub(crate) mod tests {
         /// handed out: a title thread's `map`/`unmap` landing in the middle
         /// of a release (the release reads title bytes only through here).
         hook: Mutex<Option<Box<dyn FnOnce() + Send>>>,
+        /// Non-zero: a title store of this byte at the start of each page
+        /// lands just before the page's write guard does.
+        late_store: std::sync::atomic::AtomicU8,
     }
 
     impl FakeBytes {
@@ -4066,11 +4090,19 @@ pub(crate) mod tests {
         }
     }
 
-    /// A protector that only records its calls.
-    struct Prot(Arc<Events>);
+    /// A protector that records its calls (and makes the late stores).
+    struct Prot(Arc<Events>, Arc<FakeBytes>);
 
     impl Protector for Prot {
         fn protect(&self, ops: &[GuardOp]) {
+            let late = self.1.late_store.load(Ordering::SeqCst);
+            if late != 0 && !ops.is_empty() {
+                // Slow, so that a reader that does not wait is early.
+                std::thread::sleep(std::time::Duration::from_millis(3));
+                for o in ops.iter().filter(|o| o.to == Protect::WriteGuard) {
+                    self.1.patch(o.page, 0, &[late; 16]);
+                }
+            }
             self.0.push(Ev::Protect(ops.to_vec()));
         }
     }
@@ -4185,10 +4217,11 @@ pub(crate) mod tests {
                 pages: Mutex::new(HashMap::new()),
                 events: events.clone(),
                 hook: Mutex::new(None),
+                late_store: Default::default(),
             });
             engine.set_page_bytes(Box::new(Bytes(bytes.clone())));
             if guards {
-                engine.set_protector(Box::new(Prot(events.clone())));
+                engine.set_protector(Box::new(Prot(events.clone(), bytes.clone())));
             }
             let staging = Arc::new(StagingRing::new(&k.dev, ring.0, ring.1).expect("ring"));
             let pool = shared_pool(k);
@@ -4580,19 +4613,17 @@ pub(crate) mod tests {
         rig.events.take();
         let prep = rig.before(&[&list]);
         let evs = rig.events.take();
-        let first_protect = evs.iter().find(|(_, e)| matches!(e, Ev::Protect(_)));
-        let first_read = evs.iter().find(|(_, e)| matches!(e, Ev::Read(_)));
-        let (Some((protect_at, protect)), Some((read_at, _))) = (first_protect, first_read) else {
-            panic!("expected an arm and a read of the page's bytes: {evs:?}");
-        };
-        assert!(protect_at < read_at, "a byte was read before arm: {evs:?}");
-        let Ev::Protect(ops) = protect else {
-            unreachable!()
-        };
+        // (That its bytes are read after its protect:
+        // `vk_gpu_p99_a_filled_page_is_read_after_its_own_protect`; the pages
+        // may be asked for before.)
         assert!(
-            ops.iter()
-                .any(|o| o.page == p0 && o.to == Protect::WriteGuard),
-            "arm write-guards the newly backed page: {ops:?}"
+            evs.iter().any(|(_, e)| matches!(e, Ev::Protect(ops)
+                if ops.iter().any(|o| o.page == p0 && o.to == Protect::WriteGuard))),
+            "arm write-guards the newly backed page: {evs:?}"
+        );
+        assert!(
+            evs.iter().any(|(_, e)| matches!(e, Ev::Read(_))),
+            "the page's bytes are read: {evs:?}"
         );
         rig.submit(&prep);
         rig.after(prep, &[&list]);
@@ -4615,6 +4646,40 @@ pub(crate) mod tests {
         rig.submit(&prep);
         rig.after(prep, &[&list]);
         rig.finish();
+    }
+
+    /// Newly backed pages armed on the helper while the release goes on
+    /// (`VICTORY_VK_ARM_FRESH_ASYNC`): a store that lands just before a page's
+    /// guard is in the bytes the card gets, whether one page is filled or a
+    /// burst on the pool's threads. No later release would push it.
+    #[test]
+    fn vk_gpu_p99_a_filled_page_is_read_after_its_own_protect() {
+        let Some(k) = Kit::for_test() else { return };
+        let rig = Rig::new(k, 3, RING, true);
+        let mut next = 0u32;
+        for (round, n) in [(1u8, 1u32), (2, 150), (3, 5), (4, 40)] {
+            let first = next;
+            next += n;
+            for p in first..next {
+                rig.page_at(u64::from(p), p, round);
+            }
+            rig.bytes.late_store.store(0x80 + round, Ordering::SeqCst);
+            let named = Range::new(rig.va(u64::from(first)), u64::from(n) * PAGE);
+            let list = recorded(&[named], &[]);
+            let prep = rig.before(&[&list]);
+            assert_eq!(prep.counters.filled_bytes, u64::from(n) * PAGE);
+            rig.bytes.late_store.store(0, Ordering::SeqCst);
+            rig.submit(&prep);
+            rig.after(prep, &[&list]);
+            let mut want = pattern(round, 0x100);
+            want[..16].fill(0x80 + round);
+            for p in first..next {
+                let got = rig.pool_read(rig.va(u64::from(p)), 0x100);
+                same(&got, &want, &format!("round {round}: page {p}"));
+            }
+        }
+        rig.finish();
+        k.vvl_check().unwrap();
     }
 
     /// Wave 28B: a store fault opens a unit of a backed page; the next
@@ -5282,7 +5347,7 @@ pub(crate) mod tests {
 
     #[test]
     fn vk_cpu_the_longest_phase_of_a_release_is_named() {
-        let mut ns = [1u64; 14];
+        let mut ns = [1u64; 15];
         ns[3] = 20;
         assert_eq!(longest_phase(ns), ("hash", 20));
         // `post` holds the bind flush.

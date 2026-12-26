@@ -536,6 +536,8 @@ struct BackedInfo {
     backing: Backing,
     /// The frame of the take that last named it.
     stamp: u32,
+    /// That take's number ([`Inner::takes`]): it counts a page once.
+    take: u32,
 }
 
 /// The cold-path state, behind the table's mutex. Invariants:
@@ -742,7 +744,9 @@ struct Inner {
     done_words: Vec<Vec<u32>>,
     /// This table's stride and stagger (tests), not the process's.
     done_force: Option<(u32, bool)>,
-    /// The take's dedupe, kept for its capacity (WPR 1320: a new set each
+    /// Takes so far (wrapping): [`BackedInfo::take`].
+    takes: u32,
+    /// The take's dedupe of the pages to back, kept for its capacity (WPR 1320: a new set each
     /// take spent ~6% of the submit thread growing).
     seen: HashSet<PhysPage>,
     /// Virtual pages with an entry in `map`.
@@ -1470,6 +1474,8 @@ impl PageTable {
         let use_done = done_on();
         self.clear_done_for(&mut inner, frame);
         let (stride, stagger) = Self::done_rule(&inner);
+        inner.takes = inner.takes.wrapping_add(1).max(1);
+        let take = inner.takes;
         let mut out = NewlyNamed::default();
         let mut seen = std::mem::take(&mut inner.seen);
         seen.clear();
@@ -1499,21 +1505,24 @@ impl PageTable {
                         now_done |= 1u64 << (i % 64);
                         continue;
                     };
-                    if !seen.insert(phys) {
-                        continue;
-                    }
                     match inner.backed.get_mut(&phys) {
+                        // Seen at another alias in this take: not marked, a
+                        // later take does it.
+                        Some(info) if info.take == take => {}
                         Some(info) => {
-                            info.stamp = frame;
                             out.stamped += 1;
+                            info.stamp = frame;
+                            info.take = take;
                             now_done |= 1u64 << (i % 64);
                         }
-                        None => out.back.push(phys),
+                        None => {
+                            if seen.insert(phys) {
+                                out.back.push(phys);
+                            }
+                        }
                     }
                 }
                 if use_done && now_done != 0 {
-                    // Aliases seen before in this take were skipped above
-                    // (`seen`) and are not marked: a later take does them.
                     if self.done[w].fetch_or(now_done, Ordering::AcqRel) == 0 {
                         let phase = if stagger { done_phase(w, stride) } else { 0 };
                         if inner.done_words.len() <= phase {
@@ -1550,6 +1559,15 @@ impl PageTable {
             return;
         }
         let since = inner.done_frame.map_or(u32::MAX, |d| frame.wrapping_sub(d));
+        // A frame a little behind: a list another queue held over the end of
+        // its frame. The words due by the later frame are cleared already,
+        // and the stamps stay within the stride. It cleared all of them, and
+        // the frame's own next release a share again: every such release
+        // looked the title's whole named set up (65,536 pages: 3.4 ms a
+        // frame for 0.27, `p99_bench_take_with_queues_a_frame_apart`).
+        if stagger && inner.done_frame.is_some() && since.wrapping_neg() <= stride {
+            return;
+        }
         for (phase, words) in inner.done_words.iter_mut().enumerate() {
             // How many frames ago this phase's turn was, seen from `frame`.
             let ago = (frame % stride + stride - phase as u32 % stride) % stride;
@@ -1614,7 +1632,14 @@ impl PageTable {
             return false;
         }
         let stamp = inner.frame;
-        let prev = inner.backed.insert(phys, BackedInfo { backing: b, stamp });
+        let prev = inner.backed.insert(
+            phys,
+            BackedInfo {
+                backing: b,
+                stamp,
+                take: 0,
+            },
+        );
         inner.rev.edit(b, |s| s.page = Some(phys));
         if let Some(prev) = prev.filter(|p| p.backing != b) {
             inner.rev.edit(prev.backing, |s| {
@@ -1670,7 +1695,14 @@ impl PageTable {
                 on_result(phys, b, false);
                 continue;
             }
-            let prev = inner.backed.insert(phys, BackedInfo { backing: b, stamp });
+            let prev = inner.backed.insert(
+                phys,
+                BackedInfo {
+                    backing: b,
+                    stamp,
+                    take: 0,
+                },
+            );
             inner.rev.edit(b, |s| s.page = Some(phys));
             if let Some(prev) = prev.filter(|p| p.backing != b) {
                 inner.rev.edit(prev.backing, |s| {
@@ -2282,6 +2314,7 @@ impl PageTable {
                     BackedInfo {
                         backing: Backing { block: 0, page: 0 },
                         stamp: 0,
+                        take: 0,
                     },
                 );
                 let mut pages: Vec<(PhysPage, BackedInfo)> = vec![none; n + n / 16];
