@@ -375,3 +375,163 @@ fn vk_gpu_p99_bench_arena_resets() {
     }
     w.end(dev);
 }
+
+/// The memory of the process that a recorded call takes and keeps, after a plain reset and after one that gives it back: what
+/// `w22a::Budget`'s number is from. Prints; asserts nothing.
+#[test]
+fn vk_gpu_p99_bench_arena_memory() {
+    let Some(k) = crate::testkit::Kit::for_test() else {
+        return;
+    };
+    let dev = &k.dev;
+    let d = &dev.device;
+    let w = world(dev, "reset-mem");
+    let count = counter_pipeline(&w);
+    // (The driver keeps it in the process: `VK_EXT_memory_budget` shows none.)
+    let used = || -> i64 {
+        let m = std::fs::read_to_string("/proc/self/statm").unwrap_or_default();
+        let pages = m.split(' ').nth(1).and_then(|v| v.parse().ok());
+        pages.unwrap_or(0i64) * 4096
+    };
+    // (One size a process: the driver keeps for the next what one gave back.)
+    let size = std::env::var("VICTORY_TEST_CALLS").ok();
+    for calls in [size.and_then(|v| v.parse().ok()).unwrap_or(1000u64)] {
+        let pools = (400_000 / calls).min(200);
+        let before = used();
+        let ci = vk::CommandPoolCreateInfo::default()
+            .flags(vk::CommandPoolCreateFlags::TRANSIENT)
+            .queue_family_index(dev.family);
+        // SAFETY: pools of ours, whose buffers are never submitted.
+        unsafe {
+            let all: Vec<_> = (0..pools)
+                .map(|_| {
+                    let pool = d.create_command_pool(&ci, None).unwrap();
+                    let ai = vk::CommandBufferAllocateInfo::default()
+                        .command_pool(pool)
+                        .command_buffer_count(1);
+                    let cb = d.allocate_command_buffers(&ai).unwrap()[0];
+                    begin_cb(d, cb).unwrap();
+                    w.heap
+                        .bind(dev, &w.samplers, cb, count.layout, count.bind_point);
+                    d.cmd_bind_pipeline(cb, count.bind_point, count.pipeline);
+                    for i in 0..calls {
+                        let at = (0x1000 + i * 256).to_le_bytes();
+                        let all = vk::ShaderStageFlags::ALL;
+                        d.cmd_push_constants(cb, count.layout, all, 0, &at);
+                        d.cmd_dispatch(cb, 1, 1, 1);
+                    }
+                    d.end_command_buffer(cb).unwrap();
+                    pool
+                })
+                .collect();
+            let n = (pools * calls) as i64;
+            let per = |now: i64| (now - before) / n;
+            let full = per(used());
+            for &p in &all {
+                d.reset_command_pool(p, vk::CommandPoolResetFlags::empty())
+                    .unwrap();
+            }
+            let plain = per(used());
+            for &p in &all {
+                d.reset_command_pool(p, vk::CommandPoolResetFlags::RELEASE_RESOURCES)
+                    .unwrap();
+            }
+            let given = per(used());
+            for p in all {
+                d.destroy_command_pool(p, None);
+            }
+            eprintln!(
+                "{pools} pools of {calls} calls, bytes a call: recorded {full:?}, plain reset {plain:?}, released {given:?}"
+            );
+        }
+    }
+    w.end(dev);
+}
+
+/// The resets of ten pools, reused 128 times each for the same recordings (six
+/// of 300 calls, then 2,000, 2,000, 5,000 and 12,000 in six buffers), by the
+/// rule of before and by the one with 64 reuses (`w22a::Kept`). Prints; asserts
+/// how many give their memory back.
+#[test]
+fn vk_gpu_p99_bench_arena_rules() {
+    let Some(k) = crate::testkit::Kit::for_test() else {
+        return;
+    };
+    let dev = &k.dev;
+    let d = &dev.device;
+    let w = world(dev, "reset-rules");
+    let count = counter_pipeline(&w);
+    const SIZES: [(u32, u32); 10] = [
+        (300, 1),
+        (300, 1),
+        (300, 1),
+        (300, 1),
+        (300, 1),
+        (300, 1),
+        (2000, 1),
+        (2000, 1),
+        (5000, 1),
+        (12_000, 6),
+    ];
+    let ci = vk::CommandPoolCreateInfo::default()
+        .flags(vk::CommandPoolCreateFlags::TRANSIENT)
+        .queue_family_index(dev.family);
+    let mut released = Vec::new();
+    for every in [0, 64] {
+        let kept = w22a::Kept::default();
+        let (mut ns, mut n) = ([0u64; 2], [0u32; 2]);
+        // SAFETY: pools of ours, whose buffers are never submitted.
+        unsafe {
+            let mut pools: Vec<_> = SIZES
+                .iter()
+                .map(|&(_, bufs)| {
+                    let pool = d.create_command_pool(&ci, None).unwrap();
+                    let ai = vk::CommandBufferAllocateInfo::default()
+                        .command_pool(pool)
+                        .command_buffer_count(bufs);
+                    (pool, d.allocate_command_buffers(&ai).unwrap(), 0)
+                })
+                .collect();
+            for reuse in 1..=128 {
+                for ((pool, cbs, mine), (calls, bufs)) in pools.iter_mut().zip(SIZES) {
+                    for &cb in cbs.iter() {
+                        begin_cb(d, cb).unwrap();
+                        w.heap
+                            .bind(dev, &w.samplers, cb, count.layout, count.bind_point);
+                        d.cmd_bind_pipeline(cb, count.bind_point, count.pipeline);
+                        for i in 0..calls / bufs {
+                            let at = (0x1000 + u64::from(i) * 256).to_le_bytes();
+                            let all = vk::ShaderStageFlags::ALL;
+                            d.cmd_push_constants(cb, count.layout, all, 0, &at);
+                            d.cmd_dispatch(cb, 1, 1, 1);
+                        }
+                        d.end_command_buffer(cb).unwrap();
+                    }
+                    let keep = kept.keep(every, reuse, bufs as usize, calls, mine);
+                    let flags = match keep {
+                        true => vk::CommandPoolResetFlags::empty(),
+                        false => vk::CommandPoolResetFlags::RELEASE_RESOURCES,
+                    };
+                    let t = Instant::now();
+                    d.reset_command_pool(*pool, flags).unwrap();
+                    ns[usize::from(!keep)] += t.elapsed().as_nanos() as u64;
+                    n[usize::from(!keep)] += 1;
+                }
+            }
+            for (pool, _, _) in pools {
+                d.destroy_command_pool(pool, None);
+            }
+        }
+        eprintln!(
+            "every={every}: {} plain resets {} us, {} releases {} us: {:.1} us a reset",
+            n[0],
+            ns[0] / 1000,
+            n[1],
+            ns[1] / 1000,
+            (ns[0] + ns[1]) as f64 / 1e3 / f64::from(n[0] + n[1])
+        );
+        released.push(n[1]);
+    }
+    assert_eq!(released, [8 * 16 + 2 * 128, 10 * 2]);
+    w.end(dev);
+}

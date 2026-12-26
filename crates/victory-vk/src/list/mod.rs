@@ -1147,6 +1147,8 @@ pub struct CmdArena {
     recorded: u32,
     /// Resets of the pool so far (`trim`: every 64th releases its memory).
     reuses: u32,
+    /// The calls that the pool keeps memory for (`w22a::Kept`).
+    kept_calls: u32,
     /// The pool was reset and its first command buffer begun by the pool's
     /// reset thread ([`CmdArenaPool::give_back`]): the next recording starts
     /// on it with no driver call ([`Recorder::begin`]).
@@ -1240,6 +1242,7 @@ impl CmdArena {
             rv_global: None,
             recorded: 0,
             reuses: 0,
+            kept_calls: 0,
             begun: None,
             trips: Vec::new(),
             views: Vec::new(),
@@ -1757,6 +1760,11 @@ struct Resets {
     /// Wave 22A: resets that kept the pool's memory where `mode` would
     /// have released it.
     kept_resets: AtomicU64,
+    /// What the pools keep memory for.
+    kept: w22a::Kept,
+    /// The driver's time in the resets that kept the memory and in those that
+    /// gave it back, ns (the 10 s line).
+    reset_ns: [AtomicU64; 2],
     /// Resets by the thread and by checkouts (the 10 s line).
     by_thread: AtomicU64,
     by_checkout: AtomicU64,
@@ -1788,16 +1796,14 @@ impl Resets {
         };
         // Wave 22A (`VICTORY_VK_W22A_OPT` ARENA, run 2098): the release
         // resets were ~4.4 ms a frame of this thread and every recording
-        // into a released pool allocates again. Keep the memory, except
-        // after a large recording (more than two command buffers, or many
-        // calls) and on every `ARENA_RELEASE_EVERY`th reuse, so what a pool
-        // holds stays bounded by its recent recordings (2098: VRAM and
-        // commit unchanged).
+        // into a released pool allocates again. Keep the memory, within a
+        // bound for all pools together (`w22a::Kept`).
         let release = if release && self.mode != CmdPoolMode::Trim && w22a::opt() & w22a::ARENA != 0
         {
             a.reuses = a.reuses.wrapping_add(1);
-            let keep =
-                a.used <= 2 && a.recorded <= 4096 && a.reuses % w22a::ARENA_RELEASE_EVERY != 0;
+            let every = w22a::release_every();
+            let mine = &mut a.kept_calls;
+            let keep = self.kept.keep(every, a.reuses, a.used, a.recorded, mine);
             if keep {
                 self.kept_resets.fetch_add(1, Ordering::Relaxed);
             }
@@ -1811,9 +1817,12 @@ impl Resets {
         } else {
             vk::CommandPoolResetFlags::empty()
         };
+        let t = std::time::Instant::now();
         // SAFETY: the arena's lists have finished on the card (or were never
         // submitted) and only this thread holds it.
         let reset = unsafe { d.reset_command_pool(a.pool, flags) };
+        self.reset_ns[usize::from(release)]
+            .fetch_add(t.elapsed().as_nanos() as u64, Ordering::Relaxed);
         if let Some(m) = a.marks.as_mut() {
             m.harvest(d, self.period);
         }
@@ -1989,6 +1998,8 @@ impl CmdArenaPool {
                     mode: CmdPoolMode::from_env(),
                     release_resets: AtomicU64::new(0),
                     kept_resets: AtomicU64::new(0),
+                    kept: w22a::Kept::default(),
+                    reset_ns: Default::default(),
                     by_thread: AtomicU64::new(0),
                     by_checkout: AtomicU64::new(0),
                     device: dev.device.clone(),
@@ -2268,6 +2279,7 @@ impl CmdArenaPool {
             rv_global: self.rv_global(dev),
             recorded: 0,
             reuses: 0,
+            kept_calls: 0,
             begun: None,
             trips: Vec::new(),
             views: Vec::new(),
@@ -2360,6 +2372,13 @@ impl CmdArenaPool {
             destroyed = self.destroyed.load(Ordering::Relaxed),
             release_resets = rs.release_resets.swap(0, Ordering::Relaxed),
             w22a_kept_resets = rs.kept_resets.swap(0, Ordering::Relaxed),
+            reset_ms = %format_args!(
+                "plain:{}/release:{}",
+                rs.reset_ns[0].swap(0, Ordering::Relaxed) / 1_000_000,
+                rs.reset_ns[1].swap(0, Ordering::Relaxed) / 1_000_000
+            ),
+            release_every = w22a::release_every(),
+            kept_calls = rs.kept.calls(),
             resets_thread = rs.by_thread.swap(0, Ordering::Relaxed),
             resets_checkout = rs.by_checkout.swap(0, Ordering::Relaxed),
             trips = %format_args!(

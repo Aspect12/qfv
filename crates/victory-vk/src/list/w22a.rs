@@ -8,6 +8,10 @@
 //!   by lap): `vk-arena-reset` 4.45 -> 2.85 ms a frame, release resets
 //!   ~58k -> ~8-14k per 10 s, VRAM and commit maxima unchanged, picture
 //!   clean.
+//!   Since run 2906 (3.0-8.2 ms a frame still) a large recording's memory is
+//!   kept too, and given back on every 64th reuse ([`release_every`],
+//!   `VICTORY_VK_ARENA_RELEASE_EVERY`), within [`KEPT_CALLS`] for all pools
+//!   together ([`Kept`]); past that the rule above holds.
 //!
 //! Measured and dropped in the same run (not in this build): eliding title
 //! barriers implied by an earlier emitted one (0 elisions in the game: no
@@ -20,7 +24,7 @@
 //! ([`set_on`]).
 
 use std::sync::OnceLock;
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 
 /// Arena resets keep the pool's memory (bounded release). The value is
 /// the bit run 2098 measured.
@@ -30,9 +34,73 @@ pub const ALL: u32 = ARENA;
 /// The bits on when `VICTORY_VK_W22A_OPT` is unset.
 pub const DEFAULT: u32 = ALL;
 
-/// An arena's pool gives its memory back on this reuse count (and after a
-/// big recording); the resets between keep it.
+/// The rule of before, which still holds past [`KEPT_CALLS`]: an arena's
+/// pool gives its memory back on this reuse count, and after a recording of
+/// more than two command buffers or [`LARGE`] calls.
 pub const ARENA_RELEASE_EVERY: u32 = 8;
+const LARGE: u32 = 4096;
+
+/// `VICTORY_VK_ARENA_RELEASE_EVERY` (64): an arena's pool gives its memory back
+/// on every so many reuses. `0`: the rule of before, on every 8th and after
+/// each large recording.
+///
+/// Why: a reset that gives the memory back takes 14 us for 500 calls and 300
+/// for 12,000, one that keeps it 1 to 20 (`vk_gpu_p99_bench_arena_resets`).
+pub fn release_every() -> u32 {
+    static N: OnceLock<u32> = OnceLock::new();
+    *N.get_or_init(|| {
+        every(
+            std::env::var("VICTORY_VK_ARENA_RELEASE_EVERY")
+                .ok()
+                .as_deref(),
+        )
+    })
+}
+
+fn every(v: Option<&str>) -> u32 {
+    v.and_then(|v| v.trim().parse().ok()).unwrap_or(64)
+}
+
+/// The calls that all pools of a device keep memory for, at most, beyond what
+/// the rule of before kept: some 128 MB of the process, at 0.5 KB a call
+/// (`vk_gpu_p99_bench_arena_memory`).
+pub const KEPT_CALLS: u64 = 256 << 10;
+
+/// What the pools keep: the calls of the longest recording of each since it
+/// last gave its memory back, added up.
+#[derive(Debug, Default)]
+pub struct Kept(AtomicU64);
+
+impl Kept {
+    /// The calls kept for now.
+    pub fn calls(&self) -> u64 {
+        self.0.load(Ordering::Relaxed)
+    }
+
+    /// Whether a pool's reset keeps its memory: reuse `reuses` of it, after a
+    /// recording of `recorded` calls in `used` command buffers. `mine`: what
+    /// the pool keeps, of all of [`Self::calls`].
+    pub fn keep(
+        &self,
+        every: u32,
+        reuses: u32,
+        used: usize,
+        recorded: u32,
+        mine: &mut u32,
+    ) -> bool {
+        let had = u64::from(*mine);
+        let want = recorded.max(*mine);
+        // (A race of two resets passes the bound by one recording.)
+        let fits = self.calls().saturating_sub(had) + u64::from(want) <= KEPT_CALLS;
+        let before = used <= 2 && recorded <= LARGE && !reuses.is_multiple_of(ARENA_RELEASE_EVERY);
+        let keep = before || (every != 0 && fits);
+        let keep = keep && (every == 0 || !reuses.is_multiple_of(every));
+        *mine = if keep { want } else { 0 };
+        self.0.fetch_add(u64::from(*mine), Ordering::Relaxed);
+        self.0.fetch_sub(had, Ordering::Relaxed);
+        keep
+    }
+}
 
 /// Not read yet.
 const UNREAD: u32 = u32::MAX;
@@ -91,6 +159,40 @@ pub fn set_on(on: bool) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn vk_cpu_p99_pools_keep_their_memory_within_a_bound() {
+        assert_eq!(
+            (every(None), every(Some("8")), every(Some("0"))),
+            (64, 8, 0)
+        );
+        // Pools of four sizes, some past the old rule, for 640 reuses each.
+        let run = |every: u32, pools: u32| {
+            let (kept, mut most, mut released) = (Kept::default(), 0, 0);
+            let mut mine = vec![0; pools as usize];
+            for reuse in 1..=640 {
+                for (p, mine) in mine.iter_mut().enumerate() {
+                    let recorded = [300, 2000, 5000, 12_000][p % 4];
+                    let used = [1, 1, 3, 6][p % 4];
+                    released += u32::from(!kept.keep(every, reuse, used, recorded, mine));
+                    most = most.max(kept.calls());
+                }
+            }
+            assert_eq!(kept.calls(), mine.iter().map(|m| u64::from(*m)).sum());
+            (released, most)
+        };
+        // Before: every large recording and every 8th of the others.
+        let (before, _) = run(0, 40);
+        assert_eq!(before, 20 * 640 + 20 * 80);
+        let (now, most) = run(64, 40);
+        assert_eq!(now, 40 * 10);
+        assert!(most <= KEPT_CALLS);
+        // More than fits: what does not goes by the old rule, and that keeps
+        // no more than it did.
+        let (many, most) = run(64, 400);
+        assert!(many < before * 10 && many > 400 * 10, "{many}");
+        assert!(most <= KEPT_CALLS + 200 * 2000, "{most}");
+    }
 
     #[test]
     fn vk_cpu_w22a_mask_parses() {
