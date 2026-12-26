@@ -338,23 +338,23 @@ fn large_pages_show_their_state_and_ask_only_on_a_press() {
 }
 
 #[test]
-fn the_streaming_boost_and_the_fault_dump_are_opt_in() {
+fn the_streaming_boost_starts_off_and_the_fault_dump_on() {
     let mut rt = tall_window("advanced");
     rest(&mut rt);
-    assert!(!rt.state.s.stream_boost && !rt.state.s.fault_dump);
-    assert!(rt.find("fault-dump-file").is_none());
+    assert!(!rt.state.s.stream_boost && rt.state.s.fault_dump);
+    assert!(rt.find("fault-dump-file").is_some());
     let preset = rt.state.s.graphics_preset();
     rt.click("stream-boost-switch");
     rest(&mut rt);
     rt.click("fault-dump-switch");
     rest(&mut rt);
-    assert!(rt.state.s.stream_boost && rt.state.s.fault_dump);
-    assert!(rt.find("fault-dump-file").is_some());
+    assert!(rt.state.s.stream_boost && !rt.state.s.fault_dump);
+    assert!(rt.find("fault-dump-file").is_none());
     // Neither is part of a graphics preset.
     assert_eq!(rt.state.s.graphics_preset(), preset);
     rt.click("stream-boost-switch");
     rest(&mut rt);
-    assert!(!rt.state.s.stream_boost && rt.state.s.fault_dump);
+    assert!(!rt.state.s.stream_boost && !rt.state.s.fault_dump);
 }
 
 #[test]

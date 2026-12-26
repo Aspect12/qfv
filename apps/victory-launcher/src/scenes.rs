@@ -306,13 +306,12 @@ fn advanced_open(s: &mut App) {
     s.defaults_open = true;
 }
 
-/// The account does not have the right yet; both opt-ins on.
+/// The account does not have the right yet; the streaming boost on.
 fn advanced_large_pages(s: &mut App) {
     *s = ready();
     s.tab = Tab::Advanced;
     s.lock_pages = lock_pages::State::Missing;
     s.s.stream_boost = true;
-    s.s.fault_dump = true;
 }
 
 /// The right was just given.

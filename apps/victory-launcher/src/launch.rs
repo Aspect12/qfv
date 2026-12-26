@@ -154,14 +154,17 @@ pub fn environment(s: &Settings, cores: usize) -> Vec<(String, String)> {
     if !s.generic_hid_pads {
         set(&mut env, "VICTORY_GENERIC_PADS", "0");
     }
-    // Opt-ins, off in the engine too: unset unless chosen.
+    // Off in the engine too: unset unless chosen.
     if s.stream_boost {
         set(&mut env, "VICTORY_HOOK_STREAM_LATE", "1");
     }
-    if s.fault_dump {
-        let file = fault_dump(s).to_string_lossy().into_owned();
-        set(&mut env, "VICTORY_VK_FAULT_DUMP", file);
-    }
+    // Said either way: `victory run` writes the dump where it is unset.
+    let dump = if s.fault_dump {
+        fault_dump(s).to_string_lossy().into_owned()
+    } else {
+        "0".into()
+    };
+    set(&mut env, "VICTORY_VK_FAULT_DUMP", dump);
     set(
         &mut env,
         "VICTORY_VK_HW_RT",
@@ -649,7 +652,7 @@ mod tests {
     }
 
     /// Set only when chosen. `VICTORY_VSYNC` never is: the present mode says it.
-    const NEW_SWITCHES: [&str; 8] = [
+    const NEW_SWITCHES: [&str; 7] = [
         "VICTORY_DLSS",
         "VICTORY_DLSS_MODE",
         "VICTORY_DLSS_PRESET",
@@ -657,7 +660,6 @@ mod tests {
         "VICTORY_FPS_LIMIT",
         "VICTORY_GENERIC_PADS",
         "VICTORY_HOOK_STREAM_LATE",
-        "VICTORY_VK_FAULT_DUMP",
     ];
 
     #[test]
@@ -847,19 +849,20 @@ mod tests {
     }
 
     #[test]
-    fn the_streaming_boost_and_the_fault_dump_are_set_only_when_chosen() {
+    fn the_streaming_boost_is_an_opt_in_and_the_fault_dump_an_opt_out() {
         let s = Settings {
             data_dir: r"D:\victory\data".into(),
             stream_boost: true,
+            fault_dump: false,
             ..Settings::default()
         };
         let env = environment(&s, 12);
         assert_eq!(get(&env, "VICTORY_HOOK_STREAM_LATE"), Some("1"));
-        assert_eq!(get(&env, "VICTORY_VK_FAULT_DUMP"), None);
+        // Not left unset: the game would write its own.
+        assert_eq!(get(&env, "VICTORY_VK_FAULT_DUMP"), Some("0"));
         let s = Settings {
-            stream_boost: false,
-            fault_dump: true,
-            ..s
+            data_dir: s.data_dir,
+            ..Settings::default()
         };
         let env = environment(&s, 12);
         assert_eq!(get(&env, "VICTORY_HOOK_STREAM_LATE"), None);

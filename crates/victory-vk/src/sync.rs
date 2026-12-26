@@ -1707,6 +1707,14 @@ fn report_fault() {
 
 type FaultInfo = (String, Vec<FaultAddress>, Vec<(String, u64, u64)>, u64);
 
+/// Where the driver's report of a lost device is written, from
+/// `VICTORY_VK_FAULT_DUMP`'s value: a file, or nowhere (unset, empty, `0`).
+fn fault_dump_path(value: Option<std::ffi::OsString>) -> Option<std::path::PathBuf> {
+    value
+        .filter(|v| !v.is_empty() && v != "0")
+        .map(std::path::PathBuf::from)
+}
+
 fn query_fault(device: &ash::Device, f: &ash::ext::device_fault::Device) -> FaultInfo {
     let get = f.fp().get_device_fault_info_ext;
     let mut counts = vk::DeviceFaultCountsEXT::default();
@@ -1722,7 +1730,7 @@ fn query_fault(device: &ash::Device, f: &ash::ext::device_fault::Device) -> Faul
     }
     let binary = counts.vendor_binary_size;
     let dump_path =
-        std::env::var_os("VICTORY_VK_FAULT_DUMP").filter(|v| !v.is_empty() && binary > 0);
+        fault_dump_path(std::env::var_os("VICTORY_VK_FAULT_DUMP")).filter(|_| binary > 0);
     let mut bin_buf = if dump_path.is_some() {
         vec![0u8; binary as usize]
     } else {
@@ -1746,10 +1754,9 @@ fn query_fault(device: &ash::Device, f: &ash::ext::device_fault::Device) -> Faul
     // `bin_buf` is empty, `vendor_binary_size` is 0 and `p_vendor_binary_data`
     // is null.
     let r = unsafe { get(device.handle(), &mut counts, &mut info) };
-    if let Some(path) = dump_path {
+    if let Some(p) = dump_path {
         let len = (counts.vendor_binary_size as usize).min(bin_buf.len());
         if len > 0 {
-            let p = std::path::PathBuf::from(path);
             match std::fs::write(&p, &bin_buf[..len]) {
                 Ok(()) => eprintln!(
                     "victory-vk: wrote vendor fault binary ({len} bytes) to {}",
@@ -1807,6 +1814,15 @@ mod tests {
     use super::*;
     use vk::AccessFlags2 as A;
     use vk::PipelineStageFlags2 as S;
+
+    #[test]
+    fn the_fault_dump_is_a_file_or_nowhere() {
+        let path = |v: &str| fault_dump_path(Some(v.into()));
+        assert_eq!(fault_dump_path(None), None);
+        assert_eq!(path(""), None);
+        assert_eq!(path("0"), None);
+        assert_eq!(path("logs/f.bin"), Some("logs/f.bin".into()));
+    }
 
     #[test]
     fn vk_cpu_an_alias_pool_creation_transition_waits_for_the_queue_and_others_do_not() {

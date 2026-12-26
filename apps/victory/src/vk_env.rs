@@ -119,6 +119,39 @@ pub fn export_defaults(series_s: bool) {
     }
 }
 
+/// The variable that names the file for the driver's report of a GPU crash.
+const FAULT_DUMP: &str = "VICTORY_VK_FAULT_DUMP";
+
+/// The [`FAULT_DUMP`] file to set, given what is set: `vk-fault.bin` in the
+/// data folder's `logs`, where the launcher has it too. Any value the user
+/// gave stands, an empty one and `0` (no report) as well.
+fn fault_dump(
+    set: Option<&std::ffi::OsStr>,
+    cfg: &victory_core::Config,
+) -> anyhow::Result<Option<std::path::PathBuf>> {
+    if set.is_some() {
+        return Ok(None);
+    }
+    // Absolute: the title may change the working folder.
+    let file = cfg.data_subdir("logs")?.join("vk-fault.bin");
+    Ok(Some(std::path::absolute(&file).unwrap_or(file)))
+}
+
+/// Exports [`FAULT_DUMP`]'s default for a run of the title. It costs nothing
+/// until the device is lost: only then is it read. Call it beside
+/// [`export_defaults`]. Without a usable data folder the run goes on without.
+pub fn export_fault_dump() {
+    let set = std::env::var_os(FAULT_DUMP);
+    let file = victory_core::Config::load().and_then(|cfg| fault_dump(set.as_deref(), &cfg));
+    match file {
+        // SAFETY: called at the start of `main`'s command dispatch, before
+        // any thread of ours reads or writes the environment.
+        Ok(Some(file)) => unsafe { std::env::set_var(FAULT_DUMP, file) },
+        Ok(None) => {}
+        Err(e) => println!("env            no {FAULT_DUMP}: {e:#}"),
+    }
+}
+
 /// The variables a bench run is known by.
 pub const BENCH_VARS: [&str; 4] = [
     "BENCH_RUN_CODE",
@@ -261,6 +294,28 @@ pub fn compat(get: Get, series_s_flag: bool) -> Vec<(&'static str, String, &'sta
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_fault_dump_goes_to_the_logs_unless_said() {
+        let dir = crate::warm::test_dir("fault-dump");
+        let cfg = victory_core::Config {
+            data_dir: dir.path().join("data"),
+            ..Default::default()
+        };
+        // Said, off included: left alone, and no folder is made.
+        for said in ["", "0", "mine.bin"] {
+            assert_eq!(fault_dump(Some(said.as_ref()), &cfg).unwrap(), None);
+        }
+        assert!(!cfg.data_dir.exists());
+        let logs = cfg.data_dir.join("logs");
+        let file = fault_dump(None, &cfg).unwrap().unwrap();
+        assert!(file.is_absolute());
+        assert_eq!(
+            file,
+            std::path::absolute(logs.join("vk-fault.bin")).unwrap()
+        );
+        assert!(logs.is_dir());
+    }
 
     #[test]
     fn a_bare_run_gets_vulkan_with_ray_tracing() {

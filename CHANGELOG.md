@@ -5,6 +5,7 @@ All notable changes to QFV are documented in this file.
 ## v0.4.1 — unreleased
 
 - **`victory run` without a configured game folder prepares shaders again:** The shader preparation before the game starts now uses the `shaders.rpf` beside the executable you run. Before, it stopped with *"--all-compute needs the game's shaders.rpf"* and the shaders compiled while you played.
+- **GPU fault dumps are on by default (`VICTORY_VK_FAULT_DUMP`):** After a GPU crash, the launcher and `victory run --execute` save the driver's report as `logs\vk-fault.bin` in the data folder. It costs nothing until a crash. To turn it off, use *"Save GPU fault dump on crash"* in the launcher, or set `VICTORY_VK_FAULT_DUMP=0`. If you saved launcher settings with v0.4.0, the switch stays as it was saved there (off unless you had turned it on).
 
 ## v0.4.0 — 2026-12-25
 
