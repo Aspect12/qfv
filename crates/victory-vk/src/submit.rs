@@ -1092,6 +1092,30 @@ static PRESENT_WAIT_TOTAL_NS: AtomicU64 = AtomicU64::new(0);
 static IDLE_TOTAL_NS: AtomicU64 = AtomicU64::new(0);
 static IDLE_SINCE_NS: AtomicU64 = AtomicU64::new(0);
 
+/// When the card will have run what it had at the watcher's last look
+/// ([`clock_ns`]; 0: not known).
+static BUSY_UNTIL_NS: AtomicU64 = AtomicU64::new(0);
+
+/// The watcher's look, for [`card_far_ahead`].
+fn note_backlog(handed: &[u64; 3], done: &[u64; 3]) {
+    let until = match crate::submit_hold::backlog_ns(handed, done) {
+        Some(ns) if ns > 0 => clock_ns() + ns,
+        _ => 0,
+    };
+    BUSY_UNTIL_NS.store(until, Ordering::Relaxed);
+}
+
+/// Whether the card had so much to do at the watcher's last look that a
+/// flush now is likely held for the next one (`submit_hold`), and in any case
+/// not waited for by the card.
+pub fn card_far_ahead() -> bool {
+    crate::submit_hold::on()
+        && BUSY_UNTIL_NS
+            .load(Ordering::Relaxed)
+            .saturating_sub(clock_ns())
+            >= crate::submit_hold::hold_ns()
+}
+
 /// Nanoseconds since the first call, plus one (never 0).
 fn clock_ns() -> u64 {
     static EPOCH: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
@@ -4700,6 +4724,7 @@ fn watch(sh: Arc<Shared>) {
             }
         }
         rate.note(&handed, &done.0);
+        note_backlog(&handed, &done.0);
         let _ = sh.flip_presents(flips);
         note_card_idle(&handed, &done.0);
         let edges = dry_edges(&mut was_dry, &handed, &done.0);
