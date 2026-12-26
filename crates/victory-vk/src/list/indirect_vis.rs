@@ -296,7 +296,12 @@ static COUNTS: super::tally::Tally<5> = super::tally::Tally::new();
 
 #[inline]
 pub(crate) fn count(c: Count) {
-    COUNTS[c as usize].fetch_add(1, Ordering::Relaxed);
+    add(c, 1);
+}
+
+#[inline]
+pub(crate) fn add(c: Count, n: u64) {
+    COUNTS[c as usize].fetch_add(n, Ordering::Relaxed);
 }
 
 /// The drain line's part (counts since the last call).

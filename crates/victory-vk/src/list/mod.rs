@@ -3342,6 +3342,9 @@ pub struct Recorder {
     gpu_writes: Vec<victory_mem::Range>,
     named: Vec<victory_mem::Range>,
     named_weak: Vec<victory_mem::Range>,
+    /// None of the switches that look at every name, write and call is on
+    /// ([`lean::quiet`], asked once a recording).
+    quiet: bool,
     /// Strong names whose length is our guess (`strong::UNKNOWN_SRV`).
     named_unknown: Vec<victory_mem::Range>,
     staged: Vec<Ticket>,
@@ -3780,6 +3783,7 @@ impl Recorder {
             pass_work: 0,
             seg_work: 0,
             deferred_values: Vec::new(),
+            quiet: lean::quiet(),
             record_opt: record_opt_default(),
             heap_binds: [0; 2],
             w28a: w28a_default(),
@@ -3860,6 +3864,13 @@ impl Recorder {
     /// [`note_named`](Self::note_named), counting the pages per naming site
     /// (`VICTORY_VK_NAMED_SITES=1`).
     pub fn note_named_as(&mut self, r: victory_mem::Range, site: &'static str) {
+        if self.quiet {
+            // (The names of 1 to 16 MiB are looked at, below.)
+            let small = r.end.saturating_sub(r.start) <= 1 << 20;
+            if small && site != crate::mem::sparse::strong::UNKNOWN_SRV {
+                return self.note_named(r);
+            }
+        }
         if crate::vram::named_sites_on() {
             crate::vram::note_named_site(r.start, r.end.saturating_sub(r.start), site);
         }
@@ -3916,10 +3927,12 @@ impl Recorder {
     /// [`note_gpu_write`](Self::note_gpu_write), remembering which kind of
     /// write named `r` for the copy-back check (`VICTORY_VK_CB_VERIFY=1`).
     pub fn note_gpu_write_as(&mut self, r: victory_mem::Range, site: &'static str) {
-        if crate::mem::copyback::verify_on() {
-            crate::mem::copyback::note_write_site(r, site);
+        if !self.quiet {
+            if crate::mem::copyback::verify_on() {
+                crate::mem::copyback::note_write_site(r, site);
+            }
+            watch_write(r, site);
         }
-        watch_write(r, site);
         crate::mem::sparse::strong::kinds::note(r, site);
         self.note_gpu_write(r);
     }
@@ -5173,7 +5186,7 @@ impl Recorder {
             vk::PipelineBindPoint::COMPUTE => Bind::Compute,
             _ => Bind::Graphics,
         });
-        if self.st.pipeline[b] != Some(*p) {
+        if self.st.pipeline[b].as_ref() != Some(p) {
             self.st.pipeline[b] = Some(*p);
             self.st.facts[b] = lean::Facts::of(p, self.needs_rv(p));
             self.st.push_whole[b] = true;
@@ -5612,7 +5625,9 @@ impl Recorder {
         } else {
             stage_track::W_C
         });
-        self.card_mark(self.call_tag);
+        if !self.quiet {
+            self.card_mark(self.call_tag);
+        }
         if let Some(c) = &self.crumbs {
             let m = crate::sync::crumb(self.seq, self.segments.len() as u32, self.calls);
             // SAFETY: recording; the marker is an opaque value the driver
@@ -5671,7 +5686,9 @@ impl Recorder {
         if self.flush_compute() {
             self.crumb();
             self.card_groups(u64::from(x) * u64::from(y) * u64::from(z));
-            chain_trace::note(|| format!("dispatch {x}x{y}x{z} cb={:?}", self.cb));
+            if !self.quiet {
+                chain_trace::note(|| format!("dispatch {x}x{y}x{z} cb={:?}", self.cb));
+            }
             // SAFETY: recording outside a pass with the state emitted above.
             unsafe { self.dev.cmd_dispatch(self.cb, x, y, z) };
         } else {
@@ -5777,7 +5794,9 @@ impl Recorder {
         if max_count == 0 {
             return;
         }
-        chain_trace::note(|| format!("indirect {kind:?} max {max_count} (direct)"));
+        if !self.quiet {
+            chain_trace::note(|| format!("indirect {kind:?} max {max_count} (direct)"));
+        }
         self.seg_work += 1;
         // T2.6b: arguments may come from a value write just before (the
         // console's command processor runs both in order).
@@ -5791,26 +5810,9 @@ impl Recorder {
         } else {
             None
         };
-        // T2.7 (uProf 1777: `indirect_direct` 9% L1 misses): the five render
-        // workers added each call to one shared line; this thread's count
-        // goes in 64 at a time (the counter is a 10 s log line's).
-        {
-            std::thread_local! {
-                static HERE: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
-            }
-            let n = HERE
-                .try_with(|h| {
-                    let n = h.get() + 1;
-                    h.set(if n >= 64 { 0 } else { n });
-                    if n >= 64 { n } else { 0 }
-                })
-                .unwrap_or(1);
-            if n != 0 {
-                CLAMP_DIAG[2].fetch_add(n, std::sync::atomic::Ordering::Relaxed);
-            }
-        }
+        // (Counts of 10 s lines, added when the recording ends.)
+        self.counts.direct += 1;
         self.crumb();
-        indirect_vis::count(indirect_vis::Count::Calls);
         self.reads_indirect();
         let (args_buf, args_off) = args;
         match kind {
@@ -9835,14 +9837,8 @@ mod tests {
 /// 256, then powers of two).
 fn watch_write(r: victory_mem::Range, site: &'static str) {
     use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
-    static W: std::sync::OnceLock<Option<(u64, u64)>> = std::sync::OnceLock::new();
     static N: AtomicU64 = AtomicU64::new(0);
-    let Some((a, z)) = *W.get_or_init(|| {
-        let v = std::env::var("VICTORY_VK_WATCH_WRITE").ok()?;
-        let (a, z) = v.split_once('-')?;
-        let p = |x: &str| u64::from_str_radix(x.trim().trim_start_matches("0x"), 16).ok();
-        Some((p(a)?, p(z)?))
-    }) else {
+    let Some((a, z)) = watched_write() else {
         return;
     };
     if r.start < z && r.end > a {
@@ -9857,4 +9853,15 @@ fn watch_write(r: victory_mem::Range, site: &'static str) {
             );
         }
     }
+}
+
+/// The range of `VICTORY_VK_WATCH_WRITE`.
+fn watched_write() -> Option<(u64, u64)> {
+    static W: std::sync::OnceLock<Option<(u64, u64)>> = std::sync::OnceLock::new();
+    *W.get_or_init(|| {
+        let v = std::env::var("VICTORY_VK_WATCH_WRITE").ok()?;
+        let (a, z) = v.split_once('-')?;
+        let p = |x: &str| u64::from_str_radix(x.trim().trim_start_matches("0x"), 16).ok();
+        Some((p(a)?, p(z)?))
+    })
 }
