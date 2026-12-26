@@ -3616,9 +3616,17 @@ impl Shared {
             let hot = (ring_take.is_some() && !skip_hot)
                 .then(|| crate::mem::release::hot_early::start(mem.engine()))
                 .flatten();
-            if let Some(take) = ring_take
-                && let RingEarly::Taken(copies) = take(qi)
-            {
+            let t_take = cg::stamping().then(std::time::Instant::now);
+            let took = ring_take.map(|take| take(qi));
+            if let Some(t) = t_take {
+                cg::sub::note(
+                    cg::sub::Sub::Hook,
+                    "ring_take",
+                    t,
+                    std::time::Instant::now(),
+                );
+            }
+            if let Some(RingEarly::Taken(copies)) = took {
                 ring_early = true;
                 let zero = crate::mem::host_import::take_ring_zero();
                 if !zero.is_empty() || copies.is_some() {

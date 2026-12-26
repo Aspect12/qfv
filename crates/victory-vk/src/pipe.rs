@@ -726,6 +726,11 @@ pub fn may_hold() -> bool {
     !WORKER_INNER.with(Cell::get).is_null() && INLINE_DEPTH.with(Cell::get) == 0
 }
 
+/// Whether the calling thread is a `PipeQueue`'s worker.
+pub(crate) fn on_a_worker() -> bool {
+    !WORKER_INNER.with(Cell::get).is_null()
+}
+
 /// When the running job was pushed ([`may_hold`] threads only).
 pub fn job_pushed_at() -> Option<Instant> {
     JOB_PUSHED_AT.with(Cell::get)
@@ -746,6 +751,7 @@ pub fn hold_wait(deadline: Instant, g0: u64) -> HoldEnd {
     if !may_hold() {
         return HoldEnd::Nudged;
     }
+    let t_hold = crate::list::card_gap::stamping().then(Instant::now);
     let inner = WORKER_INNER.with(Cell::get);
     // Counted before anything is looked at: a wake after this notifies (or
     // moves `HOLD_WAKES`); the queue's state before it is seen below.
@@ -785,6 +791,10 @@ pub fn hold_wait(deadline: Instant, g0: u64) -> HoldEnd {
             .unwrap_or_else(|e| e.into_inner());
     };
     HOLDING.fetch_sub(1, Ordering::SeqCst);
+    if let Some(t) = t_hold {
+        use crate::list::card_gap::sub;
+        sub::note(sub::Sub::Hold, "", t, Instant::now());
+    }
     end
 }
 
@@ -803,6 +813,9 @@ fn run_one(job: PipeJob) -> Result<(), String> {
 }
 
 fn work(inner: &Inner) {
+    use crate::list::card_gap::{stamping, sub};
+    // When the last job was over (for the card timeline).
+    let mut free_from = None;
     loop {
         let (job, kind, stamp, pushed_at) = {
             let mut st = inner.lock();
@@ -819,10 +832,25 @@ fn work(inner: &Inner) {
         };
         phase(Phase::JobStart);
         let t = Instant::now();
+        if let Some(from) = free_from.take() {
+            // Nothing to do until the push, then not awake until now.
+            let pushed = pushed_at.clamp(from, t);
+            sub::note(sub::Sub::IdleWaitTitle, "", from, pushed);
+            sub::note(sub::Sub::Wake, "", pushed, t);
+        }
         JOB_PUSHED_AT.with(|c| c.set(Some(pushed_at)));
         let r = with_ring_stamp(stamp, || run_one(job));
         JOB_PUSHED_AT.with(|c| c.set(None));
         let ns = t.elapsed().as_nanos() as u64;
+        let over = t + Duration::from_nanos(ns);
+        free_from = Some(over);
+        if stamping() {
+            let (state, what) = match kind {
+                JobKind::Present => (sub::Sub::Present, "job"),
+                k => (sub::Sub::Job, k.name()),
+            };
+            sub::note(state, what, t, over);
+        }
         phase(Phase::JobEnd);
         let mut st = inner.lock();
         st.stats.worker_ns += ns;

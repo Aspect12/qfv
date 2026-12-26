@@ -25,6 +25,8 @@
 //!    host intervals of ours that overlap it ([`host`]: the release, its
 //!    memory half and texture hook, sparse binds, presents, queue locks)
 //!    say what the submitting side was doing meanwhile.
+//!    [`sub`] has the submit thread's state at every moment, the time it had no
+//!    job from the title included.
 //! 3. **Submitted, but the card waited**: the call had returned before the
 //!    gap began (or during it). The work waited on a semaphore (another
 //!    queue, the copy lane, a bind, a present's acquire) or on the driver.
@@ -34,6 +36,7 @@
 //! entry point is one relaxed atomic load first ([`active`] /
 //! [`stamping`]), and the extension is not enabled otherwise.
 
+pub(crate) mod sub;
 pub mod waits;
 
 use ash::vk;
@@ -194,6 +197,8 @@ struct State {
     by_cb: HashMap<u64, usize>,
     lists: HashMap<u64, ListSub>,
     host: Vec<(Host, Instant, Instant)>,
+    /// The submit thread's spans ([`sub`]).
+    subs: Vec<sub::SubSpan<Instant>>,
     dropped: u64,
     /// (card ticks, host instant) of one calibration at the window's open.
     calib: Option<(u64, Instant)>,
@@ -551,6 +556,7 @@ pub fn host(kind: Host, t0: Instant) {
     }
     if stamping() {
         state().host.push((kind, t0, t1));
+        sub::from_host(kind, t0, t1);
     }
 }
 
@@ -628,6 +634,7 @@ pub(crate) struct Taken {
     pub(crate) unread: usize,
     pub(crate) dropped: u64,
     pub(crate) host: Vec<(Host, Instant, Instant)>,
+    pub(crate) subs: Vec<sub::SubSpan<Instant>>,
     pub(crate) calib: Option<(u64, Instant)>,
     pub(crate) calib_close: Option<(u64, Instant)>,
     pub(crate) open: Option<Instant>,
@@ -679,6 +686,7 @@ pub(crate) fn take() -> Option<Taken> {
         unread,
         dropped: std::mem::take(&mut s.dropped),
         host: std::mem::take(&mut s.host),
+        subs: std::mem::take(&mut s.subs),
         calib: s.calib,
         calib_close: s.calib_close,
         open: s.open,

@@ -939,6 +939,19 @@ pub fn take_begin_sub_max() -> (&'static str, u64) {
     (BEGIN_SUB_NAMES[i], ns[i])
 }
 
+thread_local! {
+    /// The parts of this thread's last `begin_submission`.
+    static BEGIN_SUB_LAST: Cell<[u64; 6]> = const { Cell::new([0; 6]) };
+}
+
+/// The longest part of the calling thread's last `begin_submission`, and its
+/// time (ns).
+pub fn last_begin_part() -> (&'static str, u64) {
+    let ns = BEGIN_SUB_LAST.get();
+    let i = (0..ns.len()).max_by_key(|&i| ns[i]).unwrap_or(0);
+    (BEGIN_SUB_NAMES[i], ns[i])
+}
+
 /// The release waited `ns` for the hot runs' hash before `begin_submission`:
 /// counted as `begin.hot`.
 pub fn note_begin_hot(ns: u64) {
@@ -1870,10 +1883,9 @@ impl Engine {
             self.drop_kept(&mut hot_kept, |p| gave.contains(&p));
         }
         let t_parked = t4.elapsed().as_nanos() as u64;
-        for (max, ns) in BEGIN_SUB_MAX
-            .iter()
-            .zip([t_name, t_hot, t_drain, t_plan, t_take, t_parked])
-        {
+        let parts = [t_name, t_hot, t_drain, t_plan, t_take, t_parked];
+        BEGIN_SUB_LAST.set(parts);
+        for (max, ns) in BEGIN_SUB_MAX.iter().zip(parts) {
             max.fetch_max(ns, Ordering::Relaxed);
         }
         BEGIN_SUB_NS[0].fetch_add(t_name, Ordering::Relaxed);
