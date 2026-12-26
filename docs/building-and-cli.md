@@ -129,6 +129,9 @@ Common switches:
 | `VICTORY_VK_REC_LEAN=0` | The recorder looks at every part of a pipeline and at the whole push block at each draw and dispatch, and binds all vertex buffers again when one changed |
 | `VICTORY_VK_RING_KICK_ECL=0` | The ring's write watch is asked for a flush once its descriptor sync is done, not when it begins |
 | `VICTORY_VK_RING_WW_UNLOCKED=0` | `vk-ring-ww` holds the lock of the ring's dirty pages while it asks the write watch |
+| `VICTORY_VK_RING_WW_COALESCE=0` | Ask the ring's write watch for every flush, also when the card is far ahead and the next flush will likely share the release. The ring's line counts them (`left=`: left to the next flush, `left_asked=`: asked for by the release after all) |
+| `VICTORY_VK_ARENA_RELEASE_EVERY=<n>` | A command pool gives its memory back on every `n`th reuse (64); `0`: on every 8th and after each large recording, as before. `vk cmd arenas` counts both kinds (`w22a_kept_resets=`, `release_resets=`, `reset_ms=plain:/release:`) and the calls that memory is kept for (`kept_calls=`) |
+| `VICTORY_TITLE_WAITS=0` | Leave the game's own waits (`WaitForSingleObject`, `Sleep`, ...) out of the card timeline (`title:wait_obj`, `wait_multi`, `wait_addr`, `sleep`; `asleep on:`). They are timed only while a timeline is asked for |
 | `VICTORY_VK_BIND_EARLY=0` | Send a release's sparse binds after its hashes and copies, not before |
 | `VICTORY_VK_SPARSE_SPARES=<blocks>` | Blocks of the sparse pool made ahead of need on a thread of their own (4; none from 85 % of the budget); `0`: each in the release that needs it |
 | `VICTORY_VK_ARM_HELP=0` | Only the `vk-arm` helper sets a release's write guards; the submit thread and the copy pool wait for it |
