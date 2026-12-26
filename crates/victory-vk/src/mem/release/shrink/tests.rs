@@ -3,7 +3,7 @@ use std::collections::HashSet;
 use victory_mem::{ArenaId, Class, Home, Kind, Range, SectionId};
 
 use super::*;
-use crate::mem::release::tests::{RING, Rig, pattern, recorded, same};
+use crate::mem::release::tests::{RING, Rig, SECOND, pattern, recorded, same};
 use crate::testkit::Kit;
 
 /// What [`card`] says in a test: `(per mille of the budget, bytes over)`.
@@ -290,6 +290,20 @@ fn vk_cpu_pack_empties_the_blocks_that_pins_hold() {
 /// their bytes, whatever wrote those, and the blocks go back to the driver.
 #[test]
 fn vk_gpu_pack_moves_live_pages_with_their_bytes() {
+    pack_moves_live_pages(false);
+}
+
+/// The same with zero binds held (`mem::sparse::hold`): those of the dropped
+/// section and of the parking pages land late, and a backing that one still
+/// shows is not handed out to a page that moves.
+#[test]
+fn vk_gpu_pack_moves_live_pages_while_zero_binds_are_held() {
+    if crate::mem::sparse::hold::sparse_hold_on() {
+        pack_moves_live_pages(true);
+    }
+}
+
+fn pack_moves_live_pages(hold: bool) {
     struct Reset;
     impl Drop for Reset {
         fn drop(&mut self) {
@@ -300,6 +314,7 @@ fn vk_gpu_pack_moves_live_pages_with_their_bytes() {
     // 768 MiB, 192 blocks.
     const PAGES: u64 = 12288;
     let rig = Rig::new(k, 33, RING, true);
+    rig.pool.lock().unwrap().set_hold(hold);
     let _reset = Reset;
     *PACKING.lock().unwrap_or_else(PoisonError::into_inner) = None;
     let held = |rig: &Rig| rig.pool.lock().unwrap().bytes();
@@ -327,6 +342,16 @@ fn vk_gpu_pack_moves_live_pages_with_their_bytes() {
         let r = rig.release(lists);
         rig.staging.recycle(r.epoch);
         rig.retire_through(r.epoch);
+        // What the submitter says before the next release: all is done.
+        let binds_done = rig.last_bind_value();
+        if binds_done > 0 {
+            assert!(rig.t.wait(&k.dev, binds_done, SECOND).unwrap());
+        }
+        rig.rel.note_lanes(crate::mem::sparse::hold::Lanes {
+            done: [u64::MAX; 2],
+            binds_done,
+            ..Default::default()
+        });
         r
     };
     // In the order of their addresses, so every block gets a few that stay.
@@ -385,7 +410,7 @@ fn vk_gpu_pack_moves_live_pages_with_their_bytes() {
     assert!(end <= before + 330 * MB, "{} MB held", end / MB);
     assert!(moved > 200, "{moved} moved");
     *CARD.lock().unwrap() = Some((800, 0));
-    for _ in 0..4 {
+    for _ in 0..if hold { 12 } else { 4 } {
         release(&[&named]);
     }
     assert!(!rig.engine.pages.parked_any(), "every move is over");
@@ -404,9 +429,12 @@ fn vk_gpu_pack_moves_live_pages_with_their_bytes() {
         rig.engine.unpin(at(i));
     }
     rig.engine.drop_section(rig.section());
-    release(&[]);
-    release(&[]);
+    for _ in 0..if hold { 12 } else { 2 } {
+        release(&[]);
+    }
     let mut pool = rig.pool.lock().unwrap();
+    assert_eq!(pool.owed_bytes(), 0, "every held bind has landed");
+    pool.set_hold(false);
     pool.reclaim_and_take_with_cushion(&[], 0)
         .free(&k.dev.device);
     drop(pool);
