@@ -17,9 +17,9 @@
 //!
 //! On, those threads run at [`level`] (`VICTORY_VK_FEED_PRIO_LEVEL`, default
 //! 15 = `THREAD_PRIORITY_TIME_CRITICAL`; also 1 or 2), never below their own
-//! priority: `vk-pipe-submit`, `vk-qsub`, `vk-ring-ww` (the gating chain),
-//! `vk-ecl-stall` and `vk-heap-sync-*`. Each calls [`apply`] with the
-//! priority it has otherwise, at the top of its loop: the priority is set
+//! priority: `vk-pipe-submit`, `vk-qsub`, `vk-present`, `vk-ring-ww` (the
+//! gating chain), `vk-ecl-stall` and `vk-heap-sync-*`. Each calls [`apply`]
+//! with the priority it has otherwise, at the top of its loop: it is set
 //! when the switch (or the thread's state) changes, and looked at again
 //! every [`RECHECK`] calls (another part may have set it). Off, each goes
 //! back to that base. They are short bursts (tens of ms of CPU a second);
@@ -108,6 +108,53 @@ pub fn apply_shared(base: i32) {
     apply_when(victory_mem::ceiling::on(), base);
 }
 
+/// A switch of this module that is on unless `0`.
+macro_rules! on_unless_0 {
+    ($name:literal) => {{
+        static ON: OnceLock<bool> = OnceLock::new();
+        *ON.get_or_init(|| std::env::var($name).map_or(true, |v| v.trim() != "0"))
+    }};
+}
+
+/// [`apply`] for `vk-present` (`VICTORY_VK_PRESENT_PRIO`, on; `=0` off).
+///
+/// It was the one thread of the gating chain left level with the title's job
+/// threads. It holds the swapchain's lock through `vkQueuePresentKHR`, and
+/// `vk-pipe-submit` waits for that call to return and for the lock to acquire
+/// the next image. The driver blocks in the call until the card has run the
+/// flip (`submit::present_wait_before_khr`); a thread level with the job
+/// threads may then wait for a processor on top of that.
+pub(crate) fn apply_present(base: i32) {
+    apply_when(on() && on_unless_0!("VICTORY_VK_PRESENT_PRIO"), base);
+}
+
+/// A `vk-par` worker's level while it runs shares ([`share`]).
+pub(crate) struct Share(Option<i32>);
+
+/// Raises a `vk-par` worker for the shares it took (`VICTORY_VK_PAR_CEILING`,
+/// on; `=0` off), back to `base` when the guard is dropped.
+///
+/// The caller, often `vk-pipe-submit` with the submitter's lock, waits for
+/// every worker that joined its job. A worker level with the job threads could
+/// lose its processor in the middle of a share, and the release then waited
+/// until it got one again. Only a worker that has begun is raised: one that is
+/// late to wake is not waited for.
+pub(crate) fn share(base: i32) -> Share {
+    let up = on() && on_unless_0!("VICTORY_VK_PAR_CEILING") && level() > base;
+    if up {
+        crate::set_current_thread_priority(level());
+    }
+    Share(up.then_some(base))
+}
+
+impl Drop for Share {
+    fn drop(&mut self) {
+        if let Some(base) = self.0 {
+            crate::set_current_thread_priority(base);
+        }
+    }
+}
+
 fn apply_when(on: bool, base: i32) {
     let want = wanted(on, base);
     let calls = CALLS.with(|c| {
@@ -181,6 +228,12 @@ mod tests {
         })
         .join()
         .unwrap();
+        // A worker's share: raised for its length, and only with the switch.
+        for on in [false, true] {
+            set(on);
+            let up = share(ABOVE_NORMAL);
+            assert_eq!(up.0, (on && level() > ABOVE_NORMAL).then_some(ABOVE_NORMAL));
+        }
         // Back to the environment's.
         SET.store(0, Relaxed);
         assert_eq!(on(), on_at_start());

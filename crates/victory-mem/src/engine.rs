@@ -128,7 +128,7 @@ pub use crate::guard::{CopyBackExec, Touch};
 use crate::guard::{GuardOp, GuardTable, Hit, UNIT};
 use crate::log::{Producer, TEXTURE_GAP, WriteLog};
 use crate::own::{CopyBackPlan, OwnershipTable, PushPlan};
-use crate::page::{Backing, Bind, PageTable};
+use crate::page::{Backing, Bind, PageTable, Walk};
 use crate::presence::PresenceFeed;
 use crate::sync::atomic::{AtomicU64, Ordering};
 use crate::sync::{Arc, Mutex, MutexGuard, PoisonError};
@@ -3939,18 +3939,33 @@ impl Engine {
     /// [`PageTable::cold`]: crate::page::PageTable::cold
     /// [`PageTable::cold_with_filter`]: crate::page::PageTable::cold_with_filter
     pub fn cold_for_reclaim(&self, now: u32, frames: u32, limit: usize) -> Vec<PhysPage> {
+        self.cold_for_reclaim_walk(now, frames, limit, Walk::Whole)
+    }
+
+    /// [`cold_for_reclaim`](Self::cold_for_reclaim), its walk by `walk`.
+    pub fn cold_for_reclaim_walk(
+        &self,
+        now: u32,
+        frames: u32,
+        limit: usize,
+        walk: Walk,
+    ) -> Vec<PhysPage> {
         if limit == 0 {
             return Vec::new();
         }
         if !reclaim_skip_gpu_owned() {
-            return self.pages.cold(now, frames, limit);
+            return self.pages.cold_walk(now, frames, limit, |_| false, walk);
         }
-        let card = self.owners.card_owned_pages();
-        if card.is_empty() {
-            return self.pages.cold(now, frames, limit);
-        }
+        let card = self.card_owned_pages(walk);
         self.pages
-            .cold_with_filter(now, frames, limit, |p| card.contains(p))
+            .cold_walk(now, frames, limit, |p| card.contains(p), walk)
+    }
+
+    /// The card's pages now; a thread beside the submitter's is raised while
+    /// it holds the ownership table's lock.
+    fn card_owned_pages(&self, walk: Walk) -> crate::fxhash::FxHashSet<PhysPage> {
+        let _up = (walk == Walk::Pieces).then(crate::ceiling::raise);
+        self.owners.card_owned_pages()
     }
 
     /// [`PageTable::shrink_scan`] without the pages the card owns (their
@@ -3963,9 +3978,11 @@ impl Engine {
         &self,
         now: u32,
         rule: crate::page::shrink::ShrinkRule,
+        walk: Walk,
     ) -> (Vec<PhysPage>, crate::page::shrink::ShrinkBlocks) {
-        let card = self.owners.card_owned_pages();
-        self.pages.shrink_scan(now, rule, |p| card.contains(p))
+        let card = self.card_owned_pages(walk);
+        self.pages
+            .shrink_scan(now, rule, |p| card.contains(p), walk)
     }
 
     /// H29 (the budget's reclaim in chunks): of `candidates` (a list

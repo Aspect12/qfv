@@ -4,12 +4,11 @@
 //! the card takes a different time over each.
 //!
 //! The cap is off unless asked for, and then costs one atomic load per
-//! present ([`pace`]). It paces on the thread that presents, right after
-//! `Backend::present` returned a queued flip: the title's recording threads
-//! feel it only through the usual back-pressure (the present waits for the
-//! flip two frames back), nothing else is stalled. A frame that overran its
-//! slot moves the schedule: the one after it gets a whole interval, never a
-//! short one to catch up (a refresh-rate swing on a variable-rate display).
+//! present ([`pace`]). It paces the title's own thread, at the end of its
+//! `PresentX`, when the flip is on `vk-pipe-submit` ([`on_title`]). A frame that
+//! overran its slot moves the schedule: the one after it gets a whole interval,
+//! never a short one to catch up (a refresh-rate swing on a variable-rate
+//! display).
 //! That is while frames come near the cap: well behind it a short frame is
 //! the title catching up, and holding it would only cost frame rate.
 //!
@@ -222,6 +221,34 @@ pub(crate) fn set_fps_limit(fps: u32) {
     }
 }
 
+/// `VICTORY_PACE_TITLE` (on; `=0` off): a flip that is a job of
+/// `vk-pipe-submit` is paced on the title's thread, once the job is queued.
+/// Off, the job itself waits, as it did up to v0.4.0.
+///
+/// That job's wait held the pipe. Whatever the title queued meanwhile stood
+/// behind it for the rest of the slot: the next frame's lists, and the fence
+/// signals its threads wait for. A full pipe then stopped the thread that
+/// queues, a late signal the one that waits, and the card got nothing to do. So
+/// the time left over in a slot was spent before the work, and none was left
+/// for a slow release: a 30 fps cap at 60 % of the card had a p99 of 47 to
+/// 63 ms (12-25). With the title held instead, the pipe and the card work on.
+pub(super) fn on_title() -> bool {
+    crate::toggled!("VICTORY_PACE_TITLE", on)
+}
+
+/// Whether a flip waits for the cap on the thread that queues it: `titles` if
+/// that is the title's own. The other half of [`after_job`].
+pub(super) fn in_flip(titles: bool, on_title: bool) -> bool {
+    titles || !on_title
+}
+
+/// On the title's thread, its flip just queued on `vk-pipe-submit`.
+pub(super) fn after_job() {
+    if on_title() {
+        pace();
+    }
+}
+
 /// Holds the calling thread to the cap after a flip was queued; returns at
 /// once if no cap is on.
 pub(super) fn pace() {
@@ -365,6 +392,14 @@ mod tests {
                 assert_eq!(even, stands, "frame {i}");
             }
         }
+    }
+
+    /// Exactly one thread waits for a flip, whichever way it goes.
+    #[test]
+    fn a_flip_is_paced_once() {
+        assert!(in_flip(true, true) && in_flip(true, false), "inline");
+        assert!(!in_flip(false, true), "a job, paced by `after_job`");
+        assert!(in_flip(false, false), "a job, the switch off");
     }
 
     #[test]

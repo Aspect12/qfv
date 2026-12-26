@@ -4469,6 +4469,7 @@ impl Submitter {
                     // As the title's submitting thread it stands in for.
                     crate::raise_gating_thread();
                     crate::submit_present::run(&pq, |(qi, op)| {
+                        crate::feed_prio::apply_present(crate::submit_thread_priority());
                         let r = if let Some(pres_q) = dedicated {
                             w.queue_present_on(qi, pres_q, &op, false)
                                 .map_err(|e| e.to_string())

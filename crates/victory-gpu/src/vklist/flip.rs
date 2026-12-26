@@ -103,6 +103,12 @@ pub(crate) fn set_fps_limit(fps: u32) {
     pacer::set_fps_limit(fps);
 }
 
+/// On the title's thread, its flip just queued on `vk-pipe-submit`: holds it
+/// to the cap.
+pub(crate) fn pace_after_job() {
+    pacer::after_job();
+}
+
 /// Tests only: the window is hidden, never shown on the desktop.
 #[cfg(test)]
 static HIDDEN: AtomicBool = AtomicBool::new(false);

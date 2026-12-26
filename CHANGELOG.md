@@ -6,6 +6,15 @@ All notable changes to QFV are documented in this file.
 
 - **Streaming VRAM budget no longer starves the title (`VICTORY_HOOK_VRAM_BUDGET`):** Unread memory that Windows leaves off the card counted as a shortage even with free VRAM beside it, which cut the streaming pool and kept it cut (pop-in, bare interiors, a mission scene that did not load). Only memory that really does not fit counts now, the cap always lets go once it fits, and it stays under half of the pool for five minutes at most.
 
+### Frame pacing
+- **The frame-rate limit holds the game's own thread (`VICTORY_PACE_TITLE`):** it used to sleep on the submit thread, and the next frame's lists and fence signals waited behind it.
+- **Memory reclaim no longer scans inside a frame:** the cold-page scan and the WDDM budget query run on a thread of their own (`VICTORY_VK_RECLAIM_ASYNC`), taking cold pages is limited to about 1 ms a frame (`VICTORY_VK_RECLAIM_SLICE_US`, `0` for no limit), and empty blocks are freed without the pool's lock (`VICTORY_VK_SPARSE_FREE_UNLOCKED`).
+- **No reclaim loop from 95 % of the VRAM budget (`VICTORY_VK_SPARSE_CUSHION_HIGH`):** the sparse pool keeps its 128 MB reserve up to the budget itself, where it used to give it back to the driver and allocate it again.
+- **Thread priorities:** the present thread (`VICTORY_VK_PRESENT_PRIO`) and the release's parallel workers while they run a share (`VICTORY_VK_PAR_CEILING`) are no longer level with the game's job threads.
+- The slow-frame log line names the longest part of a release's memory work (`mem_top=`).
+
+All are on by default; `=0` turns each off.
+
 ## v0.4.0 — 2026-12-25
 
 Major stability, VRAM management, visual quality, CPU/GPU performance, and launcher release.

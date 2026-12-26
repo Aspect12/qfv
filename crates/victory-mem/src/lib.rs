@@ -98,7 +98,7 @@ pub use copy::{CopyPlan, Refused};
 pub use engine::{ClaimWrittenCounters, Engine, SubmissionPlan};
 pub use log::{Drained, Producer, WriteLog};
 pub use own::{CopyBackPlan, Owner, OwnershipTable, PushPlan, Reclaimable};
-pub use page::{Backing, Bind, NewlyNamed, PageTable};
+pub use page::{Backing, Bind, NewlyNamed, PageTable, Walk};
 pub use resid::ResidencyPolicy;
 pub use table::{ArenaCounters, ArenaId, RangeTable};
 pub use texidx::TextureIndex;

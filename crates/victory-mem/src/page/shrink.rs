@@ -5,7 +5,7 @@
 //! serve others. A block of 64 backings goes back to the driver only when all
 //! of them are free, so what makes the pool smaller is chosen by block.
 
-use super::PageTable;
+use super::{PageTable, Walk};
 use crate::PhysPage;
 
 /// What [`PageTable::shrink_scan`] may take.
@@ -54,6 +54,7 @@ impl PageTable {
         now: u32,
         rule: ShrinkRule,
         card: impl Fn(&PhysPage) -> bool,
+        walk: Walk,
     ) -> (Vec<PhysPage>, ShrinkBlocks) {
         #[derive(Clone, Copy, Default)]
         struct Block {
@@ -69,37 +70,34 @@ impl PageTable {
         }
         let mut blocks: Vec<Block> = Vec::new();
         let mut cold: Vec<(u32, PhysPage)> = Vec::new();
-        {
-            let inner = self.lock();
-            let recalled = |phys: &PhysPage| {
+        self.visit_backed(walk, |inner, phys, info| {
+            let at = info.backing.block as usize;
+            if at >= blocks.len() {
+                blocks.resize(at + 1, Block::default());
+            }
+            let b = &mut blocks[at];
+            b.pages += 1;
+            let pinned = inner
+                .aliases
+                .get(phys)
+                .is_some_and(|vas| vas.as_slice().iter().any(|&va| self.pinned(va)));
+            let recalled = || {
                 rule.spare_recalled
                     && inner
                         .recall
                         .get(phys)
                         .is_some_and(|&at| now.wrapping_sub(at) < inner.recall_frames)
             };
-            for (phys, info) in &inner.backed {
-                let at = info.backing.block as usize;
-                if at >= blocks.len() {
-                    blocks.resize(at + 1, Block::default());
-                }
-                let b = &mut blocks[at];
-                b.pages += 1;
-                let pinned = inner
-                    .aliases
-                    .get(phys)
-                    .is_some_and(|vas| vas.as_slice().iter().any(|&va| self.pinned(va)));
-                let age = now.wrapping_sub(info.stamp);
-                if pinned {
-                    b.pinned = true;
-                } else if card(phys) {
-                    b.card = true;
-                } else if age > rule.frames && age < 0x8000_0000 && !recalled(phys) {
-                    b.cold += 1;
-                    cold.push((at as u32, *phys));
-                }
+            let age = now.wrapping_sub(info.stamp);
+            if pinned {
+                b.pinned = true;
+            } else if card(phys) {
+                b.card = true;
+            } else if age > rule.frames && age < 0x8000_0000 && !recalled() {
+                b.cold += 1;
+                cold.push((at as u32, *phys));
             }
-        }
+        });
         let quarter = blocks.iter().map(|b| b.pages).max().unwrap_or(0) / 4;
         let mut seen = ShrinkBlocks::default();
         for b in blocks.iter().filter(|b| b.pages > 0) {
@@ -195,7 +193,7 @@ mod tests {
         name(&t, 1, 95);
         t.pin(Range::new(A + 5 * PAGE, 4));
         let card = |ph: &PhysPage| *ph == p(9);
-        let (got, seen) = t.shrink_scan(100, RULE, card);
+        let (got, seen) = t.shrink_scan(100, RULE, card, Walk::Whole);
         assert_eq!(got, (12..20).map(p).collect::<Vec<_>>());
         assert_eq!(
             seen,
@@ -210,15 +208,15 @@ mod tests {
         );
         // A limit inside a block takes the block, and no more.
         let rule = ShrinkRule { limit: 2, ..RULE };
-        assert_eq!(t.shrink_scan(100, rule, card).0.len(), 4);
+        assert_eq!(t.shrink_scan(100, rule, card, Walk::Whole).0.len(), 4);
         // The least full one first.
         t.clear_backing(&[p(16), p(17), p(18)]);
         let rule = ShrinkRule { limit: 1, ..RULE };
-        assert_eq!(t.shrink_scan(100, rule, card).0, [p(19)]);
+        assert_eq!(t.shrink_scan(100, rule, card, Walk::Whole).0, [p(19)]);
         // Nothing is cold yet.
-        assert!(t.shrink_scan(35, RULE, card).0.is_empty());
+        assert!(t.shrink_scan(35, RULE, card, Walk::Whole).0.is_empty());
         let rule = ShrinkRule { limit: 0, ..RULE };
-        assert!(t.shrink_scan(100, rule, card).0.is_empty());
+        assert!(t.shrink_scan(100, rule, card, Walk::Whole).0.is_empty());
     }
 
     #[test]
@@ -233,16 +231,19 @@ mod tests {
             thin_limit: 100,
             ..RULE
         };
-        let got = t.shrink_scan(100, rule, |_| false).0;
+        let got = t.shrink_scan(100, rule, |_| false, Walk::Whole).0;
         let want: Vec<PhysPage> = [8, 9, 10, 11, 5, 6, 7, 2, 3].map(p).into();
         assert_eq!(got, want);
         let some = ShrinkRule {
             thin_limit: 2,
             ..rule
         };
-        assert_eq!(t.shrink_scan(100, some, |_| false).0, want[..6]);
+        assert_eq!(
+            t.shrink_scan(100, some, |_| false, Walk::Whole).0,
+            want[..6]
+        );
         let one = ShrinkRule { thin: 1, ..rule };
-        assert_eq!(t.shrink_scan(100, one, |_| false).0, want[..7]);
+        assert_eq!(t.shrink_scan(100, one, |_| false, Walk::Whole).0, want[..7]);
     }
 
     #[test]
@@ -250,13 +251,43 @@ mod tests {
         let t = table(4);
         t.set_recall_frames(600);
         t.note_recalled(&[p(2)], 50);
-        assert!(t.shrink_scan(100, RULE, |_| false).0.is_empty());
+        assert!(
+            t.shrink_scan(100, RULE, |_| false, Walk::Whole)
+                .0
+                .is_empty()
+        );
         let rule = ShrinkRule {
             spare_recalled: false,
             ..RULE
         };
-        assert_eq!(t.shrink_scan(100, rule, |_| false).0.len(), 4);
+        assert_eq!(t.shrink_scan(100, rule, |_| false, Walk::Whole).0.len(), 4);
         // Long ago: an ordinary page.
-        assert_eq!(t.shrink_scan(700, RULE, |_| false).0.len(), 4);
+        assert_eq!(t.shrink_scan(700, RULE, |_| false, Walk::Whole).0.len(), 4);
+    }
+
+    /// A scan in pieces, a thousand pages and more, finds what one in a
+    /// single hold does.
+    #[test]
+    fn a_scan_in_pieces_finds_what_a_whole_one_does() {
+        let t = table(1400);
+        t.set_recall_frames(600);
+        for i in (0..1400).step_by(7) {
+            name(&t, i, 95);
+        }
+        t.pin(Range::new(A + 801 * PAGE, 4));
+        t.note_recalled(&[p(3), p(1300)], 90);
+        let card = |ph: &PhysPage| ph.page % 50 == 9;
+        for limit in [1, 300, 5000] {
+            let cold = |walk| t.cold_walk(100, 30, limit, card, walk);
+            assert_eq!(cold(Walk::Pieces), cold(Walk::Whole));
+            let rule = ShrinkRule {
+                limit,
+                thin: 3,
+                thin_limit: 200,
+                ..RULE
+            };
+            let shrink = |walk| t.shrink_scan(100, rule, card, walk);
+            assert_eq!(shrink(Walk::Pieces), shrink(Walk::Whole));
+        }
     }
 }

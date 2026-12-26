@@ -1,0 +1,128 @@
+//! `VICTORY_VK_RECLAIM_SLICE_US` (default 1000; `0` / `off` no limit): the
+//! most time a frame's releases give to taking cold pages.
+//!
+//! **Why.** A kept scan's pages go a chunk at a time with a release that
+//! remaps anyway (`release::reclaim_chunk`), but a frame has ten releases and
+//! in a drive most of them remap. So one frame took up to ten chunks: ten
+//! times the checks, `VirtualProtect`s and zero binds, all on
+//! `vk-pipe-submit`.
+
+use std::sync::OnceLock;
+use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+use std::time::{Duration, Instant};
+
+/// Pages between two looks at the clock.
+pub(super) const PIECE: usize = 32;
+
+/// A frame's time, `None` for no limit. Tests of a release have none: their
+/// frames are not one run's, and the pages must not hang on the clock.
+pub(super) fn limit() -> Option<Duration> {
+    if cfg!(test) {
+        return None;
+    }
+    static L: OnceLock<Option<Duration>> = OnceLock::new();
+    *L.get_or_init(|| parse(std::env::var("VICTORY_VK_RECLAIM_SLICE_US").ok().as_deref()))
+}
+
+fn parse(v: Option<&str>) -> Option<Duration> {
+    let us = match v.map(str::trim) {
+        Some("off") => 0,
+        v => v.and_then(|v| v.parse().ok()).unwrap_or(1000),
+    };
+    (us > 0).then_some(Duration::from_micros(us))
+}
+
+/// The time one frame has spent.
+pub(super) struct Spent {
+    /// `frame + 1` (0: none yet), and the ns spent in it.
+    frame: AtomicU64,
+    ns: AtomicU64,
+}
+
+/// The process's.
+pub(super) static SPENT: Spent = Spent::new();
+
+impl Spent {
+    pub(super) const fn new() -> Spent {
+        Spent {
+            frame: AtomicU64::new(0),
+            ns: AtomicU64::new(0),
+        }
+    }
+
+    /// What `frame` has left of `limit`.
+    fn left(&self, frame: u32, limit: Duration) -> Duration {
+        let at = self.frame.load(Relaxed);
+        // A release of the frame before may still come: it has what this one
+        // left.
+        if at == 0 || frame.wrapping_sub((at - 1) as u32) as i32 > 0 {
+            self.frame.store(u64::from(frame) + 1, Relaxed);
+            self.ns.store(0, Relaxed);
+        }
+        limit.saturating_sub(Duration::from_nanos(self.ns.load(Relaxed)))
+    }
+
+    /// Calls `piece` with up to `n` items in all, [`PIECE`] at a time, until
+    /// `frame`'s time is up. `urgent`: one piece goes even without any left.
+    /// Returns how many items went.
+    pub(super) fn run(
+        &self,
+        frame: u32,
+        limit: Option<Duration>,
+        urgent: bool,
+        n: usize,
+        mut piece: impl FnMut(usize),
+    ) -> usize {
+        let Some(limit) = limit else {
+            piece(n);
+            return n;
+        };
+        let left = self.left(frame, limit);
+        let t0 = Instant::now();
+        let mut done = 0;
+        while done < n && (t0.elapsed() < left || (urgent && done == 0)) {
+            let k = PIECE.min(n - done);
+            piece(k);
+            done += k;
+        }
+        self.ns.fetch_add(t0.elapsed().as_nanos() as u64, Relaxed);
+        done
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn vk_cpu_reclaim_slice_values() {
+        assert_eq!(parse(None), Some(Duration::from_millis(1)));
+        assert_eq!(parse(Some("x")), Some(Duration::from_millis(1)));
+        assert_eq!(parse(Some(" 250 ")), Some(Duration::from_micros(250)));
+        assert_eq!(parse(Some("0")), None);
+        assert_eq!(parse(Some("off")), None);
+    }
+
+    #[test]
+    fn vk_cpu_reclaim_slice_is_a_frames_not_a_releases() {
+        let s = Spent::new();
+        let limit = Some(Duration::from_millis(4));
+        let slow = |_: usize| std::thread::sleep(Duration::from_millis(5));
+        // One piece uses the frame's time up; its next releases get none.
+        assert_eq!(s.run(1, limit, false, 128, slow), PIECE);
+        assert_eq!(s.run(1, limit, false, 128, slow), 0);
+        // With the free list nearly dry, a piece a release goes all the same.
+        assert_eq!(s.run(1, limit, true, 128, slow), PIECE);
+        assert_eq!(s.run(1, limit, true, 5, slow), 5);
+        assert_eq!(s.run(0, limit, false, 128, slow), 0, "a late release");
+        // The next frame starts afresh, and quick pieces all go.
+        let mut got = Vec::new();
+        let hour = Some(Duration::from_secs(3600));
+        assert_eq!(s.run(2, hour, false, 70, |k| got.push(k)), 70);
+        assert_eq!(got, [32, 32, 6]);
+        // No limit: the chunk in one piece.
+        got.clear();
+        assert_eq!(s.run(2, None, false, 128, |k| got.push(k)), 128);
+        assert_eq!(got, [128]);
+    }
+}

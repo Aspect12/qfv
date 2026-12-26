@@ -151,7 +151,13 @@ fn city_cutscene_city(shrink: bool) -> [u64; 4] {
                 let over = blocks.held_mb().saturating_sub(out[0] / 2) * MB;
                 let free = blocks.free_pages() as u64 * PAGE;
                 if let Some(r) = rule(1020, over, free, 30) {
-                    scan.look(&e, f, r);
+                    let (pages, blocks) = e.shrink_scan(f, r, victory_mem::Walk::Pieces);
+                    scan.keep(Found {
+                        pages,
+                        blocks,
+                        frame: f,
+                        frames: r.frames,
+                    });
                 }
             }
             freed.extend(scan.take(&e, f));
