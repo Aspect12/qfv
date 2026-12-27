@@ -250,6 +250,17 @@ pub struct OverlayPq {
     a2r: bool,
     /// `(BGRA8 texel, converted texel)`; a key of `u64::MAX` is empty.
     cache: Vec<(u64, u32)>,
+    /// [`overlay_fast`].
+    fast: bool,
+    /// A row's texels (kept for its room).
+    texels: Vec<u8>,
+}
+
+/// `VICTORY_VK_OVERLAY_FAST` (on; `=0`: every texel of the overlay is looked up
+/// and written at every present, as before). Read once.
+pub fn overlay_fast() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| !std::env::var("VICTORY_VK_OVERLAY_FAST").is_ok_and(|v| v.trim() == "0"))
 }
 
 /// Cached texels of [`OverlayPq`] (a power of two).
@@ -267,6 +278,8 @@ impl OverlayPq {
             paper_nits,
             a2r,
             cache: vec![(u64::MAX, 0); OVERLAY_CACHE],
+            fast: overlay_fast(),
+            texels: Vec::new(),
         })
     }
 
@@ -297,6 +310,52 @@ impl OverlayPq {
         last.1
     }
 
+    /// Eight texels of the colour of the one before them, as nearly all of a
+    /// box are, become eight of its swapchain texel: no look at each. `None`:
+    /// they are not.
+    #[inline(always)]
+    fn eight(&self, last: (u64, u32), src: &[u8; 32]) -> Option<[u8; 32]> {
+        let key = u32::try_from(last.0).ok().filter(|_| self.fast)?;
+        let mut differ = 0;
+        for t in src.as_chunks().0 {
+            differ |= u32::from_le_bytes(*t) ^ key;
+        }
+        let mut out = [0; 32];
+        for t in out.as_chunks_mut().0 {
+            *t = last.1.to_le_bytes();
+        }
+        (differ == 0).then_some(out)
+    }
+
+    /// One row, `src` into `dst` (as long). `above`: a row whose texels `dst`
+    /// holds (none: empty): eight that are the same there are done, as nearly all
+    /// of the graph's bars are.
+    fn row(&mut self, last: &mut (u64, u32), src: &[u8], above: &[u8], dst: &mut [u8]) {
+        let (src, src_rest) = src.as_chunks::<32>();
+        let (dst, dst_rest) = dst.as_chunks_mut::<32>();
+        let above = above.as_chunks::<32>().0;
+        for (i, (s, d)) in src.iter().zip(dst).enumerate() {
+            if above.get(i) == Some(s) {
+                continue;
+            }
+            if let Some(v) = self.eight(*last, s) {
+                *d = v;
+                continue;
+            }
+            for (s, d) in s.as_chunks().0.iter().zip(d.as_chunks_mut().0) {
+                *d = self.next(last, *s).to_le_bytes();
+            }
+        }
+        for (s, d) in src_rest
+            .as_chunks()
+            .0
+            .iter()
+            .zip(dst_rest.as_chunks_mut().0)
+        {
+            *d = self.next(last, *s).to_le_bytes();
+        }
+    }
+
     /// [`OverlayPq::convert`] in place: each BGRA8 texel of the box
     /// replaced by its swapchain texel.
     pub fn convert_in_place(&mut self, bytes: &mut [u8], pitch: usize, width: usize, rows: usize) {
@@ -307,11 +366,42 @@ impl OverlayPq {
             if end > bytes.len() {
                 break;
             }
-            for t in bytes[at..end].chunks_exact_mut(4) {
-                let v = self.next(&mut last, [t[0], t[1], t[2], t[3]]);
-                t.copy_from_slice(&v.to_le_bytes());
+            for t in bytes[at..end].as_chunks_mut().0 {
+                *t = self.next(&mut last, *t).to_le_bytes();
             }
         }
+    }
+
+    /// The rows of the box `src` (as [`OverlayPq::convert`] takes it) that
+    /// differ from those of `held`, converted: `put` gets each one's place in
+    /// bytes and its swapchain texels, and `held` then holds `src`'s row. `all`:
+    /// every row, whatever `held` holds. Most frames change the graph alone.
+    pub fn convert_changed(
+        &mut self,
+        src: &[u8],
+        held: &mut [u8],
+        all: bool,
+        (pitch, width, rows): (usize, usize, usize),
+        mut put: impl FnMut(usize, &[u8]),
+    ) {
+        let mut last = (u64::MAX, 0);
+        let mut texels = std::mem::take(&mut self.texels);
+        texels.resize(width * 4, 0);
+        let mut above: &[u8] = &[];
+        for at in (0..rows).map(|row| row * pitch) {
+            let place = at..at + width * 4;
+            let (Some(src), Some(held)) = (src.get(place.clone()), held.get_mut(place)) else {
+                break;
+            };
+            if !all && src == held {
+                continue;
+            }
+            held.copy_from_slice(src);
+            self.row(&mut last, src, above, &mut texels);
+            above = src;
+            put(at, &texels);
+        }
+        self.texels = texels;
     }
 
     /// The swapchain format this converts for.
@@ -339,13 +429,7 @@ impl OverlayPq {
             if end > src.len() || end > dst.len() {
                 break;
             }
-            for (s, d) in src[at..end]
-                .chunks_exact(4)
-                .zip(dst[at..end].chunks_exact_mut(4))
-            {
-                let v = self.next(&mut last, [s[0], s[1], s[2], s[3]]);
-                d.copy_from_slice(&v.to_le_bytes());
-            }
+            self.row(&mut last, &src[at..end], &[], &mut dst[at..end]);
         }
     }
 }
@@ -596,8 +680,9 @@ mod tests {
                 }
             }
             let mut c = OverlayPq::new(format, 203.0).unwrap();
-            // Twice: with an empty cache and with a full one.
-            for _ in 0..2 {
+            // Twice: with an empty cache and with a full one (and texel by texel).
+            for fast in [true, true, false] {
+                c.fast = fast;
                 let mut place = src.clone();
                 c.convert_in_place(&mut place, PITCH, WIDTH, ROWS);
                 assert!(place == want, "in place, {format:?}");
@@ -605,6 +690,98 @@ mod tests {
                 c.convert(&src, &mut dst, PITCH, WIDTH, ROWS);
                 assert!(dst == want, "copied, {format:?}");
             }
+        }
+    }
+
+    /// A buffer given only the rows that changed holds what the whole box converts
+    /// to, frame after frame.
+    #[test]
+    fn vk_cpu_overlay_rows_that_changed_make_the_whole_box() {
+        const BOX: (usize, usize, usize) = (256, 57, 30);
+        let (pitch, width, rows) = BOX;
+        let format = vk::Format::A2B10G10R10_UNORM_PACK32;
+        let mut c = OverlayPq::new(format, 150.0).unwrap();
+        let mut src = vec![0x30u8; pitch * rows];
+        let (mut held, mut shown) = (vec![0; src.len()], vec![0; src.len()]);
+        for frame in 0..40usize {
+            // Some rows change, none in every fifth frame; the gaps do not count.
+            if frame % 5 != 0 {
+                for row in [frame % rows, frame * 7 % rows] {
+                    src[row * pitch + frame % width * 4] ^= 0x55;
+                    src[row * pitch + width * 4] ^= 1;
+                }
+            }
+            let mut put = 0;
+            c.convert_changed(&src, &mut held, frame == 0, BOX, |at, texels| {
+                shown[at..at + texels.len()].copy_from_slice(texels);
+                put += 1;
+            });
+            match frame {
+                0 => assert_eq!(put, rows),
+                f if f % 5 == 0 => assert_eq!(put, 0),
+                _ => assert!((1..=2).contains(&put), "{put}"),
+            }
+            let mut want = vec![0; src.len()];
+            c.convert(&src, &mut want, pitch, width, rows);
+            assert!(shown == want, "frame {frame}");
+        }
+    }
+
+    /// The box of a 4K picture's card with its graph moving: as before, eight
+    /// texels at once, and only the rows that changed. Prints; asserts nothing
+    /// about time.
+    #[test]
+    #[ignore = "a benchmark"]
+    fn vk_cpu_bench_overlay_conversion() {
+        const BOX: (usize, usize, usize) = (3072, 740, 900);
+        let (pitch, width, rows) = BOX;
+        let (graph, graph_rows) = (500, 120);
+        let mut src = vec![0u8; pitch * rows];
+        for (i, t) in src.chunks_exact_mut(4).enumerate() {
+            let (x, y) = (i % (pitch / 4), i / (pitch / 4));
+            // Glyphs of 2 by 2 dots in two thirds of the lines.
+            let ink = y % 28 < 18 && x % 300 < 120 && (x / 2 * 7 + y / 2 * 13) % 5 < 2;
+            let c: u32 = if ink { 0xffe8_e8e8 } else { 0xe014_161a };
+            t.copy_from_slice(&c.to_le_bytes());
+        }
+        let draw = |src: &mut [u8], frame: usize| {
+            for y in graph..graph + graph_rows {
+                for x in 20..width - 20 {
+                    let high = (x / 4 + frame) * 37 % 60 + 20;
+                    let c: u32 = if graph + graph_rows - y < high {
+                        0xff50_b0e0
+                    } else {
+                        0xe014_161a
+                    };
+                    src[y * pitch + x * 4..][..4].copy_from_slice(&c.to_le_bytes());
+                }
+            }
+        };
+        let mut c = OverlayPq::new(vk::Format::A2B10G10R10_UNORM_PACK32, 150.0).unwrap();
+        let mut held = src.clone();
+        let (mut scratch, mut out) = (vec![0; src.len()], vec![0; src.len()]);
+        for round in 0..3 {
+            let mut took = [f64::MAX; 3];
+            for frame in 0..60 {
+                draw(&mut src, frame);
+                for (way, took) in took.iter_mut().enumerate() {
+                    c.fast = way != 0;
+                    let t = std::time::Instant::now();
+                    if way == 2 {
+                        c.convert_changed(&src, &mut held, false, BOX, |at, texels| {
+                            out[at..at + texels.len()].copy_from_slice(texels);
+                        });
+                    } else {
+                        c.convert(&src, &mut scratch, pitch, width, rows);
+                        out.copy_from_slice(&scratch);
+                    }
+                    *took = took.min(t.elapsed().as_secs_f64() * 1e6);
+                }
+            }
+            eprintln!(
+                "round {round}: {:.0} us before, {:.0} eight at once, {:.0} changed rows",
+                took[0], took[1], took[2]
+            );
         }
     }
 

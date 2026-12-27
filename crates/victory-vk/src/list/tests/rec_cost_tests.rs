@@ -417,6 +417,85 @@ fn vk_gpu_p99_bench_arena_resets() {
     w.end(dev);
 }
 
+/// Eight short lists' resets: a pool for each, as the arenas are, against one pool
+/// for all eight, and a reset of each buffer alone. Prints; asserts nothing about
+/// time.
+#[test]
+fn vk_gpu_p99_bench_resets_of_shared_pools() {
+    let Some(k) = crate::testkit::Kit::for_test() else {
+        return;
+    };
+    let dev = &k.dev;
+    let d = &dev.device;
+    let w = world(dev, "reset-shared");
+    let count = counter_pipeline(&w);
+    let make = |flags, bufs| {
+        let ci = vk::CommandPoolCreateInfo::default()
+            .flags(vk::CommandPoolCreateFlags::TRANSIENT | flags)
+            .queue_family_index(dev.family);
+        // SAFETY: valid create infos; destroyed below.
+        unsafe {
+            let pool = d.create_command_pool(&ci, None).unwrap();
+            let ai = vk::CommandBufferAllocateInfo::default()
+                .command_pool(pool)
+                .command_buffer_count(bufs);
+            (pool, d.allocate_command_buffers(&ai).unwrap())
+        }
+    };
+    let alone = vk::CommandPoolCreateFlags::RESET_COMMAND_BUFFER;
+    let none = vk::CommandPoolCreateFlags::empty();
+    let ways = [
+        ("a pool each", (0..8).map(|_| make(none, 1)).collect()),
+        ("one pool", vec![make(none, 8)]),
+        ("one pool, buffers reset alone", vec![make(alone, 8)]),
+    ];
+    for calls in [20u64, 200, 1500] {
+        let mut out = format!("8 lists of {calls} calls:");
+        for (what, pools) in &ways {
+            let mut took = Vec::new();
+            for _ in 0..200 {
+                // SAFETY: pools of ours, whose buffers are never submitted.
+                unsafe {
+                    for &cb in pools.iter().flat_map(|(_, cbs)| cbs) {
+                        begin_cb(d, cb).unwrap();
+                        w.heap
+                            .bind(dev, &w.samplers, cb, count.layout, count.bind_point);
+                        d.cmd_bind_pipeline(cb, count.bind_point, count.pipeline);
+                        for i in 0..calls {
+                            let at = (0x1000 + i * 256).to_le_bytes();
+                            let all = vk::ShaderStageFlags::ALL;
+                            d.cmd_push_constants(cb, count.layout, all, 0, &at);
+                            d.cmd_dispatch(cb, 1, 1, 1);
+                        }
+                        d.end_command_buffer(cb).unwrap();
+                    }
+                    let t = Instant::now();
+                    for (pool, cbs) in pools {
+                        if what.ends_with("alone") {
+                            for &cb in cbs {
+                                d.reset_command_buffer(cb, vk::CommandBufferResetFlags::empty())
+                                    .unwrap();
+                            }
+                        } else {
+                            d.reset_command_pool(*pool, vk::CommandPoolResetFlags::empty())
+                                .unwrap();
+                        }
+                    }
+                    took.push(t.elapsed().as_nanos() as f64 / 1e3);
+                }
+            }
+            took.sort_unstable_by(f64::total_cmp);
+            out += &format!(" {what} {:.2} us;", took[took.len() / 4]);
+        }
+        eprintln!("{out}");
+    }
+    for (pool, _) in ways.into_iter().flat_map(|(_, pools)| pools) {
+        // SAFETY: made above, never submitted.
+        unsafe { d.destroy_command_pool(pool, None) };
+    }
+    w.end(dev);
+}
+
 /// The memory of the process that a recorded call takes and keeps, after a plain reset and after one that gives it back: what
 /// `w22a::Budget`'s number is from. Prints; asserts nothing.
 #[test]
