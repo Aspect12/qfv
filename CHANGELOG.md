@@ -6,6 +6,17 @@ All notable changes to QFV are documented in this file.
 
 - **Duty-cycled, starvation-aware `VICTORY_HOOK_STREAM_LATE` + lower late DirectStorage worker priority (`VICTORY_DSTORAGE_LATE_PRIO=1`):** Moves priority changes onto the watcher thread (lock-aware with `victory_mem::ceiling`), only boosts late passes (>80 ms) whose CPU share fell below 30% in 12 ms / 24 ms bursts at `+2` (`VICTORY_HOOK_STREAM_LATE_PRIO=2`), and runs late DirectStorage workers at `+1`. Keeps roads and murals crisp on dense-city drives while gaining `+2.9 fps` (`−3.2 ms` mean, `−4.4 ms` p90, `−19%` disk I/O, `−146 MB` peak VRAM) over the v0.4.1 tune.
 - **Fixed the startup crash and 1–5 fps on some RTX 50-series + Intel systems (`VICTORY_VK_CLASS_C_GPU_DETILE`, on by default; `=0` turns it off):** Tiled textures in the title's card memory (Class C) were read back over PCIe by the CPU before every upload. Where such reads run at 30–100 MB/s, one texture walk could hold the submit thread for up to 29 s, and the title's watchdog then ended the process at `+0x2215c35`. A compute shader now untiles them on the card, straight from that memory, including small mips and rows that are not whole words. The `vk h31 tex_hook` log line shows how Class C textures went (`class_c=`). Found and fixed by [@Magn-coder](https://github.com/Magn-coder) ([#7](https://github.com/lewisdoesstuff/QFV/issues/7), also reported in [#6](https://github.com/lewisdoesstuff/QFV/issues/6)).
+### Output sizes
+- **Series S above 1080p starts:** the title's output arena, render target heap and alias pool are sized for the output, which fixes the crash at `title+0x56a2afd`. Series X outputs above 4K, such as `5120x2160`, are sized the same way. The arena also allows for triple buffering (`VICTORY_TITLE_FRAMES`), which used to patch the same constants on its own.
+- **The interface has the right size on Series X below 4K:** it was 1.5 times too large at `2560x1440` and twice too large at `1920x1080`.
+- **Ultrawide is complete:** all cameras use the output's shape, and `32:9` no longer has a fisheye field of view. The HUD, pause map, pause submenus and button prompts keep their proportions, and loading art is shown whole. The safe zone setting can bring the HUD to the middle of a wide screen.
+- **Black bars instead of stretching** whenever the picture and the window differ in shape. `VICTORY_FIT_BARS=0` stretches as before.
+- **The output size no longer comes from the title's saved settings:** without `VICTORY_OUTPUT` it is the console's own. Any even size from `1280x720` to `7680x4320` is taken, including `16:9` sizes the title has no mode for.
+- The ultrawide patches were rewritten from VI-Ultrawide (MIT), in place of the earlier set. `VICTORY_ULTRAWIDE_CURSOR` is gone: the pause-map cursor is part of `VICTORY_ULTRAWIDE_UI`.
+
+### Launcher
+- Added `2560x1080`, `3440x1440`, `3840x1600`, `5120x1440` and "Match monitor" to the output resolutions.
+- **The Ultra preset no longer crashes without DLSS:** it renders at 67% of 4K. The render scale slider ends where the title runs out of memory at the chosen resolution.
 
 ## v0.4.1 — 2026-12-26
 

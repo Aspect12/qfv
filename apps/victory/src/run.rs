@@ -107,6 +107,12 @@ pub fn run(
         let outcome =
             crate::settings_ini::run(&storage_dir, crate::settings_ini::Overrides::from_env());
         crate::settings_ini::say(&outcome);
+        // This run's output size, never the one the title saved last.
+        #[cfg(windows)]
+        victory_loader::resolution::decide_output(
+            victory_hle::console::current() == victory_hle::console::Console::SeriesS,
+            crate::settings_ini::output(&outcome),
+        );
     }
     // DLSS (`VICTORY_DLSS=1`): Streamline starts before the title's DLLs,
     // the title and the Vulkan device (manual hooking; CUDA's room above
@@ -150,6 +156,8 @@ pub fn run(
     #[cfg(windows)]
     if execute {
         let size = image.info().size_of_image as usize;
+        // Whether the output arena holds as many copies as the limiter asks.
+        let mut arena_sized = false;
         // The bench (VICTORY_BENCH) reads the title's clock words; kept
         // only, nothing read without it.
         victory_gpu::bench::title_image(image.base(), size);
@@ -171,19 +179,35 @@ pub fn run(
             });
             victory_gpu::bench::title::said(done);
         }
+        let series_s = victory_hle::console::current() == victory_hle::console::Console::SeriesS;
         // SAFETY: the image stays mapped and nothing of it has run yet.
-        unsafe { victory_loader::resolution::apply_asked(image.base(), size, dlss) };
-        // A wide output (`VICTORY_OUTPUT=3440x1440`, any shape but 16:9;
-        // `VICTORY_ULTRAWIDE=0` off): the aspect, the interface and the pause
-        // map for it. Nothing for the title's own 16:9 sizes.
-        // SAFETY: the image stays mapped and nothing of it has run yet.
-        unsafe {
-            victory_loader::ultrawide::apply(
-                image.base(),
-                size,
-                victory_hle::console::current() == victory_hle::console::Console::SeriesS,
-            )
-        };
+        unsafe { victory_loader::resolution::apply_asked(image.base(), size, dlss, series_s) };
+        // The memory for this output and for the copies the title keeps of
+        // it (three with VICTORY_TITLE_BUFFERS, below).
+        if let Some(out) = victory_loader::resolution::output() {
+            use victory_loader::output_memory as memory;
+            let need = memory::Need {
+                out,
+                ui: victory_loader::ultrawide::plane_size(out),
+                series_s,
+                copies: victory_gpu::limiter::copies(),
+            };
+            // SAFETY: as above.
+            unsafe {
+                memory::grow_pools(image.base(), size, &need);
+                match memory::size_arena(image.base(), size, &need) {
+                    Ok(()) => arena_sized = true,
+                    Err(why) => {
+                        println!("output arena   left as it is: {why}");
+                    }
+                }
+            }
+        }
+        // An output the title was not laid out for (another shape, or below 4K
+        // on Series X; `VICTORY_ULTRAWIDE=0` off): the interface, the cameras
+        // and the pause map for it.
+        // SAFETY: as above.
+        unsafe { victory_loader::ultrawide::apply(image.base(), size, series_s) };
         // DLSS: the title renders through its FidelityFX path at the mode's
         // scale (all places or none; DLSS off if not). At a wide output the
         // scale is kept inside the 2560x1440 the title's memory takes.
@@ -545,7 +569,11 @@ pub fn run(
         }
         // With it, the title's own triple buffering (VICTORY_TITLE_BUFFERS).
         // Every read of the count, so the arrays and the wrap agree.
-        if victory_gpu::limiter::buffers_wanted() {
+        if victory_gpu::limiter::buffers_wanted() && !arena_sized {
+            println!(
+                "limiter        two copies kept: the output arena could not be sized for three"
+            );
+        } else if victory_gpu::limiter::buffers_wanted() {
             for (i, &(at, bytes, code)) in victory_gpu::limiter::BUFFER_SITES.iter().enumerate() {
                 let site = victory_loader::resolution::Site {
                     at,
@@ -743,14 +771,8 @@ fn start_dlss() -> bool {
     }
     let series_s = victory_hle::console::current() == victory_hle::console::Console::SeriesS;
     let full_size_fits = !series_s
-        && std::env::var("VICTORY_OUTPUT").ok().is_some_and(|s| {
-            victory_loader::resolution::parse_output(&s)
-                .is_some_and(|(w, h)| w * h <= 2560 * 1440)
-                // A wide output: its full-size scene fits when the output is
-                // inside the 2560x1440 the title's memory takes.
-                || victory_loader::ultrawide::parse(&s)
-                    .is_some_and(victory_loader::ultrawide::full_size_fits)
-        });
+        && victory_loader::resolution::output()
+            .is_some_and(victory_loader::ultrawide::full_size_fits);
     asked.fit(series_s, full_size_fits);
     streamline::init(&asked)
 }

@@ -370,7 +370,7 @@ fn resolution_diagram(s: &App, side_w: f32, compact: bool) -> El {
     let pct_tag = if s.s.dlss {
         format!("DLSS {}", s.s.dlss_mode.label())
     } else {
-        format!("{}%", s.s.render_scale_pct)
+        format!("{}%", s.s.render_scale_pct())
     };
 
     el().key("res-well")

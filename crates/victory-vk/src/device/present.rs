@@ -198,30 +198,21 @@ pub fn fit_rect(src: vk::Extent2D, dst: vk::Extent2D) -> Option<[i32; 4]> {
 }
 
 /// Whether a flip keeps its picture's shape with black bars
-/// (`VICTORY_FIT_BARS`): `1` always, `0` never; unset, only for a picture
-/// that is not 16:9 (the title's wide outputs, `VICTORY_OUTPUT=3440x1440`),
-/// so a 16:9 picture is stretched to the window as it always was.
-pub fn bars_wanted(src: vk::Extent2D) -> bool {
-    static ASKED: std::sync::OnceLock<Option<bool>> = std::sync::OnceLock::new();
-    let asked = *ASKED.get_or_init(|| {
-        match std::env::var("VICTORY_FIT_BARS")
-            .ok()
-            .as_deref()
-            .map(str::trim)
-        {
-            Some("1") => Some(true),
-            Some("0") => Some(false),
-            _ => None,
-        }
-    });
-    asked.unwrap_or_else(|| is_not_sixteen_nine(src))
+/// (`VICTORY_FIT_BARS`, on; `0`: the picture is stretched to the window).
+pub fn bars_wanted() -> bool {
+    static ASKED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ASKED.get_or_init(|| bars_asked(std::env::var("VICTORY_FIT_BARS").ok().as_deref()))
 }
 
-/// A picture that is not 16:9 (1.7778 +- 0.02: 1366x768 and 2194x1234 are).
-fn is_not_sixteen_nine(src: vk::Extent2D) -> bool {
-    src.width > 0
-        && src.height > 0
-        && (f64::from(src.width) / f64::from(src.height) - 16.0 / 9.0).abs() > 0.02
+fn bars_asked(value: Option<&str>) -> bool {
+    value.is_none_or(|v| v.trim() != "0")
+}
+
+/// The rectangle of an image of `dst` that a picture of `src` fills: inside
+/// black bars where the shapes differ ([`fit_rect`]; `bars`: [`bars_wanted`]),
+/// else all of it. The planes laid over the picture go by the same one.
+pub fn picture_rect(fit: Option<[i32; 4]>, dst: vk::Extent2D) -> [i32; 4] {
+    fit.unwrap_or([0, 0, dst.width as i32, dst.height as i32])
 }
 
 /// A box of B8G8R8A8 texels copied onto the swapchain image after the
@@ -1398,8 +1389,7 @@ mod tests {
             fit_rect(ext(3440, 1440), ext(2560, 1440)),
             Some([0, 184, 2560, 1256])
         );
-        // 16:9 on a 21:9 monitor: the full height, bars at the sides (what a
-        // 16:9 flip gets only with VICTORY_FIT_BARS=1).
+        // 16:9 on a 21:9 monitor: the full height, bars at the sides.
         assert_eq!(
             fit_rect(ext(2560, 1440), ext(3440, 1440)),
             Some([440, 0, 3000, 1440])
@@ -1462,25 +1452,46 @@ mod tests {
         }
     }
 
-    /// Bars are on by default only for a picture that is not 16:9 (so every
-    /// 16:9 flip is the stretch it always was); `VICTORY_FIT_BARS` is read
-    /// once at the first flip and cannot be tested here.
     #[test]
-    fn only_a_picture_that_is_not_16_9_is_a_bar_candidate() {
-        for (w, h, wide) in [
-            (3840, 2160, false),
-            (2560, 1440, false),
-            (1920, 1080, false),
-            (1280, 720, false),
-            (1664, 936, false),
-            (1366, 768, false),
-            (3440, 1440, true),
-            (5120, 1440, true),
-            (2560, 1080, true),
-            (1920, 1200, true),
-            (0, 0, false),
+    fn bars_are_on_unless_asked_off() {
+        for on in [None, Some("1"), Some(""), Some("yes")] {
+            assert!(bars_asked(on), "{on:?}");
+        }
+        assert!(!bars_asked(Some("0")) && !bars_asked(Some(" 0 ")));
+    }
+
+    /// With bars, what is laid over the picture stays on it: an interface
+    /// plane, on the title's own flips and on generated ones (both are of the
+    /// back buffer's size, so both get this rectangle), covers the picture
+    /// and none of the bars, whole or in part.
+    #[test]
+    fn planes_over_the_picture_stay_inside_the_bars() {
+        use crate::device::composite::place;
+        for (src, dst) in [
+            (ext(3840, 2160), ext(3440, 1440)),
+            (ext(2560, 1440), ext(5120, 1440)),
+            (ext(3440, 1440), ext(3840, 2160)),
+            (ext(1920, 1080), ext(1920, 1200)),
+            (ext(3840, 2160), ext(2560, 1440)),
         ] {
-            assert_eq!(is_not_sixteen_nine(ext(w, h)), wide, "{w}x{h}");
+            let fit = fit_rect(src, dst);
+            let rect = picture_rect(fit, dst);
+            assert_eq!(
+                fit.is_none(),
+                rect == [0, 0, dst.width as i32, dst.height as i32]
+            );
+            let (view, area) = place(rect, None, dst).unwrap();
+            assert_eq!((view.x, view.y), (rect[0] as f32, rect[1] as f32));
+            assert_eq!(view.width, (rect[2] - rect[0]) as f32);
+            assert_eq!(view.height, (rect[3] - rect[1]) as f32);
+            assert_eq!([area.offset.x, area.offset.y], [rect[0], rect[1]]);
+            assert_eq!(area.offset.x + area.extent.width as i32, rect[2]);
+            assert_eq!(area.offset.y + area.extent.height as i32, rect[3]);
+            // The lower right quarter of the picture, not of the window.
+            let (_, part) = place(rect, Some([0.5, 0.5, 1.0, 1.0]), dst).unwrap();
+            assert_eq!(part.offset.x + part.extent.width as i32, rect[2]);
+            assert!((part.offset.x - (rect[0] + rect[2]) / 2).abs() <= 1);
+            assert!((part.offset.y - (rect[1] + rect[3]) / 2).abs() <= 1);
         }
     }
 

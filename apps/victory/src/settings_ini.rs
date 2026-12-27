@@ -473,10 +473,19 @@ pub struct Report {
     pub readback: Vec<(String, String)>,
 }
 
+/// The output size the ini asked for, if it was applied.
+pub fn output(outcome: &Outcome) -> Option<(u32, u32)> {
+    let Outcome::Done(report) = outcome else {
+        return None;
+    };
+    let (_, size) = report.readback.iter().find(|(k, _)| k == "resolution")?;
+    victory_loader::resolution::parse_output(size)
+}
+
 /// What the environment replaces after the title has read the file.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Overrides {
-    /// `VICTORY_OUTPUT` (a size the title has a mode for).
+    /// `VICTORY_OUTPUT` (a size the loader takes).
     pub output: Option<(u32, u32)>,
     /// `VICTORY_FPS`, `VICTORY_FRAME_RATE` (`Some(0)`: unlimited).
     pub frame_rate: Option<u32>,
@@ -486,9 +495,10 @@ impl Overrides {
     /// From the environment, as the loader reads it.
     pub fn from_env() -> Overrides {
         Overrides {
-            output: std::env::var("VICTORY_OUTPUT")
-                .ok()
-                .and_then(|s| victory_loader::resolution::parse_output(&s)),
+            output: std::env::var("VICTORY_OUTPUT").ok().and_then(|s| {
+                victory_loader::resolution::parse_output(&s)
+                    .or_else(|| victory_loader::ultrawide::parse(&s))
+            }),
             frame_rate: victory_loader::frame_rate::asked_rate(),
         }
     }

@@ -147,7 +147,8 @@ fn a_slider_drags_to_its_ends() {
     rt.frame(1.0 / 60.0);
     rt.pointer_up(r[0] + r[2] + 40.0, y);
     rt.frame(1.0 / 60.0);
-    assert_eq!(rt.state.s.render_scale_pct, 100);
+    // At 4K without DLSS it ends where the game's memory does.
+    assert_eq!(rt.state.s.render_scale_pct, 67);
 
     rt.pointer_down(r[0] + r[2] * 0.5, y);
     rt.frame(1.0 / 60.0);
@@ -487,6 +488,8 @@ fn intro_overlay_dismisses_on_press_and_res_diagram_scales() {
     assert!(rt.find("intro-veil").is_none());
 
     let mut rt2 = tall_window("display");
+    // (Not at 4K, where the slider starts at its end.)
+    rt2.state.s.resolution = crate::config::Resolution::R1440;
     rest(&mut rt2);
     let (before, _) = rt2.presented("res-internal").expect("res-internal");
     let (sl, _) = rt2.presented("render-scale-slider").expect("slider");

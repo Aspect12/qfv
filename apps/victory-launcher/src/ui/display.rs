@@ -193,27 +193,36 @@ fn rendering(s: &App, l: &Look, layer: &mut Vec<El>, width: f32) -> El {
         st.ray_tracing,
         |s| s.s.ray_tracing = !s.s.ray_tracing,
     ));
+    let (scale_min, scale_max) = (
+        *graphics::RENDER_SCALE_PCT.start(),
+        st.render_scale_pct_max(),
+    );
     let scale_note = if st.dlss {
-        "Set by DLSS quality mode below."
+        "Set by DLSS quality mode below.".to_owned()
+    } else if scale_max < *graphics::RENDER_SCALE_PCT.end() {
+        format!(
+            "The game runs out of memory above {scale_max}% at this resolution. DLSS has no such limit."
+        )
     } else {
-        "Default is 67%."
+        "Default is 67%.".to_owned()
     };
     rows.push(setting(
         "render-scale-row",
         "Render scale",
-        scale_note,
+        &scale_note,
         slider(
             "render-scale",
             "Render scale",
             Range {
-                min: *graphics::RENDER_SCALE_PCT.start() as f64,
-                max: *graphics::RENDER_SCALE_PCT.end() as f64,
+                min: scale_min as f64,
+                // (Never an empty range; the slider is off then.)
+                max: scale_max.max(scale_min + 1) as f64,
                 step: 1.0,
             },
-            st.render_scale_pct as f64,
-            format!("{}%", st.render_scale_pct),
-            !st.dlss,
-            |s| s.s.render_scale_pct as f64,
+            st.render_scale_pct() as f64,
+            format!("{}%", st.render_scale_pct()),
+            !st.dlss && scale_max > scale_min,
+            |s| s.s.render_scale_pct() as f64,
             |s, v| s.s.render_scale_pct = v.round() as u32,
         ),
     ));
