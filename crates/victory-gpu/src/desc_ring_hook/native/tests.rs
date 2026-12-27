@@ -476,7 +476,7 @@ const SIZES_OF: [u16; 8] = [0x80, 0x80, 0x80, 16, 64, 0x130, 1000, 4097];
 /// Runs `its` and then ours on the same memory again and again; all of it must
 /// be the same after either.
 fn same_memory(w: &World, title: &Title, its: Build, rounds: usize) {
-    let mut r = Rand(0xD15C_0F_F1CE);
+    let mut r = Rand(0xD1_5C0F_F1CE);
     let (mut before, mut after) = (vec![0u8; w.mem.len], vec![0u8; w.mem.len]);
     let part = w.context(0) + PART;
     for round in 0..rounds {
@@ -670,7 +670,8 @@ fn as_the_titles_threads() {
     unsafe { SetThreadPriority(GetCurrentThread(), victory_mem::ceiling::FLOOR) };
 }
 
-/// One thread's tables: nanoseconds each, over `rounds` passes of its records.
+/// One thread's tables: nanoseconds each, the lower quartile over the chunks of
+/// `rounds` passes of its records.
 fn timed(
     w: &World,
     n: usize,
@@ -697,7 +698,7 @@ fn timed(
         .collect();
     let part = w.context(n) + PART;
     let mut elsewhere = vec![0u8; if cold { 2 << 20 } else { 0 }];
-    let (mut spent, mut table) = (0u128, 0);
+    let (mut spent, mut table) = (Vec::new(), 0);
     for _ in 0..rounds {
         w.refill(n);
         for chunk in list.chunks(16) {
@@ -720,10 +721,11 @@ fn timed(
                 run(part, *record, w.context(n) + TABLES + table);
                 table = (table + 320) % (TABLES_LEN - 0x8000);
             }
-            spent += t.elapsed().as_nanos();
+            spent.push(t.elapsed().as_nanos() as f64 / chunk.len() as f64);
         }
     }
-    spent as f64 / (rounds * RECORDS_OF) as f64
+    spent.sort_unstable_by(f64::total_cmp);
+    spent[spent.len() / 4]
 }
 
 /// The hook as it was (two walks around the title's own code) against ours, on
@@ -761,13 +763,13 @@ fn serial_bench_builder_1_against_the_titles_own() {
     // The least of the runs: each thread's mean.
     let of = |run: Run, threads: usize, new: usize, few: usize, cold: bool| {
         let w = &w;
-        (0..7)
+        (0..3)
             .map(|_| {
                 std::thread::scope(|s| {
                     let all: Vec<_> = (0..threads)
                         .map(|n| {
                             s.spawn(move || {
-                                timed(w, n, 60, new, few, cold, &|a, b, c| run(a, b, c))
+                                timed(w, n, 20, new, few, cold, &|a, b, c| run(a, b, c))
                             })
                         })
                         .collect();
