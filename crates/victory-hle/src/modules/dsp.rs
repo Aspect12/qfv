@@ -12,6 +12,8 @@
 //! thread (`victory-dsp-convolve`, [`convolve`]) so the title's audio thread
 //! only copies the input block and moves on. Unsupported stream kinds, stereo,
 //! or 512-frame convolutions complete synchronously with silence.
+//! Long responses are cut in partitions of two lengths ([`tiered`];
+//! `VICTORY_DSP_TIERED=0`: all in short ones, as before).
 //! `VICTORY_DSP_CONVOLVE=0` turns convolution off; `VICTORY_DSP_GAIN` scales
 //! the computed output (default `1.0`, clamped to `0.0..=4.0`).
 //!
@@ -31,6 +33,7 @@ use super::xgameruntime::{HRESULT, S_OK};
 use crate::{HleModule, hle_export};
 
 mod convolve;
+mod tiered;
 
 const E_POINTER: HRESULT = 0x8000_4003_u32 as i32;
 const E_OUTOFMEMORY: HRESULT = 0x8007_000E_u32 as i32;
@@ -168,17 +171,40 @@ impl Drop for Stream {
     }
 }
 
+/// A stream's convolution, by the switch ([`tiered::on`]).
+enum Engine {
+    Tiered(Box<tiered::Convolver>),
+    Short(convolve::Convolver),
+}
+
+impl Engine {
+    fn new(ir: &[f32]) -> Option<Engine> {
+        if tiered::on() {
+            tiered::Convolver::new(ir).map(|c| Engine::Tiered(Box::new(c)))
+        } else {
+            convolve::Convolver::new(ir).map(Engine::Short)
+        }
+    }
+
+    fn process(&mut self, input: &[f32], output: &mut [f32], gains: [f32; 2]) {
+        match self {
+            Engine::Tiered(c) => c.process(input, output, gains),
+            Engine::Short(c) => c.process(input, output, gains),
+        }
+    }
+}
+
 fn convolve_worker(recv: std::sync::mpsc::Receiver<Task>, recycle: Arc<Mutex<Vec<Vec<f32>>>>) {
     // Wave H14c: DSP convolution runs on background workers with 21.3 ms
     // block slack; keep them below normal like `victory apu` / XMA so they
     // never preempt title render or Vulkan submit threads.
     super::apu::audio_thread_below_normal();
-    let mut convolver: Option<convolve::Convolver> = None;
+    let mut convolver: Option<Engine> = None;
     while let Ok(task) = recv.recv() {
         match task {
             Task::Build(ir) => {
                 let start = std::time::Instant::now();
-                convolver = match convolve::Convolver::new(&ir) {
+                convolver = match Engine::new(&ir) {
                     Some(c) => Some(c),
                     None => {
                         tracing::warn!(
