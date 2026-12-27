@@ -1091,6 +1091,49 @@ fn shaped_record(texinfo: usize, target: u32) -> Record {
     r
 }
 
+/// The worker is woken for what is queued: not for a read that leaves its
+/// change waiting for another, nor for a handle whose job is under way.
+#[test]
+fn a_landing_wakes_the_worker_only_when_it_queues_the_handle() {
+    if !wake_trim() {
+        return;
+    }
+    let mut m = Mips::default();
+    let h = insert(&mut m, shaped_record(10, 2));
+    let change = |id: u64, open: u32| Change {
+        id,
+        first: 2,
+        new: (2, 11),
+        region: None,
+        open,
+        failed: false,
+        issued: true,
+        name: None,
+        found: None,
+        landed: BTreeMap::new(),
+        asked: Instant::now(),
+    };
+    let landed = |change: u64| Landed {
+        handle: h,
+        change,
+        done: 1,
+        failed: false,
+        ranges: BTreeMap::new(),
+    };
+    record(&mut m, h).ok().unwrap().changes = [change(1, 2), change(2, 1)].into();
+    assert!(!apply(&mut m, landed(1)), "a read of it still to land");
+    assert!(!apply(&mut m, landed(2)), "behind one that is not complete");
+    assert!(m.work.is_empty());
+    assert!(apply(&mut m, landed(1)));
+    assert_eq!(m.work, [h]);
+    assert_eq!(record_ref(&m, h).ok().unwrap().ready.len(), 2);
+    let r = record(&mut m, h).ok().unwrap();
+    r.busy = true;
+    r.changes = [change(3, 1)].into();
+    assert!(!apply(&mut m, landed(3)), "`finish` queues it again");
+    assert_eq!(m.work, [h]);
+}
+
 #[test]
 fn a_round_drops_the_superseded_before_taking_them_only_with_prio() {
     let _figures = super::figures();

@@ -1315,7 +1315,7 @@ static MAP_CUTS: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(
 /// H18a `VICTORY_REMAP_OPT` (on by default; `=0` off): **a change of
 /// mapping that changes nothing returns at once**, under the page table's
 /// lock alone (not the GPU side's `MAPPING` write lock; no system call but
-/// one `VirtualQuery` a page). Each page asked for is shown at its address
+/// one `VirtualQuery` for a page [`engine::fresh`] cannot tell of). Each page asked for is shown at its address
 /// already by a view of the same section page, committed read-write (what
 /// the change would leave: the title may have protected it, and the GPU
 /// side's guards make pages read-only; such a page takes the full change,
@@ -1402,8 +1402,13 @@ fn committed_read_write(at: usize, len: usize) -> bool {
 
 /// Whether the page shown at `at` is what a fresh view of it would be, as far
 /// as the title can tell: read-write, or guarded ahead of its arm.
+///
+/// [`engine::fresh`] says it for most pages; the rest ask Windows.
 fn as_a_fresh_view(at: usize) -> bool {
-    committed_read_write(at, PAGE) || engine::left_prearmed(at)
+    match engine::fresh(at) {
+        Some(fresh) => fresh,
+        None => committed_read_write(at, PAGE) || engine::left_prearmed(at),
+    }
 }
 
 /// Whether a view shows `slice`'s pages over all of `[at, at + len)` now.
@@ -1783,8 +1788,16 @@ impl PageWindow {
 /// `None` otherwise (pages of several allocations, out of order, or
 /// unknown, or a host failure), which `write_physical` then handles or
 /// reports.
-pub(crate) fn page_window(pages: &[usize], offset: usize, len: usize) -> Option<PageWindow> {
+///
+/// With it, what the caller will have written ([`Written`], to be told once the
+/// bytes are there), with [`one_lookup`].
+pub(crate) fn page_window(
+    pages: &[usize],
+    offset: usize,
+    len: usize,
+) -> Option<(PageWindow, Option<Written>)> {
     use super::dstorage::prof::{Phase, timed};
+    let _up = ceiling::raise();
     let runs = timed(Phase::PageTable, 0, || runs(pages, offset, len))?;
     let [(slice, n)] = runs.as_slice() else {
         return None;
@@ -1793,11 +1806,28 @@ pub(crate) fn page_window(pages: &[usize], offset: usize, len: usize) -> Option<
     // The caller writes it with no guard to see it: the engine hears of
     // the write before it.
     engine::will_write(slice, offset % PAGE, len);
-    Some(PageWindow {
+    let window = PageWindow {
         view,
         within: offset % PAGE,
         len,
-    })
+    };
+    Some((
+        window,
+        one_lookup().then(|| Written::of(slice, offset % PAGE, len)),
+    ))
+}
+
+/// `VICTORY_XMEM_ONE_LOOKUP` (on; `=0`: as before, a second look after the
+/// write): a request's pages are looked up once, for its window and for what it
+/// tells after. The page table's lock is one, for every DirectStorage worker,
+/// the title's mapping calls and the card's page mappings, and a worker below
+/// normal raises itself for each take of it (three system calls).
+///
+/// A page the title frees while a read into it is under way is told all the
+/// same: `Written` holds its section, as it does for plain destinations.
+fn one_lookup() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("VICTORY_XMEM_ONE_LOOKUP").map_or(true, |v| v.trim() != "0"))
 }
 
 /// The title addresses that show bytes `[offset, offset + len)` of `pages`
@@ -1949,6 +1979,24 @@ pub(crate) struct Written {
 }
 
 impl Written {
+    /// Bytes `[within, within + len)` of the consecutive slices from `first`
+    /// on (`within < PAGE`), one request.
+    fn of(first: &Slice, within: usize, len: usize) -> Written {
+        let mut written = Written {
+            adds: 1,
+            ..Written::default()
+        };
+        for k in 0..(within + len).div_ceil(PAGE) {
+            let slice = Slice {
+                section: first.section.clone(),
+                index: first.index + k,
+            };
+            let lo = if k == 0 { within } else { 0 };
+            written.add(slice, lo, (within + len - k * PAGE).min(PAGE));
+        }
+        written
+    }
+
     pub(crate) fn is_empty(&self) -> bool {
         self.pages.is_empty() && self.after.is_empty()
     }
@@ -2225,20 +2273,7 @@ pub(crate) fn address_target(at: usize, len: usize) -> Option<AddressTarget> {
         let view = View::map(first_slice, n)?;
         // As `page_window`: the engine hears of the write before it.
         engine::will_write(first_slice, first_within, len);
-        let mut written = Written::default();
-        written.adds = 1;
-        for k in 0..n {
-            let lo = if k == 0 { first_within } else { 0 };
-            let hi = (first_within + len - k * PAGE).min(PAGE);
-            written.add(
-                Slice {
-                    section: first_slice.section.clone(),
-                    index: first_slice.index + k,
-                },
-                lo,
-                hi,
-            );
-        }
+        let written = Written::of(first_slice, first_within, len);
         return Some(AddressTarget::Contiguous(
             PageWindow {
                 view,
@@ -3516,7 +3551,7 @@ mod tests {
     #[test]
     fn page_windows_cover_one_run_in_place() {
         let (a, b) = (allocate(3), allocate(1));
-        let mut window = page_window(&a, PAGE + 3, PAGE).expect("one run");
+        let (mut window, _) = page_window(&a, PAGE + 3, PAGE).expect("one run");
         assert_eq!(window.bytes().len(), PAGE);
         window.bytes().fill(0x5a);
         drop(window);
@@ -3865,7 +3900,7 @@ mod tests {
         // A window, twice on the same page (small textures share pages):
         // each writes its own bytes only.
         for (offset, byte) in [(PAGE + 3, 0x5a), (PAGE / 2, 0x33)] {
-            let mut window = page_window(&a, offset, PAGE / 4).expect("one run");
+            let (mut window, _) = page_window(&a, offset, PAGE / 4).expect("one run");
             assert!(window.view.shared.is_some());
             window.bytes().fill(byte);
         }

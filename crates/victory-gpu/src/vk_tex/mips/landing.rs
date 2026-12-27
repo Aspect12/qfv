@@ -126,7 +126,7 @@ pub(super) fn land(
 
 /// The ended reads count for their change (in any order: what landed only
 /// adds up, and the count only falls), and the changes that completes go to
-/// the worker; whether any did.
+/// the worker; whether it is to be woken for one.
 pub(super) fn apply(m: &mut Mips, d: Landed) -> bool {
     let Mips {
         entries,
@@ -154,6 +154,5 @@ pub(super) fn apply(m: &mut Mips, d: Landed) -> bool {
             format!("a read into handle {handle:#x}'s region failed: its levels are not uploaded")
         });
     }
-    advance(store, work, handle, r);
-    true
+    advance(store, work, handle, r) || !wake_trim()
 }

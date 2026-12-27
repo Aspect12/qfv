@@ -234,6 +234,9 @@ struct Shown {
     early: AtomicBool,
     /// Early guards of the page still to leave out, after a store that did.
     cool: AtomicU8,
+    /// The title committed or protected memory here itself since the view was
+    /// mapped ([`title_protected`]): only Windows knows what it is now.
+    titled: AtomicBool,
 }
 
 /// The title wrote a page guarded early before the card had it: so many of its
@@ -314,6 +317,7 @@ impl Views {
                 prot: AtomicU32::new(0),
                 early: AtomicBool::new(false),
                 cool: AtomicU8::new(0),
+                titled: AtomicBool::new(false),
             });
         }
     }
@@ -1064,19 +1068,73 @@ fn title_protected(at: u64, len: u64) {
         let Some(shown) = r.shown_at(page, at) else {
             return;
         };
+        // (Before the look at `prot`: `fresh` reads them the other way round.)
+        shown.titled.store(true, Ordering::SeqCst);
         if shown.prot.load(Ordering::Relaxed) == 0 {
             return;
         }
         let _l = stripe::lock_one(page);
         let closed = !shadow::units_at(shown.prot.load(Ordering::Relaxed), Protect::Open);
-        let mut writable = 0u16;
-        for u in 0..16 {
-            if closed & (1 << u) != 0 && allowed(at + u * UNIT as usize, true) {
-                writable |= 1 << u;
-            }
-        }
+        let writable = writable_units(at, closed);
         shadow::note(&shown.prot, writable, PAGE_READWRITE);
     });
+}
+
+/// Which of `units` of the page at `at` may be written now: one `VirtualQuery`
+/// a run of like pages, not one a unit.
+fn writable_units(at: usize, units: u16) -> u16 {
+    let (mut out, mut u) = (0u16, 0usize);
+    while u < 16 {
+        if units & (1 << u) == 0 {
+            u += 1;
+            continue;
+        }
+        let addr = at + u * UNIT as usize;
+        let info = region(addr);
+        // (Windows' regions end at a page; one that says nothing is one unit.)
+        let end = info.map_or(0, |i| i.BaseAddress as usize + i.RegionSize);
+        let next = (end.saturating_sub(at) / UNIT as usize).clamp(u + 1, 16);
+        if info.is_some_and(|i| allows(&i, true)) {
+            out |= (((1u32 << next) - (1u32 << u)) as u16) & units;
+        }
+        u = next;
+    }
+    out
+}
+
+/// `VICTORY_XMEM_FRESH_TABLE` (on; `=0`: Windows is asked, as before).
+fn fresh_table() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("VICTORY_XMEM_FRESH_TABLE").map_or(true, |v| v.trim() != "0"))
+}
+
+/// Whether the page shown at `at` (64 KiB aligned) is to the title what a fresh
+/// view of it is (`super::as_a_fresh_view`), from our own tables; `None`: only
+/// Windows can say. The caller holds `PHYSICAL`, so the view stays.
+///
+/// A view starts committed and read-write. After that its protection changes
+/// by our guards, which its shadow has, or by the title's own calls, which come
+/// through `modules::memory` and are noted: one that leaves the memory
+/// readable in the view's `titled`, one that does not by taking it out of
+/// `victory_mem::committed` before the call. Where those calls are not served
+/// nothing is known committed, and the answer is `None`.
+pub(super) fn fresh(at: usize) -> Option<bool> {
+    if !fresh_table() || !shadow::on() {
+        return None;
+    }
+    let s = state()?;
+    let closed = {
+        let r = s.views.read();
+        let (page, _) = r.resolve(at)?;
+        let shown = r.shown_at(page, at)?;
+        if shown.titled.load(Ordering::SeqCst)
+            || !victory_mem::committed::known_committed(at as u64, PAGE as u64)
+        {
+            return None;
+        }
+        shown.prot.load(Ordering::Relaxed) != 0
+    };
+    Some(!closed || left_prearmed(at))
 }
 
 /// Whether [`prearm_written`] may do something.
@@ -1944,12 +2002,22 @@ impl State {
 /// Whether the committed page at `addr` allows a read (`write` false) or a
 /// write now.
 fn allowed(addr: usize, write: bool) -> bool {
+    region(addr).is_some_and(|info| allows(&info, write))
+}
+
+/// What Windows says of the pages from `addr` on.
+fn region(addr: usize) -> Option<MEMORY_BASIC_INFORMATION> {
     // SAFETY: plain data filled in by the query.
     let mut info: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
     // SAFETY: a valid out pointer of the right size.
     let n = unsafe { VirtualQuery(addr as *const c_void, &mut info, size_of_val(&info)) };
+    (n != 0).then_some(info)
+}
+
+/// Whether the pages of `info` allow a read or a write.
+fn allows(info: &MEMORY_BASIC_INFORMATION, write: bool) -> bool {
     // PAGE_GUARD (0x100) makes every access fault once.
-    if n == 0 || info.State != MEM_COMMIT || info.Protect & 0x100 != 0 {
+    if info.State != MEM_COMMIT || info.Protect & 0x100 != 0 {
         return false;
     }
     // Readable: read-only, read-write, copy-on-write and their executable
@@ -3181,6 +3249,137 @@ pub(super) mod tests {
         assert!(all_units(a, 1, PAGE_READONLY));
         store(a, 2);
         assert_eq!(engine.guards.counters().write_faults, 1);
+        release(&pages, a);
+    }
+
+    /// `fresh` says what Windows does, or nothing: over views, guards of ours
+    /// (whole pages and single units), stores that open them, and the title's
+    /// own commits and protections, in any order.
+    #[test]
+    fn serial_fresh_is_what_windows_says() {
+        const N: usize = 6;
+        let _serial = serial_guard();
+        if !fresh_table() || !shadow::on() || !victory_mem::committed::enabled() {
+            return;
+        }
+        let (pages, a, engine) = attached(N);
+        let mut rng = 7u64;
+        let mut next = |n: usize| {
+            rng = rng
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            (rng >> 33) as usize % n
+        };
+        let title = |at: usize, len: usize, prot: u32| {
+            let mut old = 0;
+            let at = at as *const c_void;
+            assert_ne!(
+                crate::modules::memory::VirtualProtect(at, len, prot, &mut old),
+                0
+            );
+        };
+        let (mut told, mut asked) = ([0; 2], 0);
+        for step in 0..1500 {
+            let k = next(N);
+            let at = a + k * PAGE;
+            let unit = next(16) * UNIT as usize;
+            match next(9) {
+                0 | 1 => {
+                    let to = at as *mut c_void;
+                    assert_eq!(XMemMapPhysicalPages(to, 1, std::ptr::null()), to);
+                    assert_eq!(XMemMapPhysicalPages(to, 1, pages[k..].as_ptr()), to);
+                }
+                2 => {
+                    stream(at, PAGE, step as u8);
+                }
+                3 => set_units_of(at, 1 << (unit / UNIT as usize), PAGE_READONLY),
+                4 => set_units_of(at, u16::MAX, PAGE_READONLY),
+                5 => set_units_of(at, u16::MAX, PAGE_READWRITE),
+                6 => title(at + unit, UNIT as usize, PAGE_READONLY),
+                7 => title(at + unit, UNIT as usize, PAGE_NOACCESS),
+                _ => title(at, PAGE, PAGE_READWRITE),
+            }
+            for k in 0..N {
+                let at = a + k * PAGE;
+                let windows = super::super::committed_read_write(at, PAGE) || left_prearmed(at);
+                match fresh(at) {
+                    Some(fresh) => {
+                        assert_eq!(fresh, windows, "step {step}, page {k}");
+                        told[usize::from(fresh)] += 1;
+                    }
+                    None => asked += 1,
+                }
+            }
+        }
+        assert!(
+            told[0] > 100 && told[1] > 100 && asked > 100,
+            "{told:?} {asked}"
+        );
+        drop(engine);
+        release(&pages, a);
+    }
+
+    /// Sets units of the page at `at` as our guards do.
+    fn set_units_of(at: usize, units: u16, prot: u32) {
+        let r = state().unwrap().views.read();
+        let (page, _) = r.resolve(at).unwrap();
+        r.set_units(page, at, units, prot);
+    }
+
+    /// [`writable_units`] is [`allowed`] of each unit.
+    #[test]
+    fn serial_writable_units_by_region() {
+        let _serial = serial_guard();
+        let (pages, a, _engine) = attached(2);
+        for (units, prot) in [
+            (0u16, PAGE_READONLY),
+            (0x8001, PAGE_READONLY),
+            (0x0ff0, PAGE_NOACCESS),
+            (0x5555, PAGE_READONLY),
+            (0xffff, PAGE_READONLY),
+        ] {
+            set_os_prot(a, PAGE_READWRITE);
+            for u in (0..16).filter(|u| units & (1 << u) != 0) {
+                let mut old = 0;
+                let at = (a + u * UNIT as usize) as *const c_void;
+                // SAFETY: a unit of our own view.
+                assert_ne!(unsafe { VirtualProtect(at, 1, prot, &mut old) }, 0);
+            }
+            for asked in [0xffffu16, 0x00ff, units, !units, 0] {
+                let want = (0..16)
+                    .filter(|u| asked & (1 << u) != 0 && allowed(a + u * UNIT as usize, true))
+                    .fold(0, |m, u| m | 1 << u);
+                assert_eq!(writable_units(a, asked), want, "{units:#x} {asked:#x}");
+            }
+        }
+        release(&pages, a);
+    }
+
+    /// `serial_fresh_speed -- --ignored --nocapture`: a look at a page to be
+    /// mapped again, by our tables and by Windows (or wine).
+    #[test]
+    #[ignore]
+    fn serial_fresh_speed() {
+        const N: usize = 256;
+        let _serial = serial_guard();
+        let (pages, a, _engine) = attached(N);
+        // As the mapping calls, which look: raised once for the whole call.
+        let _up = ceiling::raise();
+        let time = |f: &dyn Fn(usize) -> bool| {
+            let t = std::time::Instant::now();
+            for i in 0..40 * N {
+                assert!(f(a + (i * 7 % N) * PAGE));
+            }
+            t.elapsed().as_secs_f64() * 1e9 / (40 * N) as f64
+        };
+        let guarded = |how: &str| {
+            let old = time(&|at| super::super::committed_read_write(at, PAGE) || left_prearmed(at));
+            let new = time(&|at| fresh(at) == Some(true));
+            eprintln!("{how}: asked {old:.0} ns a page, by the tables {new:.0} ns");
+        };
+        guarded("open pages");
+        stream(a, N * PAGE, 1);
+        guarded("pages guarded early");
         release(&pages, a);
     }
 

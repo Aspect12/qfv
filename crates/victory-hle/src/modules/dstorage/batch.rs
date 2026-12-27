@@ -38,7 +38,8 @@
 //!   never sees them);
 //! - bytes held by reads in flight or done and not yet taken are bounded
 //!   (`VICTORY_DSTORAGE_IO_MB`, default 192 MiB), and idle buffers are pooled
-//!   up to [`IDLE_MAX_BYTES`];
+//!   up to [`IDLE_KEPT_BYTES`] while reads run ([`read_pool`]) and
+//!   [`IDLE_MAX_BYTES`] once they stop;
 //! - a worker never waits for a read that was not issued, so nothing here
 //!   can hold a request back; a read short of the request (end of file, an
 //!   error, a cancel) leaves the rest to the worker's own read, which ends
@@ -46,16 +47,17 @@
 //! - statuses and completion order are the scheduler's, unchanged.
 
 use std::cell::Cell;
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::sync::atomic::{
     AtomicBool, AtomicU64, AtomicUsize,
     Ordering::{Relaxed, SeqCst},
 };
-use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
+use std::thread::Thread;
 use std::time::{Duration, Instant};
 
 use windows_sys::Win32::Foundation::{
-    CloseHandle, ERROR_IO_PENDING, GetLastError, HANDLE, INVALID_HANDLE_VALUE,
+    CloseHandle, ERROR_IO_PENDING, GetLastError, HANDLE, INVALID_HANDLE_VALUE, WAIT_TIMEOUT,
 };
 use windows_sys::Win32::Storage::FileSystem::ReadFile;
 use windows_sys::Win32::System::IO::{
@@ -101,6 +103,10 @@ pub(super) struct Config {
     /// (`VICTORY_DSTORAGE_IO_SPAN_KB`, 64-16384, default 1 MiB). Requests
     /// larger than this are read by their worker, as before.
     pub(super) span: u64,
+    /// [`read_pool`].
+    pool: bool,
+    /// [`wake_own`].
+    wake_own: bool,
 }
 
 impl Config {
@@ -132,6 +138,8 @@ impl Config {
             coalesce: env_flag("VICTORY_DSTORAGE_IO_COALESCE"),
             gap: env_num("VICTORY_DSTORAGE_IO_GAP_KB", 32, 0..=1024) << 10,
             span: span.min(cap as u64),
+            pool: read_pool(),
+            wake_own: wake_own(),
         }
     }
 }
@@ -231,10 +239,42 @@ pub(super) fn direct_handle(handle: usize) -> Option<std::os::windows::io::Owned
 
 /// Pending reads looked at for merging with the next one.
 const WINDOW: usize = 64;
-/// Buffers come in powers of two from this size ...
+/// The smallest buffer ([`Pool::size_of`]).
 const GRAIN: usize = 64 << 10;
-/// ... and idle ones are kept up to this many bytes in all.
+/// Idle buffers kept once the reads have stopped ([`Pool::trim`]), and always
+/// with [`read_pool`] off.
 pub(super) const IDLE_MAX_BYTES: usize = 4 << 20;
+/// Idle buffers kept while reads run, with [`read_pool`].
+pub(super) const IDLE_KEPT_BYTES: usize = 32 << 20;
+/// No packet for this long: the reads have stopped.
+const QUIET_MS: u32 = 2000;
+
+/// `VICTORY_DSTORAGE_READ_POOL` (on; `=0`: as before): buffer sizes in
+/// quarter steps between powers of two, and [`IDLE_KEPT_BYTES`] of idle ones
+/// kept while reads run.
+///
+/// **Why.** A full span (1 MiB) read unbuffered needs a sector or two more
+/// than 1 MiB, which made it a 2 MiB buffer: half of it never used, zeroed all
+/// the same, and counted against the byte cap, which so stopped the reader at
+/// half the bytes it allows (the workers then read for themselves). And of 12
+/// reads in flight and the ones waiting for a worker only two such buffers
+/// were kept, so nearly every span took fresh pages from the system, zeroed,
+/// and gave them back.
+///
+/// **Memory.** Held and idle bytes together never pass what they could before,
+/// the cap and [`IDLE_MAX_BYTES`]: idle buffers go first
+/// ([`Pool::buffer`]).
+fn read_pool() -> bool {
+    env_flag("VICTORY_DSTORAGE_READ_POOL")
+}
+
+/// `VICTORY_DSTORAGE_IO_WAKE` (on; `=0`: as before, every waiting worker):
+/// a read that ends wakes the workers that wait for it only. The others looked
+/// at their own entry under the engine's lock, one after another, and slept
+/// again.
+fn wake_own() -> bool {
+    env_flag("VICTORY_DSTORAGE_IO_WAKE")
+}
 /// Completion packets harvested by one wait at most.
 const HARVEST: usize = 64;
 
@@ -266,60 +306,116 @@ impl Port {
     }
 }
 
-/// Buffers by size class, and the bytes held by reads.
+/// Buffers by size, and the bytes held by reads.
 struct Pool {
     port: Arc<Port>,
-    idle: Mutex<Vec<Vec<Vec<u8>>>>,
+    /// Idle buffers by their size ([`Pool::size_of`]).
+    idle: Mutex<BTreeMap<usize, Vec<Vec<u8>>>>,
     idle_bytes: AtomicUsize,
     /// Bytes of buffers of reads in flight, or done and not yet let go.
     held: AtomicUsize,
     /// The engine waits for held bytes to drop (wakes it when they do).
     blocked: AtomicBool,
+    /// [`Config::cap`].
+    cap: usize,
+    /// [`read_pool`].
+    kept: bool,
+    /// Buffers made because no idle one had the size.
+    made: AtomicU64,
 }
 
 impl Pool {
-    fn class_of(len: usize) -> (usize, usize) {
-        let size = len.max(GRAIN).next_power_of_two();
-        (size.trailing_zeros() as usize, size)
+    /// The size of the buffer a read of `len` bytes gets: [`GRAIN`] at least,
+    /// then with `kept` in quarter steps between powers of two (at most a
+    /// quarter more than asked), else powers of two.
+    fn size_of(&self, len: usize) -> usize {
+        let len = len.max(GRAIN);
+        let next = len.next_power_of_two();
+        if self.kept && len > GRAIN {
+            len.next_multiple_of(next / 8)
+        } else {
+            next
+        }
     }
 
-    /// Counts a buffer of `size` bytes (a class's size) held, before it is
+    /// Counts a buffer of `size` bytes ([`Pool::size_of`]) held, before it is
     /// taken ([`Pool::buffer`]); [`Pool::give`] lets it go.
     fn reserve(&self, size: usize) {
         self.held.fetch_add(size, SeqCst);
     }
 
-    /// An idle buffer of `size` bytes (a class's size), or a new one.
-    fn buffer(&self, size: usize) -> Vec<u8> {
-        let (class, size) = Pool::class_of(size);
-        let kept = self
-            .idle
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .get_mut(class)
-            .and_then(Vec::pop);
-        match kept {
-            Some(b) => {
-                self.idle_bytes.fetch_sub(b.len(), Relaxed);
-                b
-            }
-            None => vec![0; size],
-        }
+    fn idle(&self) -> MutexGuard<'_, BTreeMap<usize, Vec<Vec<u8>>>> {
+        self.idle.lock().unwrap_or_else(|e| e.into_inner())
     }
 
-    /// `buffer` back (kept while idle buffers stay under [`IDLE_MAX_BYTES`]);
-    /// its bytes no longer held.
+    /// An idle buffer of `size` bytes ([`Pool::size_of`], counted held
+    /// already), or a new one. Before one is made, idle ones of other sizes go
+    /// until all buffers together are within the cap and [`IDLE_MAX_BYTES`].
+    fn buffer(&self, size: usize) -> Vec<u8> {
+        let kept = {
+            let mut idle = self.idle();
+            let kept = idle.get_mut(&size).and_then(Vec::pop);
+            if kept.is_some() {
+                self.idle_bytes.fetch_sub(size, Relaxed);
+            }
+            kept
+        };
+        kept.unwrap_or_else(|| {
+            self.made.fetch_add(1, Relaxed);
+            let room = (self.cap + IDLE_MAX_BYTES).saturating_sub(self.held.load(SeqCst));
+            self.trim(room);
+            vec![0; size]
+        })
+    }
+
+    /// Frees idle buffers, the largest first, until `most` bytes are left.
+    fn trim(&self, most: usize) {
+        if self.idle_bytes.load(Relaxed) <= most {
+            return;
+        }
+        let mut gone = Vec::new();
+        {
+            let mut idle = self.idle();
+            while self.idle_bytes.load(Relaxed) > most
+                && let Some(mut size) = idle.last_entry()
+            {
+                match size.get_mut().pop() {
+                    Some(b) => {
+                        self.idle_bytes.fetch_sub(b.len(), Relaxed);
+                        gone.push(b);
+                    }
+                    None => drop(size.remove()),
+                }
+            }
+        }
+        // (Freed after the lock.)
+        drop(gone);
+    }
+
+    /// Whether more is there than [`Pool::trim`] leaves once reads stop.
+    fn trims_later(&self) -> bool {
+        self.kept && self.held.load(SeqCst) + self.idle_bytes.load(SeqCst) > IDLE_MAX_BYTES
+    }
+
+    /// `buffer` back, kept while the idle ones stay within their bound; its
+    /// bytes no longer held.
     fn give(&self, buffer: Vec<u8>) {
         let len = buffer.len();
         if len != 0 {
-            if self.idle_bytes.load(Relaxed) + len <= IDLE_MAX_BYTES {
-                let (class, _) = Pool::class_of(len);
-                let mut idle = self.idle.lock().unwrap_or_else(|e| e.into_inner());
-                if idle.len() <= class {
-                    idle.resize_with(class + 1, Vec::new);
+            let most = if self.kept {
+                // (`held` counts this buffer still.)
+                (self.cap + IDLE_MAX_BYTES + len)
+                    .saturating_sub(self.held.load(SeqCst))
+                    .min(IDLE_KEPT_BYTES)
+            } else {
+                IDLE_MAX_BYTES
+            };
+            {
+                let mut idle = self.idle();
+                if self.idle_bytes.load(Relaxed) + len <= most {
+                    idle.entry(len).or_default().push(buffer);
+                    self.idle_bytes.fetch_add(len, SeqCst);
                 }
-                idle[class].push(buffer);
-                self.idle_bytes.fetch_add(len, Relaxed);
             }
             self.held.fetch_sub(len, SeqCst);
         }
@@ -391,6 +487,17 @@ enum Slot {
 struct Entry {
     lane: u64,
     slot: Slot,
+    /// The worker that sleeps until the read ends ([`Engine::take`]).
+    waiter: Option<Thread>,
+}
+
+impl Drop for Entry {
+    /// An entry that goes with a worker still waiting (it finds none then).
+    fn drop(&mut self) {
+        if let Some(waiter) = self.waiter.take() {
+            waiter.unpark();
+        }
+    }
 }
 
 /// One `ReadFile` in flight: the `OVERLAPPED` first, so a packet's pointer
@@ -398,7 +505,7 @@ struct Entry {
 #[repr(C)]
 struct Op {
     overlapped: OVERLAPPED,
-    /// The buffer (a class's size: what [`Pool::reserve`] counted for it),
+    /// The buffer (its size is what [`Pool::reserve`] counted for it),
     /// and the bytes read into it.
     data: Vec<u8>,
     /// Bytes of buffer it needs ([`room_of`]).
@@ -426,8 +533,6 @@ struct State {
     stopping: bool,
     /// The engine sleeps in its wait for packets (a new read must wake it).
     sleeping: bool,
-    /// Workers waiting for a read in flight.
-    waiters: usize,
     /// For the mean queue depth: since when the depth is what it is.
     depth_since: Option<Instant>,
 }
@@ -466,7 +571,6 @@ pub(super) struct Engine {
     cfg: Config,
     pool: Arc<Pool>,
     state: Mutex<State>,
-    done: Condvar,
     pub(super) stats: Stats,
     thread: Mutex<Option<std::thread::JoinHandle<()>>>,
 }
@@ -486,13 +590,15 @@ impl Engine {
             cfg,
             pool: Arc::new(Pool {
                 port,
-                idle: Mutex::new(Vec::new()),
+                idle: Mutex::default(),
                 idle_bytes: AtomicUsize::new(0),
                 held: AtomicUsize::new(0),
                 blocked: AtomicBool::new(false),
+                cap: cfg.cap,
+                kept: cfg.pool,
+                made: AtomicU64::new(0),
             }),
             state: Mutex::new(State::default()),
-            done: Condvar::new(),
             stats: Stats::default(),
             thread: Mutex::new(None),
         });
@@ -533,6 +639,7 @@ impl Engine {
                 Entry {
                     lane: w.lane,
                     slot: Slot::Pending,
+                    waiter: None,
                 },
             );
             st.pending[w.class.min(2)].push_back(w);
@@ -569,19 +676,22 @@ impl Engine {
                         waited = Some(Instant::now());
                         continue;
                     }
-                    st.waiters += 1;
-                    st = self.done.wait(st).unwrap_or_else(|e| e.into_inner());
-                    st.waiters -= 1;
+                    if let Some(e) = st.entries.get_mut(&seq) {
+                        e.waiter = Some(std::thread::current());
+                    }
+                    drop(st);
+                    // Whoever ends the read, or drops its entry, takes the
+                    // waiter under the lock and unparks it after: an unpark
+                    // before this call is kept for it.
+                    std::thread::park();
+                    st = self.lock();
                 }
                 Some(Slot::Done(_)) => {
-                    let Some(Entry {
-                        slot: Slot::Done(got),
-                        ..
-                    }) = st.entries.remove(&seq)
-                    else {
+                    let entry = st.entries.remove(&seq);
+                    drop(st);
+                    let Slot::Done(got) = std::mem::replace(&mut entry?.slot, Slot::Pending) else {
                         return None;
                     };
-                    drop(st);
                     match waited {
                         Some(t) => {
                             self.stats.waited.fetch_add(1, Relaxed);
@@ -706,6 +816,7 @@ impl Engine {
                 continue;
             }
             let mut n = 0u32;
+            let trims = self.pool.trims_later();
             // SAFETY: our open port and `HARVEST` entries to fill.
             let ok = unsafe {
                 GetQueuedCompletionStatusEx(
@@ -713,20 +824,26 @@ impl Engine {
                     packets.as_mut_ptr(),
                     HARVEST as u32,
                     &mut n,
-                    u32::MAX,
+                    if trims { QUIET_MS } else { u32::MAX },
                     0,
                 )
             } != 0;
+            // SAFETY: a plain call, right after the one that failed.
+            let quiet = !ok && unsafe { GetLastError() } == WAIT_TIMEOUT;
             self.stats.iocp_waits.fetch_add(1, Relaxed);
             let mut st = self.lock();
             st.sleeping = false;
             if !ok {
                 drop(st);
-                std::thread::sleep(Duration::from_millis(1));
+                if quiet {
+                    self.pool.trim(IDLE_MAX_BYTES);
+                } else {
+                    std::thread::sleep(Duration::from_millis(1));
+                }
                 continue;
             }
             let mut files = Vec::new();
-            let mut woke = false;
+            let mut woken = Vec::new();
             for p in &packets[..n as usize] {
                 match p.lpCompletionKey {
                     WAKE_KEY => {}
@@ -762,14 +879,12 @@ impl Engine {
                             p.dwNumberOfBytesTransferred as usize
                         };
                         self.depth(&mut st, -1);
-                        woke |= self.finish(&mut st, *op, bytes, &mut files);
+                        self.finish(&mut st, *op, bytes, &mut files, &mut woken);
                     }
                 }
             }
-            if woke {
-                self.done.notify_all();
-            }
             drop(st);
+            woken.iter().for_each(Thread::unpark);
             for file in files {
                 super::file_release(file);
             }
@@ -865,7 +980,7 @@ impl Engine {
             let len = (hi - lo) as usize;
             let room = room_of(first.direct, lo, len);
             let held = self.pool.held.load(SeqCst);
-            if held != 0 && held + Pool::class_of(room).1 > self.cfg.cap {
+            if held != 0 && held + self.pool.size_of(room) > self.cfg.cap {
                 // No room: back in front, in order, until a buffer is let go.
                 group.sort_unstable_by_key(|w| std::cmp::Reverse(w.seq));
                 for w in group {
@@ -899,7 +1014,7 @@ impl Engine {
                 read: len,
             }
         };
-        self.pool.reserve(Pool::class_of(room).1);
+        self.pool.reserve(self.pool.size_of(room));
         max_to(&self.stats.held_peak, self.pool.held.load(Relaxed) as u64);
         let members: Vec<(u64, usize, usize)> = group
             .iter()
@@ -963,7 +1078,7 @@ impl Engine {
             // started: nothing else touches it until its packet comes, and
             // from the `ReadFile` on we leave its buffer and OVERLAPPED alone.
             let started = unsafe {
-                (*op).data = self.pool.buffer(Pool::class_of((*op).len).1);
+                (*op).data = self.pool.buffer(self.pool.size_of((*op).len));
                 if (*op).direct {
                     // An unbuffered read lands at a sector of the memory;
                     // the buffer has a sector to spare ([`Aligned::room`]).
@@ -987,27 +1102,32 @@ impl Engine {
         }
         let mut st = self.lock();
         let mut files = Vec::new();
-        let mut woke = false;
+        let mut woken = Vec::new();
         for op in failed {
             st.live.remove(&(op as usize));
             self.depth(&mut st, -1);
             self.stats.errors.fetch_add(1, Relaxed);
             // SAFETY: the box leaked when planned; no read started on it.
             let op = unsafe { Box::from_raw(op) };
-            woke |= self.finish(&mut st, *op, 0, &mut files);
-        }
-        if woke {
-            self.done.notify_all();
+            self.finish(&mut st, *op, 0, &mut files, &mut woken);
         }
         drop(st);
+        woken.iter().for_each(Thread::unpark);
         for file in files {
             super::file_release(file);
         }
     }
 
-    /// A read ended with `bytes`: its requests get their parts. Returns
-    /// whether a worker waits.
-    fn finish(&self, st: &mut State, mut op: Op, bytes: usize, files: &mut Vec<usize>) -> bool {
+    /// A read ended with `bytes`: its requests get their parts. The workers to
+    /// wake once the lock is let go join `woken`.
+    fn finish(
+        &self,
+        st: &mut State,
+        mut op: Op,
+        bytes: usize,
+        files: &mut Vec<usize>,
+        woken: &mut Vec<Thread>,
+    ) {
         if op.file != 0 {
             files.push(op.file);
         }
@@ -1031,12 +1151,15 @@ impl Engine {
                 start: op.pad + op.head + at,
                 len: got,
             });
+            woken.extend(e.waiter.take());
         }
-        st.waiters != 0
+        if !self.cfg.wake_own {
+            woken.extend(st.entries.values_mut().filter_map(|e| e.waiter.take()));
+        }
     }
 
     /// The 10 s line's figures since the last one.
-    pub(super) fn line(&self, elapsed: Duration, last: &mut [u64; 18]) -> String {
+    pub(super) fn line(&self, elapsed: Duration, last: &mut [u64; 19]) -> String {
         let s = &self.stats;
         let now = [
             &s.wanted,
@@ -1057,6 +1180,7 @@ impl Engine {
             &s.cap_blocks,
             &s.stray,
             &s.cpu_ns,
+            &self.pool.made,
         ]
         .map(|a| a.load(Relaxed));
         let d: Vec<u64> = now
@@ -1075,7 +1199,7 @@ impl Engine {
             "vk dstorage io_batch (10 s): on=1 qd={} coalesce={} qd_peak={} qd_mean={:.2} raw_reqs={} reads={} \
              coalesced_reads={} coalesced_reqs={} coalesced_gap_mb={:.1} read_mb={:.0} in_flight_mb_peak={:.1} \
              iocp_waits={} packets={} hits={} waited={} wait_ms={:.1} missed={} partial={} errors={} cap_blocks={} \
-             stray={} pump_cpu_ms={:.1}",
+             stray={} pump_cpu_ms={:.1} buffers_made={} idle_mb={:.1}",
             self.cfg.qd,
             u8::from(self.cfg.coalesce),
             qd_peak,
@@ -1098,6 +1222,8 @@ impl Engine {
             d[15],
             d[16],
             d[17] as f64 / 1e6,
+            d[18],
+            mb(self.pool.idle_bytes.load(Relaxed) as u64),
         )
     }
 }
@@ -1177,7 +1303,7 @@ pub(super) fn associate(handle: usize) -> bool {
 
 /// The 10 s line (`on=0` without the engine).
 pub(super) fn line(elapsed: Duration) -> String {
-    static LAST: Mutex<[u64; 18]> = Mutex::new([0; 18]);
+    static LAST: Mutex<[u64; 19]> = Mutex::new([0; 19]);
     match engine() {
         Some(e) => e.line(elapsed, &mut LAST.lock().unwrap_or_else(|e| e.into_inner())),
         None => "vk dstorage io_batch (10 s): on=0".into(),
@@ -1227,6 +1353,202 @@ mod tests {
             coalesce,
             gap: 32 << 10,
             span: 1 << 20,
+            pool: true,
+            wake_own: true,
+        }
+    }
+
+    /// Sizes: enough, at most a quarter more, and a buffer's own size again
+    /// (it goes back under it). Off: powers of two.
+    #[test]
+    fn buffer_sizes_are_in_quarter_steps() {
+        let mut pool = Pool {
+            port: Arc::new(Port(std::ptr::null_mut())),
+            idle: Mutex::default(),
+            idle_bytes: AtomicUsize::new(0),
+            held: AtomicUsize::new(0),
+            blocked: AtomicBool::new(false),
+            cap: 8 << 20,
+            kept: true,
+            made: AtomicU64::new(0),
+        };
+        for len in (1..5 << 20)
+            .step_by(4093)
+            .chain([GRAIN, GRAIN + 1, 1 << 20])
+        {
+            let size = pool.size_of(len);
+            assert!(size >= len && size <= (len + len / 4).max(GRAIN), "{len}");
+            assert_eq!(pool.size_of(size), size, "{len}");
+        }
+        assert_eq!(pool.size_of((1 << 20) + 8192), 5 << 18, "a full span");
+        // Held and idle never pass the cap and `IDLE_MAX_BYTES` together, and
+        // a trim leaves what it says.
+        let mut rng = 1u64;
+        let mut held: Vec<Vec<u8>> = Vec::new();
+        for _ in 0..4000 {
+            rng = rng
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            let size = pool.size_of((rng >> 40) as usize % (3 << 20));
+            if pool.held.load(Relaxed) + size <= pool.cap && rng >> 63 == 0 {
+                pool.reserve(size);
+                let b = pool.buffer(size);
+                assert_eq!(b.len(), size);
+                held.push(b);
+            } else if !held.is_empty() {
+                pool.give(held.swap_remove((rng >> 33) as usize % held.len()));
+            }
+            let (h, i) = (pool.held.load(Relaxed), pool.idle_bytes.load(Relaxed));
+            assert_eq!(h, held.iter().map(Vec::len).sum::<usize>());
+            assert!(h + i <= pool.cap + IDLE_MAX_BYTES, "{h} held, {i} idle");
+        }
+        held.into_iter().for_each(|b| pool.give(b));
+        assert!(pool.idle_bytes.load(Relaxed) > IDLE_MAX_BYTES);
+        pool.trim(IDLE_MAX_BYTES);
+        assert!(pool.idle_bytes.load(Relaxed) <= IDLE_MAX_BYTES);
+        let real: usize = pool.idle().values().flatten().map(Vec::len).sum();
+        assert_eq!(real, pool.idle_bytes.load(Relaxed));
+        pool.kept = false;
+        assert_eq!(pool.size_of((1 << 20) + 8192), 2 << 20);
+        assert_eq!(pool.size_of(5), GRAIN);
+    }
+
+    /// Many workers wait for reads that end one by one: each gets its own
+    /// bytes, whichever way they are woken; one whose entry goes gets none.
+    #[test]
+    fn every_waiting_worker_is_woken_for_its_own_read() {
+        use std::io::Write;
+        for own in [true, false] {
+            let mut c = cfg(16, false);
+            c.wake_own = own;
+            let engine = Stopping(Engine::start(c).unwrap());
+            let mut pipes: Vec<_> = (0..12).map(|_| pipe()).collect();
+            for (k, (server, _)) in pipes.iter().enumerate() {
+                let h = server.as_raw_handle() as usize;
+                assert!(engine.0.associate(h));
+                engine.0.want([want(k as u64, h, 0, 4)]);
+            }
+            engine.0.settle();
+            let workers: Vec<_> = (0..12u64)
+                .map(|k| {
+                    let e = Arc::clone(&engine.0);
+                    std::thread::spawn(move || e.take(k).map(|g| g.bytes().to_vec()))
+                })
+                .collect();
+            std::thread::sleep(Duration::from_millis(50));
+            engine.0.discard(11);
+            for (k, (_, client)) in pipes.iter_mut().enumerate().rev() {
+                client.write_all(&[k as u8; 4]).unwrap();
+            }
+            for (k, w) in workers.into_iter().enumerate() {
+                let got = w.join().unwrap();
+                assert_eq!(got, (k != 11).then(|| vec![k as u8; 4]), "own {own}, {k}");
+            }
+        }
+    }
+
+    /// Idle buffers past [`IDLE_MAX_BYTES`] go once the reads have stopped.
+    #[test]
+    fn idle_buffers_go_when_the_reads_stop() {
+        let bytes = pattern(12 << 20);
+        let (_d, f) = overlapped_file(&bytes);
+        let engine = Stopping(Engine::start(cfg(12, false)).unwrap());
+        let h = f.as_raw_handle() as usize;
+        assert!(engine.0.associate(h));
+        engine
+            .0
+            .want((0..12u64).map(|k| want(k, h, k << 20, 1 << 20)));
+        engine.0.settle();
+        let got: Vec<_> = (0..12).map(|k| engine.0.take(k).unwrap()).collect();
+        drop(got);
+        assert!(engine.0.pool.idle_bytes.load(Relaxed) > IDLE_MAX_BYTES);
+        let t = Instant::now();
+        while engine.0.pool.idle_bytes.load(Relaxed) > IDLE_MAX_BYTES {
+            assert!(t.elapsed() < Duration::from_secs(20), "kept for good");
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    }
+
+    /// `serial_read_pool_speed -- --ignored --nocapture`: processor time (all
+    /// threads) to read full spans unbuffered and hand them to 4 workers, with
+    /// [`read_pool`] and without, in turn.
+    #[test]
+    #[ignore]
+    fn serial_read_pool_speed() {
+        use windows_sys::Win32::Foundation::FILETIME;
+        use windows_sys::Win32::System::Threading::{GetCurrentProcess, GetProcessTimes};
+        fn cpu_ms() -> f64 {
+            let mut t = [FILETIME::default(); 4];
+            let [c, e, k, u] = &mut t;
+            // SAFETY: our process and four FILETIMEs.
+            unsafe { GetProcessTimes(GetCurrentProcess(), c, e, k, u) };
+            let f = |f: &FILETIME| {
+                ((u64::from(f.dwHighDateTime) << 32) | u64::from(f.dwLowDateTime)) as f64 / 1e4
+            };
+            f(&t[2]) + f(&t[3])
+        }
+        const MB: u64 = 64;
+        let (_d, f) = overlapped_file(&pattern((MB << 20) as usize));
+        let direct = direct_handle(f.as_raw_handle() as usize).expect("unbuffered");
+        let h = direct.as_raw_handle() as usize;
+        let mut sums = [[0f64; 4]; 2];
+        const ROUNDS: usize = 5;
+        for round in 0..2 * ROUNDS {
+            let on = round % 2;
+            let mut c = cfg(12, true);
+            (c.cap, c.pool) = (192 << 20, on == 1);
+            let engine = Engine::start(c).unwrap();
+            // (A handle has one port for good: a fresh one each round.)
+            let again = direct_handle(h).expect("unbuffered");
+            let h = again.as_raw_handle() as usize;
+            assert!(engine.associate(h));
+            let (t, cpu) = (Instant::now(), cpu_ms());
+            // Bursts of 32 spans, taken once all are issued (a worker that
+            // comes before reads for itself).
+            for burst in 0..2 * MB / 32 {
+                let seq = |k: u64, i: u64| (burst * 32 + k) * 16 + i;
+                let at = |k: u64, i: u64| (((burst * 32 + k) % MB) << 20) + (i << 16);
+                engine.want(
+                    (0..32)
+                        .flat_map(|k| (0..16).map(move |i| (k, i)))
+                        .map(|(k, i)| Want {
+                            direct: true,
+                            ..want(seq(k, i), h, at(k, i), 1 << 16)
+                        }),
+                );
+                while (engine.lock().entries.values()).any(|e| matches!(e.slot, Slot::Pending)) {
+                    std::thread::sleep(Duration::from_micros(500));
+                }
+                std::thread::scope(|s| {
+                    for w in 0..4u64 {
+                        let engine = &engine;
+                        s.spawn(move || {
+                            for k in (w..32).step_by(4) {
+                                for i in 0..16 {
+                                    let got = engine.take(seq(k, i)).expect("issued");
+                                    assert_eq!(got.len(), 1 << 16);
+                                }
+                            }
+                        });
+                    }
+                });
+            }
+            let s = &mut sums[on];
+            s[0] += t.elapsed().as_secs_f64() * 1e3;
+            s[1] += cpu_ms() - cpu;
+            s[2] += engine.pool.made.load(Relaxed) as f64;
+            s[3] += engine.stats.read_bytes.load(Relaxed) as f64 / 1e6;
+            engine.stop();
+        }
+        for (name, s) in ["off", "on"].iter().zip(sums) {
+            eprintln!(
+                "read pool {name:>3}: {:.0} MB read, {:.0} ms wall, {:.0} ms cpu ({:.1} us a MB), {:.0} buffers made",
+                s[3],
+                s[0],
+                s[1],
+                s[1] * 1e3 / s[3],
+                s[2]
+            );
         }
     }
 
