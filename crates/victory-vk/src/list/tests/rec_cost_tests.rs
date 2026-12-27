@@ -576,3 +576,307 @@ fn vk_gpu_p99_bench_arena_rules() {
     assert_eq!(released, [8 * 16 + 2 * 128, 10 * 2]);
     w.end(dev);
 }
+
+/// `n` graphics pipelines of the triangle's shaders, each with other fixed state.
+fn many(w: &World, n: u32) -> Vec<Pipeline> {
+    let spirv = |w: &[u32]| {
+        Arc::new(Spirv {
+            words: w.to_vec(),
+            wave_size: 0,
+        })
+    };
+    let root = |user, base| RootLayout {
+        user_data_words: user,
+        push_base: base,
+        ..Default::default()
+    };
+    let (v, f) = (spirv(TRI_VERT), spirv(TRI_FRAG));
+    let tickets: Vec<_> = (0..n)
+        .map(|i| {
+            let mut k = key();
+            // (The bias is off without a depth target, and part of the state.)
+            k.raster.depth_bias = Some((i, 0, 0));
+            k.raster.cull = vk::CullModeFlags::from_raw(i % 3);
+            k.raster.front_ccw = i % 2 == 0;
+            k.blend[0].enable = i % 5 == 0;
+            let stages = vec![
+                (Stage::Vertex, v.clone(), root(2, 0)),
+                (Stage::Pixel, f.clone(), root(4, 16)),
+            ];
+            w.pool.graphics(&k, stages)
+        })
+        .collect();
+    tickets
+        .into_iter()
+        .map(|t| w.pool.wait(t).unwrap())
+        .collect()
+}
+
+/// What `vkCmdBindPipeline` and a draw behind it take by how many pipelines are
+/// bound in turn, with the caches as a title leaves them (`cold`: 1 MB is read
+/// between two draws' worth of 64), and with the pipeline's first lines fetched
+/// a draw ahead. Prints; asserts nothing about time.
+#[test]
+fn vk_gpu_p99_bench_binds_of_many_pipelines() {
+    let Some(k) = crate::testkit::Kit::for_test() else {
+        return;
+    };
+    let dev = &k.dev;
+    let w = world(dev, "many-pipelines");
+    let all = many(&w, 1024);
+    let ptrs = all.iter().filter(|p| {
+        use ash::vk::Handle;
+        p.pipeline.as_raw() > 1 << 32
+    });
+    eprintln!(
+        "{} of {} handles look like addresses",
+        ptrs.count(),
+        all.len()
+    );
+    let d = &dev.device;
+    let other = vec![1u64; 4 << 20 >> 3];
+    let at = |i: u64, n: usize| ((i.wrapping_mul(0x9E37_79B1) >> 7) % n as u64) as usize;
+    for n in [1usize, 2, 48, 192, 1024] {
+        let mut out = format!("{n} pipelines:");
+        for (cold, lines) in [(false, 0), (true, 0), (true, 4), (true, 16), (true, 64)] {
+            let mut took: Vec<f64> = Vec::new();
+            for _ in 0..12 {
+                let mut r = w.recorder(dev);
+                setup(&mut r, &w, 0);
+                r.set_index_buffer(vk::Buffer::null(), 0, 0, vk::IndexType::UINT16);
+                r.draw(3, 1, 0, 0);
+                let cb = r.cb();
+                let mut sum = 0;
+                for run in 0..CALLS / 64 {
+                    if cold {
+                        sum += other.iter().step_by(8).sum::<u64>();
+                    }
+                    let t = Instant::now();
+                    for i in run * 64..(run + 1) * 64 {
+                        // SAFETY: recording in a pass; a prefetch never faults.
+                        unsafe {
+                            if lines != 0 {
+                                use ash::vk::Handle;
+                                use std::arch::x86_64::*;
+                                let p = all[at(i + 1, n)].pipeline.as_raw() as *const i8;
+                                for l in 0..lines {
+                                    _mm_prefetch::<_MM_HINT_T0>(p.wrapping_add(l * 64));
+                                }
+                            }
+                            let p = all[at(i, n)].pipeline;
+                            d.cmd_bind_pipeline(cb, vk::PipelineBindPoint::GRAPHICS, p);
+                            d.cmd_draw(cb, 3, 1, 0, 0);
+                        }
+                    }
+                    took.push(t.elapsed().as_nanos() as f64 / 64.0);
+                }
+                std::hint::black_box(sum);
+            }
+            took.sort_unstable_by(f64::total_cmp);
+            let what = if cold { "cold" } else { "warm" };
+            out += &format!(" {what}, {lines} lines {:.0} ns;", took[took.len() / 4]);
+        }
+        eprintln!("{out}");
+    }
+    w.end(dev);
+}
+
+/// What pushes of each length take alone, and with a draw or a dispatch behind
+/// them. Prints; asserts nothing about time.
+#[test]
+fn vk_gpu_p99_bench_push_lengths() {
+    let Some(k) = crate::testkit::Kit::for_test() else {
+        return;
+    };
+    let dev = &k.dev;
+    let w = world(dev, "push-lengths");
+    let count = counter_pipeline(&w);
+    let d = &dev.device;
+    for compute in [false, true] {
+        let mut out = String::from(if compute { "dispatch:" } else { "draw:" });
+        for len in [0usize, 4, 16, 64, 128, 256] {
+            let mut best = f64::MAX;
+            for _ in 0..20 {
+                let mut r = w.recorder(dev);
+                if compute {
+                    r.set_pipeline(&count);
+                    r.dispatch(1, 1, 1);
+                } else {
+                    setup(&mut r, &w, 0);
+                    r.draw(3, 1, 0, 0);
+                }
+                let cb = r.cb();
+                let t = Instant::now();
+                for i in 0..CALLS {
+                    // SAFETY: recording with the state of the call above.
+                    unsafe {
+                        if len != 0 {
+                            let all = vk::ShaderStageFlags::ALL;
+                            let bytes = [i as u8; 256];
+                            d.cmd_push_constants(cb, w.tri.layout, all, 0, &bytes[..len]);
+                        }
+                        if compute {
+                            d.cmd_dispatch(cb, 1, 1, 1);
+                        } else {
+                            d.cmd_draw(cb, 3, 1, 0, 0);
+                        }
+                    }
+                }
+                best = best.min(t.elapsed().as_nanos() as f64 / CALLS as f64);
+            }
+            out += &format!(" {len} bytes {best:.0} ns;");
+        }
+        eprintln!("{out}");
+    }
+    w.end(dev);
+}
+
+/// What a barrier between two dispatches takes by its scopes. Prints; asserts
+/// nothing about time.
+#[test]
+fn vk_gpu_p99_bench_barrier_scopes() {
+    use vk::AccessFlags2 as A;
+    use vk::PipelineStageFlags2 as S;
+    let Some(k) = crate::testkit::Kit::for_test() else {
+        return;
+    };
+    let dev = &k.dev;
+    let w = world(dev, "barrier-scopes");
+    let count = counter_pipeline(&w);
+    let d = &dev.device;
+    let (cs, xf) = (S::COMPUTE_SHADER, S::ALL_TRANSFER);
+    let all = S::ALL_COMMANDS;
+    let non = NON_GFX_STAGES;
+    let ind = S::DRAW_INDIRECT;
+    let (sw, sr) = (A::SHADER_WRITE, A::SHADER_READ);
+    let rw = sw | sr;
+    let mw = A::MEMORY_WRITE;
+    let mrw = A::MEMORY_READ | mw;
+    let ir = A::INDIRECT_COMMAND_READ;
+    let n = A::NONE;
+    let cases: Vec<(&str, Vec<Dep>)> = vec![
+        ("none", vec![]),
+        ("cs>cs exec", vec![(cs, n, cs, n)]),
+        ("cs w>cs r", vec![(cs, sw, cs, sr)]),
+        ("cs w>cs rw", vec![(cs, sw, cs, rw)]),
+        ("cs w>cs r+ind", vec![(cs, sw, cs | ind, rw | ir)]),
+        ("cs w>all rw", vec![(cs, sw, all, rw)]),
+        ("cs w>all mrw", vec![(cs, sw, all, mrw)]),
+        (
+            "non w>all mrw",
+            vec![(non, sw | A::TRANSFER_WRITE, all, mrw)],
+        ),
+        ("non w>cs rw", vec![(non, sw | A::TRANSFER_WRITE, cs, rw)]),
+        ("all mw>all mrw", vec![(all, mw, all, mrw)]),
+        ("all mw>cs r", vec![(all, mw, cs, sr)]),
+        ("xf w>cs r", vec![(xf, A::TRANSFER_WRITE, cs, sr)]),
+        (
+            "cs>cs st",
+            vec![(cs, A::SHADER_STORAGE_WRITE, cs, A::SHADER_STORAGE_READ)],
+        ),
+        ("two cs w>cs r", vec![(cs, sw, cs, sr); 2]),
+    ];
+    for (what, deps) in &cases {
+        let mut best = [f64::MAX; 2];
+        for (with, best) in best.iter_mut().enumerate() {
+            for _ in 0..20 {
+                let mut r = w.recorder(dev);
+                r.set_pipeline(&count);
+                r.dispatch(1, 1, 1);
+                let cb = r.cb();
+                let t = Instant::now();
+                for _ in 0..CALLS {
+                    for &(ss, sa, ds, da) in deps {
+                        let mb = [vk::MemoryBarrier2::default()
+                            .src_stage_mask(ss)
+                            .src_access_mask(sa)
+                            .dst_stage_mask(ds)
+                            .dst_access_mask(da)];
+                        let di = vk::DependencyInfo::default().memory_barriers(&mb);
+                        // SAFETY: recording outside a pass.
+                        unsafe { d.cmd_pipeline_barrier2(cb, &di) };
+                    }
+                    if with != 0 {
+                        // SAFETY: as above, with the state of the dispatch.
+                        unsafe { d.cmd_dispatch(cb, 1, 1, 1) };
+                    }
+                }
+                *best = best.min(t.elapsed().as_nanos() as f64 / CALLS as f64);
+            }
+        }
+        eprintln!(
+            "{what}: alone {:.0} ns, with a dispatch {:.0} ns",
+            best[0], best[1]
+        );
+    }
+    w.end(dev);
+}
+
+/// What changing between two graphics pipelines takes by what they differ in.
+/// Prints; asserts nothing about time.
+#[test]
+fn vk_gpu_p99_bench_binds_by_difference() {
+    let Some(k) = crate::testkit::Kit::for_test() else {
+        return;
+    };
+    let dev = &k.dev;
+    let w = world(dev, "bind-differs");
+    let d = &dev.device;
+    let spirv = |w: &[u32]| {
+        Arc::new(Spirv {
+            words: w.to_vec(),
+            wave_size: 0,
+        })
+    };
+    let root = |user, base| RootLayout {
+        user_data_words: user,
+        push_base: base,
+        ..Default::default()
+    };
+    let made = |change: &dyn Fn(&mut GraphicsKey)| {
+        let mut k = key();
+        change(&mut k);
+        let stages = vec![
+            (Stage::Vertex, spirv(TRI_VERT), root(2, 0)),
+            (Stage::Pixel, spirv(TRI_FRAG), root(4, 16)),
+        ];
+        w.pool.wait(w.pool.graphics(&k, stages)).unwrap()
+    };
+    type Change = Box<dyn Fn(&mut GraphicsKey)>;
+    let cases: Vec<(&str, Change)> = vec![
+        ("itself", Box::new(|_| {})),
+        ("the program's name", Box::new(|k| k.stages[1].1 = [9; 32])),
+        (
+            "culling",
+            Box::new(|k| k.raster.cull = vk::CullModeFlags::BACK),
+        ),
+        ("bias", Box::new(|k| k.raster.depth_bias = Some((1, 0, 0)))),
+        ("blending", Box::new(|k| k.blend[0].enable = true)),
+        (
+            "depth test",
+            Box::new(|k| k.depth_stencil.depth_test = true),
+        ),
+    ];
+    for (what, change) in &cases {
+        let two = [w.tri, made(change)];
+        let mut best = f64::MAX;
+        for _ in 0..30 {
+            let mut r = w.recorder(dev);
+            setup(&mut r, &w, 0);
+            r.draw(3, 1, 0, 0);
+            let cb = r.cb();
+            let t = Instant::now();
+            for i in 0..CALLS as usize {
+                // SAFETY: recording in a pass.
+                unsafe {
+                    let p = two[i & 1].pipeline;
+                    d.cmd_bind_pipeline(cb, vk::PipelineBindPoint::GRAPHICS, p);
+                    d.cmd_draw(cb, 3, 1, 0, 0);
+                }
+            }
+            best = best.min(t.elapsed().as_nanos() as f64 / CALLS as f64);
+        }
+        eprintln!("a bind and a draw, the other differs in {what}: {best:.0} ns");
+    }
+    w.end(dev);
+}

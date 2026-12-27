@@ -187,3 +187,43 @@ fn w17a_discard_covers_only_whole_textures() {
     assert!(!discard_covers([0, 1, 2, 1], (1, 6)));
     assert!(!discard_covers([0, 1, 1, 5], (1, 6)));
 }
+
+/// What a record's kind bits say of a view of placed memory is what the view itself
+/// says: a buffer's names no texture, a texture's no buffer. Anything else (a
+/// constant buffer's, no record, no address) is left to the view.
+#[test]
+fn a_placed_views_kind_is_read_from_its_record() {
+    let mut slot = [0u32; 8];
+    let at = slot.as_mut_ptr() as u64;
+    let mut resource = [0u32; 14];
+    (resource[4], resource[6], resource[7]) = (4096, 1, 1 | 1 << 16);
+    (resource[8], resource[9]) = (28, 1);
+    let mut view = [0u32; 16];
+    (view[1], view[2], view[6], view[7]) = (1, 0, 64, 16);
+    (view[10], view[11]) = (0x4000, 0x10);
+    for (dimension, kind) in [(1, PlacedKind::Buffer), (3, PlacedKind::Texture)] {
+        resource[0] = dimension;
+        view[1] = if dimension == 1 { 1 } else { 4 };
+        for unordered in [false, true] {
+            let make = if unordered {
+                crate::descriptor::create_placed_uav
+            } else {
+                crate::descriptor::create_placed_srv
+            };
+            make(std::ptr::null(), &resource, &view, at);
+            assert_eq!(placed(at), Some(kind), "{dimension} {unordered}");
+            let v = crate::descriptor::view(at).expect("a view");
+            let plan = crate::vkdesc::plan(&v, |_| None);
+            let texture = matches!(plan, crate::vkdesc::Plan::Texture { .. });
+            assert_eq!(texture, kind == PlacedKind::Texture);
+        }
+    }
+    let cbv = [0x4000u32, 0x10, 256, 0];
+    crate::descriptor::create_cbv(std::ptr::null(), &cbv, at);
+    assert!(crate::descriptor::view(at).is_some());
+    assert_eq!(placed(at), None);
+    // SAFETY: `slot`, which `at` is the address of.
+    unsafe { (at as *mut [u32; 8]).write([0; 8]) };
+    assert_eq!(placed(at), None);
+    assert_eq!(placed(0), None);
+}

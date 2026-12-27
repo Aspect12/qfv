@@ -198,6 +198,11 @@ fn buffer(at: usize) -> This {
 }
 
 fn draw_signature() -> This {
+    signature(1, 20)
+}
+
+/// A signature of one argument of type `kind` at `stride`.
+fn signature(kind: u32, stride: u32) -> This {
     #[repr(C)]
     struct Desc {
         stride: u32,
@@ -205,9 +210,9 @@ fn draw_signature() -> This {
         arguments: *const [u32; 4],
         nodes: u32,
     }
-    let one = [1u32, 0, 0, 0];
+    let one = [kind, 0, 0, 0];
     let desc = Desc {
-        stride: 20,
+        stride,
         count: 1,
         arguments: &one,
         nodes: 0,
@@ -296,5 +301,211 @@ fn gpu_vk_dense_bench_indirect_draws() {
         assert_eq!(release(p as This), 0);
     }
     assert_eq!(release(rt), 0);
+    vvl_clean();
+}
+
+/// Prints what a dispatch and an indirect one cost with two root views set before
+/// it, and with a barrier after it; asserts that none is skipped, and nothing about
+/// time.
+#[test]
+fn gpu_vk_dense_bench_dispatches() {
+    if !in_vk() {
+        return;
+    }
+    backend();
+    const CALLS: usize = 1000;
+    let base = title() as u64;
+    for i in 0..64u64 {
+        crate::title_buffers::register(0xb000 + i as usize, base + i * 0x10000, 0x10000);
+    }
+    let psos: Vec<usize> = (0..48)
+        .map(|n| bias_pso(format!("dense dispatch {n}").as_bytes()) as usize)
+        .collect();
+    let (arguments, sign) = (
+        buffer(title() + 8 * MIB) as usize,
+        signature(2, 12) as usize,
+    );
+    let before = counts();
+    let kinds = [(false, false), (true, false), (false, true), (true, true)];
+    for (indirect, barrier) in kinds {
+        let lists: Vec<(usize, usize)> = (0..THREADS[1])
+            .map(|_| {
+                let a = allocator();
+                let l = new_list(a, psos[0] as This);
+                assert_eq!(close(l), S_OK);
+                (l as usize, a as usize)
+            })
+            .collect();
+        let (psos, all) = (&psos, &lists);
+        let list = move |t: usize, i: usize| {
+            let (l, a) = (all[t].0 as This, all[t].1 as This);
+            if i == 0 {
+                assert_eq!(reset(l, a, psos[0] as This), S_OK);
+            }
+            set_pipeline(l, psos[place(t, i, 1 << 20) % 48] as This);
+            compute_srv(l, 3, base + place(t, i, 4096) as u64 * 256);
+            let uav = base + 2 * MIB as u64 + place(t + 9, i, 4096) as u64 * 256;
+            compute_uav(l, 2, uav);
+            if indirect {
+                let at = (i % 1024 * 12) as u64;
+                execute_indirect(l, sign as This, arguments as This, at);
+            } else {
+                dispatch(l, 1, 1, 1);
+            }
+            if barrier {
+                // An unordered access barrier of no resource.
+                let one = [[2u32, 0, 0, 0, 0, 0, 0, 0]];
+                slot::<extern "system" fn(This, u32, *const [u32; 8]) -> u32>(l, 0xd0)(
+                    l,
+                    1,
+                    one.as_ptr(),
+                );
+            }
+            if i == CALLS - 1 {
+                assert_eq!(close(l), S_OK);
+            }
+        };
+        let what = if indirect {
+            "an indirect dispatch"
+        } else {
+            "a dispatch"
+        };
+        let and = if barrier { " and a barrier" } else { "" };
+        say(
+            &format!("{what} with two other root views{and}, 48 pipelines"),
+            CALLS,
+            &list,
+        );
+        for (l, a) in lists {
+            for o in [l, a] {
+                assert_eq!(release(o as This), 0);
+            }
+        }
+    }
+    let after = counts();
+    assert_eq!(after.skipped, before.skipped, "nothing skipped");
+    let made = (kinds.len() * 7 * 25 * CALLS) as u64;
+    assert_eq!(after.dispatches - before.dispatches, made);
+    for i in 0..64u64 {
+        crate::title_buffers::unregister(0xb000 + i as usize, base + i * 0x10000);
+    }
+    for p in psos.into_iter().chain([sign, arguments]) {
+        assert_eq!(release(p as This), 0);
+    }
+    vvl_clean();
+}
+
+/// An unordered access view that a program uses, at `offset` dwords of the table of
+/// root `slot`.
+fn table_uav(slot: u8, offset: u32) -> victory_shader::UsedResource {
+    victory_shader::UsedResource {
+        kind: victory_shader::ResourceType::Uav,
+        root: RootType::Table,
+        table_offset_dwords: offset,
+        lower_bound: 0,
+        stride: 0,
+        dwords: 8,
+        user_data: 0,
+        slot,
+    }
+}
+
+/// Prints what a dispatch costs that writes a texture and three buffers through a
+/// table, another table before each of them; asserts that none is skipped, and
+/// nothing about time.
+#[test]
+fn gpu_vk_dense_bench_dispatches_through_tables() {
+    if !in_vk() {
+        return;
+    }
+    backend();
+    const CALLS: usize = 1000;
+    const TABLES: u32 = 256;
+    let base = title();
+    let heap = make_heap(TABLES * 4, base);
+    // Written by its views' table: a buffer the shader stores to, two more and a
+    // placed texture (as nearly all of the title's are).
+    let buffers = low_title() as u64;
+    for t in 0..TABLES {
+        for b in 0..3 {
+            let at = buffers + u64::from(t * 3 + b) * 0x4000;
+            create_raw_uav(heap.handle(t * 4 + b), at, 64);
+        }
+        let mut resource = [0u32; 14];
+        (resource[0], resource[4], resource[6]) = (3, 64, 64);
+        (resource[7], resource[8], resource[9]) = (1 | 1 << 16, 28, 1);
+        resource[12] = 4;
+        let at = base as u64 + 16 * MIB as u64 + u64::from(t % 32) * 0x1_0000;
+        let mut view = [0u32; 16];
+        (view[0], view[1]) = (28, 4);
+        (view[10], view[11]) = (at as u32, (at >> 32) as u32);
+        slot::<extern "system" fn(This, *const [u32; 14], *const [u32; 16], u64)>(dev(), 0x238)(
+            dev(),
+            &resource,
+            &view,
+            heap.handle(t * 4 + 3),
+        );
+    }
+    let psos: Vec<usize> = (0..48)
+        .map(|n| {
+            let name = format!("dense tables {n}").into_bytes();
+            let mut t = translated(
+                hex(CS_TABLE),
+                vec![
+                    user(0, 0, RootType::Constants, 0),
+                    user(1, 0, RootType::Constants, 1),
+                    user(2, 0, RootType::Constants, 2),
+                    user(4, 1, RootType::Table, 0),
+                ],
+                vec![],
+                vec![2],
+            );
+            t.used = (0..4).map(|i| table_uav(1, i * 8)).collect();
+            prime_translation("compute", &name, t);
+            compute_pso(&name) as usize
+        })
+        .collect();
+    let before = counts();
+    let lists: Vec<(usize, usize)> = (0..THREADS[1])
+        .map(|_| {
+            let a = allocator();
+            let l = new_list(a, psos[0] as This);
+            assert_eq!(close(l), S_OK);
+            (l as usize, a as usize)
+        })
+        .collect();
+    let (all, pipes, heap_of) = (&lists, &psos, heap.this as usize);
+    let tables = heap.start;
+    say(
+        "a dispatch with a texture and three buffers in a table, 48 pipelines",
+        CALLS,
+        &move |t, i| {
+            let (l, a) = (all[t].0 as This, all[t].1 as This);
+            if i == 0 {
+                assert_eq!(reset(l, a, pipes[0] as This), S_OK);
+                set_heaps(l, &[heap_of as This]);
+                compute_uav(l, 2, base as u64 + 0x30000);
+            }
+            set_pipeline(l, pipes[place(t, i, 1 << 20) % 48] as This);
+            compute_constants(l, 0, &[i as u32, 100, 1000]);
+            let table = place(t + 5, i, TABLES as usize) as u64;
+            compute_table(l, 1, tables + table * 4 * 32);
+            dispatch(l, 1, 1, 1);
+            if i == CALLS - 1 {
+                assert_eq!(close(l), S_OK);
+            }
+        },
+    );
+    let after = counts();
+    assert_eq!(after.skipped, before.skipped, "nothing skipped");
+    assert_eq!(after.dispatches - before.dispatches, 7 * 25 * CALLS as u64);
+    for (l, a) in lists {
+        for o in [l, a] {
+            assert_eq!(release(o as This), 0);
+        }
+    }
+    for p in psos {
+        assert_eq!(release(p as This), 0);
+    }
     vvl_clean();
 }

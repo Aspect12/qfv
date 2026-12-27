@@ -3343,6 +3343,8 @@ pub struct Recorder {
     /// between them, which ends the pass.
     pass_dirty: bool,
     gpu_writes: Vec<victory_mem::Range>,
+    /// The last of them that [`Self::note_gpu_write`] declared.
+    writes_seen: named::Written,
     named: Vec<victory_mem::Range>,
     named_pages: named::NamedPages,
     named_weak: Vec<victory_mem::Range>,
@@ -3771,6 +3773,7 @@ impl Recorder {
             part_dirty: false,
             pass_dirty: false,
             gpu_writes: Vec::new(),
+            writes_seen: named::Written::new(),
             named: Vec::new(),
             named_pages: std::mem::take(&mut rooms.named),
             named_weak: Vec::new(),
@@ -3916,6 +3919,9 @@ impl Recorder {
 
     /// The frontend: the list may write title range `r` (also named).
     pub fn note_gpu_write(&mut self, r: victory_mem::Range) {
+        if self.writes_seen.again(r) {
+            return;
+        }
         self.written.add(r);
         push_unless_last(&mut self.gpu_writes, r);
     }

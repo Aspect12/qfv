@@ -81,9 +81,39 @@ impl NamedPages {
     }
 }
 
+/// The last ranges that a recording declared written. A dispatch's UAVs lie in a
+/// few buffers, each claimed again whenever a root of its changed, to the buffer's
+/// end: every claim walked all of its pages into `WrittenPages` and made the list
+/// that `Recorder::finish` sorts and rids of repeats longer.
+///
+/// Invariant: a range that is here is in `Recorder::gpu_writes` and in its
+/// `WrittenPages`, which only grow while it records.
+pub(super) struct Written([Range; WRITTEN]);
+
+const WRITTEN: usize = 32;
+
+impl Written {
+    pub(super) const fn new() -> Written {
+        Written([Range { start: 0, end: 0 }; WRITTEN])
+    }
+
+    /// Whether `r` was declared already; it is from now on.
+    #[inline]
+    pub(super) fn again(&mut self, r: Range) -> bool {
+        let key = (r.start ^ r.end.rotate_left(24)).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+        let place = &mut self.0[(key >> 59) as usize % WRITTEN];
+        // (An empty range is what a place holds at first.)
+        if *place == r && r.start < r.end {
+            return true;
+        }
+        *place = r;
+        false
+    }
+}
+
 #[cfg(test)]
 mod tests {
-    use super::super::coalesce_pages;
+    use super::super::{WrittenPages, coalesce_pages, push_unless_last};
     use super::*;
     use crate::mem::sparse::strong::narrow_unknown;
 
@@ -133,6 +163,38 @@ mod tests {
                 };
                 assert_eq!(end(&a), end(&b), "round {round}, max {max:#x}");
             }
+        }
+    }
+
+    /// The writes that a list ends with, and the pages it says are written, are the
+    /// same with the claims made again left out.
+    #[test]
+    fn vk_cpu_writes_left_out_change_nothing_that_a_list_ends_with() {
+        let mut x = 0x9e37_79b9_7f4a_7c15u64;
+        for round in 0..100u64 {
+            let mut seen = Written::new();
+            let (mut a, mut b) = (Vec::new(), Vec::new());
+            let (mut pa, mut pb) = (WrittenPages::new(), WrittenPages::new());
+            // Some of them often, some once, empty ones and one at 0 among them.
+            let few: Vec<Range> = (0..1 + round)
+                .map(|_| Range::new((next(&mut x) % 64) << 14, (next(&mut x) % 5) << 13))
+                .collect();
+            for _ in 0..400 {
+                let r = few[(next(&mut x) % few.len() as u64) as usize];
+                pb.add(r);
+                push_unless_last(&mut b, r);
+                if !seen.again(r) {
+                    pa.add(r);
+                    push_unless_last(&mut a, r);
+                }
+                assert_eq!((pa.bits, pa.all), (pb.bits, pb.all));
+            }
+            assert!(a.len() <= b.len());
+            for v in [&mut a, &mut b] {
+                v.sort_unstable();
+                v.dedup();
+            }
+            assert_eq!(a, b, "round {round}");
         }
     }
 
