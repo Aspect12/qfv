@@ -203,7 +203,7 @@ pub(crate) fn user_words_by(
             memory_base,
         );
     };
-    clear_words(out, len);
+    out.clear(len);
     for r in runs {
         if r.len == 0 {
             let one = std::slice::from_ref(&user_data[r.index as usize]);
@@ -228,10 +228,13 @@ pub(crate) fn user_words_by(
     Ok(())
 }
 
-/// `len` words of 0, and nothing counted.
-fn clear_words(out: &mut Words, len: usize) {
-    out.words.reset(len);
-    (out.unset, out.outside, out.no_address, out.unknown) = (0, 0, 0, 0);
+impl Words {
+    /// `len` words of 0, and nothing counted.
+    #[inline]
+    pub(super) fn clear(&mut self, len: usize) {
+        self.words.reset(len);
+        (self.unset, self.outside, self.no_address, self.unknown) = (0, 0, 0, 0);
+    }
 }
 
 /// The same into `out`, whatever it held. (A bind of a stage asks for a few
@@ -246,7 +249,7 @@ pub(crate) fn user_words_into(
     buffer_address: impl Fn(u64) -> Option<u64>,
     memory_base: Option<u32>,
 ) -> Result<(), Skip> {
-    clear_words(out, len);
+    out.clear(len);
     add_words(
         out,
         user_data,

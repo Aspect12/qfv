@@ -37,6 +37,9 @@ struct Kept {
 const KEPT: usize = 4;
 
 std::thread_local! {
+    /// Each in a cell of its own: a look reads the bounds of all and copies the
+    /// one that holds the address. The bounds: `(seq, lo, hi)`, 0 when empty.
+    static BOUNDS: [Cell<(u64, u64, u64)>; KEPT] = const { [const { Cell::new((0, 0, 0)) }; KEPT] };
     static HOMES: [Cell<Option<Kept>>; KEPT] = const { [const { Cell::new(None) }; KEPT] };
     static NEXT: Cell<usize> = const { Cell::new(0) };
 }
@@ -98,13 +101,21 @@ pub(super) fn resolve(
 
 fn kept(t: &AddrTable, addr: u64, len: Option<u64>) -> Option<Resolved> {
     let seq = t.seq();
-    HOMES
-        .try_with(|h| {
-            h.iter()
-                .find_map(|k| k.get().and_then(|k| k.get(seq, addr, len)))
+    let at = BOUNDS
+        .try_with(|b| {
+            b.iter().position(|b| {
+                let (s, lo, hi) = b.get();
+                s == seq && addr >= lo && addr < hi
+            })
         })
         .ok()
-        .flatten()
+        .flatten()?;
+    // (No two kept homes of one table hold one address, unless they are equal.)
+    HOMES
+        .try_with(|h| h[at].get())
+        .ok()
+        .flatten()?
+        .get(seq, addr, len)
 }
 
 /// The home of `addr`, kept now, and what it gives.
@@ -114,6 +125,7 @@ fn keep(t: &AddrTable, addr: u64, len: Option<u64>) -> Option<Resolved> {
         let at = NEXT.get();
         NEXT.set((at + 1) % KEPT);
         h[at].set(Some(k));
+        let _ = BOUNDS.try_with(|b| b[at].set((k.seq, k.lo, k.hi)));
     });
     k.get(t.seq(), addr, len)
 }

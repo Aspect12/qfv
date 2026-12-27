@@ -90,6 +90,14 @@ fn add_arg(counts: &ArgCounts, at: usize, n: u32) {
     counts.set(c);
 }
 
+/// Wave 39: `note_unwritten_tables` is diagnostic-only (allocated a Vec +
+/// `kind_at` per stage per draw, 73M+ hits). Off by default; set
+/// `VICTORY_VK_LATE_TABLES=1` to enable.
+pub(super) fn late_tables_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("VICTORY_VK_LATE_TABLES").as_deref() == Ok("1"))
+}
+
 impl Args<'_> {
     /// The start of the bound heap that holds `handle`.
     pub(super) fn heap_start(&self, handle: u64) -> Option<u64> {
@@ -122,10 +130,7 @@ impl Args<'_> {
     /// of those slots hold a record in the title's own heap now (read through
     /// the memory engine, never a fault). Nothing is mirrored or skipped here.
     fn note_unwritten_tables(&self, host: &HostShader) {
-        // Wave 39: diagnostic-only (allocated a Vec + `kind_at` per stage per
-        // draw, 73M+ hits). Off by default; set `VICTORY_VK_LATE_TABLES=1` to enable.
-        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-        if !*ON.get_or_init(|| std::env::var("VICTORY_VK_LATE_TABLES").as_deref() == Ok("1")) {
+        if !late_tables_on() {
             return;
         }
         let mut seen: Vec<u8> = Vec::new();
@@ -160,6 +165,22 @@ impl Args<'_> {
                     "vk: at Draw, a bound descriptor table the mirror has not written (r1q; the first 32; the sync at Execute may still)"
                 );
             }
+        }
+    }
+
+    /// Counts what `words` did not find as the title should have set it.
+    #[inline]
+    pub(super) fn note_missing(&self, words: &Words) {
+        if words.unset | words.outside | words.no_address | words.unknown == 0 {
+            return;
+        }
+        let found = [words.unset, words.outside, words.no_address, words.unknown];
+        for (at, n) in found.into_iter().enumerate() {
+            add_arg(self.counts, at, n);
+        }
+        // (Unset arguments follow from the roots: not a miss.)
+        if words.outside != 0 || words.no_address != 0 || words.unknown != 0 {
+            self.missed.set(true);
         }
     }
 
@@ -220,16 +241,7 @@ impl Args<'_> {
             Self::buffer_address,
             memory.map(|m| m.base),
         )?;
-        let found = [words.unset, words.outside, words.no_address, words.unknown];
-        if found != [0; 4] {
-            for (at, n) in found.into_iter().enumerate() {
-                add_arg(self.counts, at, n);
-            }
-        }
-        // (Unset arguments follow from the roots: not a miss.)
-        if words.outside != 0 || words.no_address != 0 || words.unknown != 0 {
-            self.missed.set(true);
-        }
+        self.note_missing(&words);
         rec.set_user_data(self.bind, stage, 0, &words.words);
         if let Some(f) = plan {
             // Wave 28A: the shader's root views as found once: a title root
@@ -243,16 +255,9 @@ impl Args<'_> {
                 if v.special && self.bind_special(rec, stage, shader, index, v.slot, memory) {
                     continue;
                 }
-                self.bind_view(
-                    snap,
-                    rec,
-                    stage,
-                    index,
-                    v.slot,
-                    v.kind,
-                    v.biased,
-                    &shader.hash,
-                );
+                self.bind_view(snap, rec, stage, index, v.slot, v.kind, v.biased, &|| {
+                    shader.hash.as_str()
+                });
             }
         } else {
             for (kind, slots) in view_slots(host) {
@@ -270,7 +275,8 @@ impl Args<'_> {
                             .iter()
                             .any(|u| u.slot == slot && u.root == RootType::Other(USER_VIEW_BIAS)),
                     };
-                    self.bind_view(snap, rec, stage, index, slot, kind, biased, &shader.hash);
+                    let hash = || shader.hash.as_str();
+                    self.bind_view(snap, rec, stage, index, slot, kind, biased, &hash);
                 }
             }
         }
@@ -398,7 +404,8 @@ impl Args<'_> {
     /// Root view `index` of `stage` (the title's slot `slot`) from the root
     /// array: resolved to the card, named (and written, for a UAV), or a
     /// null.
-    fn bind_view(
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn bind_view<'s>(
         &self,
         snap: &mut Arc<AddrTable>,
         rec: &mut Recorder,
@@ -407,7 +414,7 @@ impl Args<'_> {
         slot: u8,
         kind: RootViewKind,
         biased: bool,
-        hash: &str,
+        hash: &impl Fn() -> &'s str,
     ) {
         let null = |rec: &mut Recorder| match kind {
             RootViewKind::Cbv => rec.set_root_view(self.bind, stage, index, 0),
@@ -487,7 +494,7 @@ impl Args<'_> {
             rec.note_named_as(named, site);
         }
         if srv_unknown {
-            crate::vk_tex::sparse_dup::note_root_unknown(address, left, hash);
+            crate::vk_tex::sparse_dup::note_root_unknown(address, left, hash());
         }
         // H19 (`VICTORY_VK_ROOT_CBV_A16`): the shader reads root CBV rows
         // `Aligned 16` with no branch, so a root CBV is always bound on 16

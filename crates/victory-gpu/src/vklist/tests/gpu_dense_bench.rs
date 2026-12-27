@@ -3,6 +3,7 @@
 //! `ExecuteIndirect` draws of many pipelines.
 
 use super::*;
+use std::hint::black_box;
 use std::sync::Barrier;
 
 const THREADS: [usize; 2] = [1, 6];
@@ -103,7 +104,7 @@ fn gpu_vk_dense_bench_views() {
                 &format!("a placed buffer's view ({shapes} shapes) into {what}"),
                 CALLS,
                 &|t, i| {
-                    let (resource, view) = &views[place(t, i, shapes)];
+                    let (resource, view) = &black_box(views[place(t, i, shapes)]);
                     crate::descriptor::create_placed_srv(
                         std::ptr::null(),
                         resource,
@@ -131,13 +132,21 @@ fn gpu_vk_dense_bench_views() {
             &format!("a view at one of {textures} texture handles into a CPU heap"),
             CALLS,
             &|t, i| {
-                let (resource, view) = &views[place(t, i, textures)];
+                let (resource, view) = &black_box(views[place(t, i, textures)]);
                 crate::descriptor::create_placed_srv(
                     std::ptr::null(),
                     resource,
                     view,
                     cpu + slot(t, i),
                 );
+            },
+        );
+        say(
+            &format!("a look at one of {textures} such views"),
+            CALLS,
+            &|t, i| {
+                let at = cpu + slot(t, place(t + 3, i, SLOTS));
+                black_box(crate::descriptor::view(at).is_some());
             },
         );
     }

@@ -34,15 +34,23 @@
 //! descriptors. Should a thread hold the lock for [`PATIENCE`] all the same,
 //! the others go on without it, as the title would, and the log counts them.
 //!
+//! A thread that waits sleeps on the lock itself (`WaitOnAddress`) and is woken
+//! when it is let go. `VICTORY_SHARED_TABLE_WAIT=0`: it yields, then sleeps 100 us
+//! at a time, as before (which the system makes 0.5 to 1 ms, and there were some of
+//! these on the recording threads in every frame).
+//!
 //! `VICTORY_FIX_SHARED_TABLE_RACE=0` leaves the title as it is, and `=count`
 //! counts the tables that were finished when a thread came to write them, but
 //! still writes them. The log has a line every 10 s.
 
+use std::sync::OnceLock;
 use std::sync::atomic::{
     AtomicBool, AtomicU8, AtomicU64,
-    Ordering::{Acquire, Relaxed, Release, SeqCst},
+    Ordering::{Acquire, Relaxed, SeqCst},
 };
 use std::time::{Duration, Instant};
+
+use windows_sys::Win32::System::Threading::{WaitOnAddress, WakeByAddressAll};
 
 use super::{BASE, Class, Draft, Hook, Refused, is_on, title};
 
@@ -123,9 +131,15 @@ const WATCHED: usize = 0x3C;
 /// Per table: how often it was finished when a thread was about to copy into
 /// it.
 static COPIES: [AtomicU64; TABLES] = [const { AtomicU64::new(0) }; TABLES];
-/// Per table: whether a thread is writing it. Both builders share the tables
-/// and their flags, and so the locks.
-static WRITING: [AtomicBool; TABLES] = [const { AtomicBool::new(false) }; TABLES];
+/// Per table: whether a thread is writing it ([`FREE`], [`HELD`], [`AWAITED`]).
+/// Both builders share the tables and their flags, and so the locks.
+static WRITING: [AtomicU8; TABLES] = [const { AtomicU8::new(FREE) }; TABLES];
+
+/// A lock's states. `AWAITED`: held, and others may sleep on it, so whoever lets
+/// go wakes them.
+const FREE: u8 = 0;
+const HELD: u8 = 1;
+const AWAITED: u8 = 2;
 /// How often a thread found another one writing the table that it came to
 /// write, and how often it went on without the lock after [`PATIENCE`].
 static WAITS: AtomicU64 = AtomicU64::new(0);
@@ -137,13 +151,21 @@ static COUNT_ONLY: AtomicBool = AtomicBool::new(false);
 /// given a processor can need this long.
 const PATIENCE: Duration = Duration::from_millis(250);
 
+/// Whether a waiter is woken by the one it waits for (see above).
+fn woken() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var("VICTORY_SHARED_TABLE_WAIT").map_or(true, |v| v.trim() != "0"))
+}
+
 /// A table's lock, held.
-struct Held<'a>(&'a AtomicBool);
+struct Held<'a>(&'a AtomicU8);
 
 impl Held<'_> {
     /// `None` if another thread kept it for `patience`.
-    fn take(lock: &AtomicBool, patience: Duration) -> Option<Held<'_>> {
-        let free = || !lock.load(Relaxed) && !lock.swap(true, SeqCst);
+    fn take(lock: &AtomicU8, patience: Duration) -> Option<Held<'_>> {
+        let free = || {
+            lock.load(Relaxed) == FREE && lock.compare_exchange(FREE, HELD, SeqCst, Relaxed).is_ok()
+        };
         if free() {
             return Some(Held(lock));
         }
@@ -156,6 +178,47 @@ impl Held<'_> {
         }
         // The holder may be waiting for this processor.
         let since = Instant::now();
+        let held = if woken() {
+            Self::sleep_until_free(lock, since, patience)
+        } else {
+            Self::poll_until_free(free, since, patience).then(|| Held(lock))
+        };
+        if held.is_none() {
+            GAVE_UP.fetch_add(1, Relaxed);
+        }
+        held
+    }
+
+    /// Sleeps on the lock until it is let go.
+    ///
+    /// No wake is lost: a waiter makes the lock `AWAITED` before it sleeps, and
+    /// sleeps only while it is that; whoever lets go of an `AWAITED` lock wakes
+    /// all. Who takes it here cannot tell whether others still sleep, so it keeps
+    /// it `AWAITED`: at worst one wake that nobody waits for.
+    fn sleep_until_free(lock: &AtomicU8, since: Instant, patience: Duration) -> Option<Held<'_>> {
+        loop {
+            // Asked after every sleep, before the time is looked at.
+            if lock.swap(AWAITED, SeqCst) == FREE {
+                return Some(Held(lock));
+            }
+            let left = patience.checked_sub(since.elapsed())?;
+            // (Rounded up: 0 would not sleep at all.)
+            let ms = left.as_micros().div_ceil(1000).clamp(1, 1 << 30) as u32;
+            // SAFETY: both are one byte, alive for the call; that one of them is
+            // written meanwhile is what the call is for.
+            unsafe {
+                WaitOnAddress(
+                    lock.as_ptr().cast_const().cast(),
+                    (&raw const AWAITED_BYTE).cast(),
+                    1,
+                    ms,
+                )
+            };
+        }
+    }
+
+    /// Looks again and again until `free` says that it took the lock.
+    fn poll_until_free(free: impl Fn() -> bool, since: Instant, patience: Duration) -> bool {
         while since.elapsed() < patience {
             if since.elapsed() < Duration::from_millis(1) {
                 std::thread::yield_now();
@@ -163,17 +226,23 @@ impl Held<'_> {
                 std::thread::sleep(Duration::from_micros(100));
             }
             if free() {
-                return Some(Held(lock));
+                return true;
             }
         }
-        GAVE_UP.fetch_add(1, Relaxed);
-        None
+        false
     }
 }
 
+/// What a waiter's `WaitOnAddress` compares the lock with.
+static AWAITED_BYTE: u8 = AWAITED;
+
 impl Drop for Held<'_> {
     fn drop(&mut self) {
-        self.0.store(false, Release);
+        if self.0.swap(FREE, SeqCst) == AWAITED {
+            // SAFETY: only the address is used. (All: the one that is woken may
+            // not get a processor soon, and the lock is free meanwhile.)
+            unsafe { WakeByAddressAll(self.0.as_ptr().cast_const().cast()) };
+        }
     }
 }
 
@@ -543,7 +612,11 @@ mod tests {
                     let met = COPIES[id as usize].load(Relaxed) - before;
                     assert_eq!(met, u64::from(set), "{of}");
                     assert_eq!(flags[id as usize], if set { flag } else { 1 }, "{of}");
-                    assert!(!WRITING[id as usize].load(Relaxed), "{of}: still locked");
+                    assert_eq!(
+                        WRITING[id as usize].load(Relaxed),
+                        FREE,
+                        "{of}: still locked"
+                    );
                     let others = (0..62).filter(|&i| i != id as usize);
                     assert!(others.into_iter().all(|i| flags[i] == !flag), "{of}");
                 }
@@ -650,16 +723,113 @@ mod tests {
     fn serial_nobody_waits_for_ever() {
         // Its counts are not the race's above.
         let _one = title_of(0, 0, 0);
-        let lock = AtomicBool::new(false);
+        let lock = AtomicU8::new(FREE);
         let holder = Held::take(&lock, PATIENCE).unwrap();
         let gave_up = GAVE_UP.load(Relaxed);
         let since = Instant::now();
         assert!(Held::take(&lock, Duration::from_millis(5)).is_none());
         assert!(since.elapsed() >= Duration::from_millis(5));
         assert_eq!(GAVE_UP.load(Relaxed) - gave_up, 1);
-        assert!(lock.load(Relaxed));
+        assert_ne!(lock.load(Relaxed), FREE);
         drop(holder);
         assert!(Held::take(&lock, PATIENCE).is_some());
-        assert!(!lock.load(Relaxed));
+        assert_eq!(lock.load(Relaxed), FREE);
+    }
+
+    /// Whoever sleeps on the lock is woken when it is let go, however many they
+    /// are: long before its patience ends, and one at a time.
+    #[test]
+    fn serial_all_that_sleep_on_the_lock_get_it() {
+        const THREADS: usize = 6;
+        const ROUNDS: usize = 40;
+        let _one = title_of(0, 0, 0);
+        let gave_up = GAVE_UP.load(Relaxed);
+        let lock = AtomicU8::new(FREE);
+        let inside = AtomicU64::new(0);
+        let total = AtomicU64::new(0);
+        let patience = Duration::from_secs(20);
+        let since = Instant::now();
+        for _ in 0..ROUNDS {
+            let holder = Held::take(&lock, patience).unwrap();
+            std::thread::scope(|s| {
+                for _ in 0..THREADS {
+                    s.spawn(|| {
+                        let _held = Held::take(&lock, patience).unwrap();
+                        assert_eq!(inside.fetch_add(1, SeqCst), 0, "two at once");
+                        std::thread::yield_now();
+                        total.fetch_add(1, SeqCst);
+                        inside.fetch_sub(1, SeqCst);
+                    });
+                }
+                // Until some of them sleep.
+                std::thread::sleep(Duration::from_millis(2));
+                drop(holder);
+            });
+            assert_eq!(lock.load(Relaxed), FREE);
+        }
+        assert_eq!(total.load(SeqCst), (THREADS * ROUNDS) as u64);
+        assert_eq!(GAVE_UP.load(Relaxed), gave_up);
+        assert!(since.elapsed() < patience, "a wake was lost");
+    }
+
+    /// Prints how long a thread waits for a holder that takes 1.3 ms, each
+    /// way; asserts nothing about time.
+    #[test]
+    #[ignore = "a bench: run it by name"]
+    fn serial_bench_the_wait_for_a_holder() {
+        let _one = title_of(0, 0, 0);
+        for way in ["polled", "woken"] {
+            for waiters in [1, 5] {
+                let lock = AtomicU8::new(FREE);
+                let mut late: Vec<f64> = Vec::new();
+                for _ in 0..300 {
+                    let holder = Held::take(&lock, PATIENCE).unwrap();
+                    let start = std::sync::Barrier::new(waiters + 1);
+                    let freed = AtomicU64::new(0);
+                    let zero = Instant::now();
+                    std::thread::scope(|s| {
+                        let all: Vec<_> = (0..waiters)
+                            .map(|_| {
+                                s.spawn(|| {
+                                    start.wait();
+                                    let since = Instant::now();
+                                    let held = if way == "woken" {
+                                        Held::sleep_until_free(&lock, since, PATIENCE)
+                                    } else {
+                                        let free = || {
+                                            let was =
+                                                lock.compare_exchange(FREE, HELD, SeqCst, Relaxed);
+                                            was.is_ok()
+                                        };
+                                        Held::poll_until_free(free, since, PATIENCE)
+                                            .then(|| Held(&lock))
+                                    };
+                                    let got = zero.elapsed().as_nanos() as u64;
+                                    drop(held.unwrap());
+                                    got.saturating_sub(freed.load(SeqCst)) as f64 / 1000.0
+                                })
+                            })
+                            .collect();
+                        start.wait();
+                        // Past the 1 ms that a poller yields.
+                        let hold = Instant::now();
+                        while hold.elapsed() < Duration::from_micros(1300) {
+                            std::hint::spin_loop();
+                        }
+                        freed.store(zero.elapsed().as_nanos() as u64, SeqCst);
+                        drop(holder);
+                        late.extend(all.into_iter().map(|t| t.join().unwrap()));
+                    });
+                }
+                late.sort_unstable_by(f64::total_cmp);
+                let at = |q: usize| late[late.len() * q / 100];
+                eprintln!(
+                    "{way}, {waiters} waiting: {:.0} us after it is let go (p90 {:.0}, p99 {:.0})",
+                    at(50),
+                    at(90),
+                    at(99)
+                );
+            }
+        }
     }
 }

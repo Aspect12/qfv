@@ -70,6 +70,8 @@ pub(crate) struct StageFacts {
     pub(crate) plain_views: bool,
     /// Its user data with the constants that lie together joined.
     pub(super) runs: Box<[WordRun]>,
+    /// The stage's [`StagePlan`], if it has one.
+    pub(super) plan: Option<&'static StagePlan>,
 }
 
 impl StageFacts {
@@ -107,6 +109,7 @@ impl StageFacts {
             views: Box::new([]),
             plain_views: false,
             runs: word_runs(&host.user_data),
+            plan: None,
         };
         facts.views = view_slots(host)
             .into_iter()
@@ -124,6 +127,7 @@ impl StageFacts {
         facts.plain_views = view_slots(host)
             .iter()
             .all(|(_, slots)| slots.iter().all(|&s| s < HOST_SLOTS || s == SLOT_STRIDES));
+        facts.plan = StagePlan::of(host, &facts);
         facts
     }
 

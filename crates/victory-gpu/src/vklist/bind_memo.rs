@@ -132,6 +132,9 @@ impl Unknown {
 /// slots set since ([`bind_memo_on`]).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) struct BindMemo {
+    /// Root slots set since [`Self::fold`], which are to be added to `dirty` and
+    /// to each of `since`. (Each root call added its slot to all seven.)
+    pub(super) fresh: u64,
     /// Root slots set since the last complete bind ([`root_bit`]).
     pub(super) dirty: u64,
     /// That bind's (pipeline, heaps generation); `None`: there is none to
@@ -252,13 +255,71 @@ impl StageKeep {
     }
 }
 
+/// [`StageKeep::translated`] of a keep whose `shader` is a [`StagePlan`]'s
+/// address (no translation lies there).
+const OF_PLAN: usize = 1;
+
 impl BindMemo {
+    /// [`Self::stage_keeps`] of a stage with a plan: whichever shader the plan's
+    /// arguments were given for.
+    #[inline]
+    pub(super) fn stage_keeps_plan(&self, stage: Stage, plan: &StagePlan, heaps: u64) -> bool {
+        let s = stage as usize;
+        let at = (std::ptr::from_ref(plan) as usize, OF_PLAN);
+        self.keep.get(s).is_some_and(|k| {
+            (k.shader, k.translated) == at
+                && k.heaps == heaps
+                && k.mask & (self.since[s] | self.fresh) == 0
+        })
+    }
+
+    /// [`Self::stage_done`] of a stage with a plan (`kept`: it missed nothing).
+    #[inline]
+    pub(super) fn stage_done_plan(
+        &mut self,
+        stage: Stage,
+        plan: &StagePlan,
+        heaps: u64,
+        kept: bool,
+    ) {
+        self.fold();
+        let s = stage as usize;
+        let Some(k) = self.keep.get_mut(s) else {
+            return;
+        };
+        // (The layout is the plan's: not looked at.)
+        k.shader = if kept {
+            std::ptr::from_ref(plan) as usize
+        } else {
+            0
+        };
+        k.translated = OF_PLAN;
+        k.heaps = heaps;
+        k.mask = plan.roots;
+        self.since[s] = 0;
+    }
+
     /// Root slot `slot` was set to something else.
+    #[inline]
     pub(crate) fn set(&mut self, slot: u32) {
-        let bit = root_bit(slot as usize);
-        self.dirty |= bit;
-        for s in &mut self.since {
-            *s |= bit;
+        self.fresh |= root_bit(slot as usize);
+    }
+
+    /// Root slots set since the last complete bind.
+    #[cfg(test)]
+    pub(super) fn dirty(&self) -> u64 {
+        self.dirty | self.fresh
+    }
+
+    /// The slots set are in `dirty` and `since`: before one of these is emptied.
+    #[inline]
+    fn fold(&mut self) {
+        let fresh = std::mem::take(&mut self.fresh);
+        if fresh != 0 {
+            self.dirty |= fresh;
+            for s in &mut self.since {
+                *s |= fresh;
+            }
         }
     }
 
@@ -285,7 +346,7 @@ impl BindMemo {
     ) -> Option<u64> {
         let s = stage as usize;
         let k = self.keep.get(s)?;
-        (k.mask & self.since[s] == 0 && k.same(ids, layout, heaps)).then_some(k.mask)
+        (k.mask & (self.since[s] | self.fresh) == 0 && k.same(ids, layout, heaps)).then_some(k.mask)
     }
 
     /// H23: `stage` was just given its arguments in full from `shader` and
@@ -311,6 +372,7 @@ impl BindMemo {
         heaps: u64,
         mask: Option<u64>,
     ) {
+        self.fold();
         let s = stage as usize;
         if s >= KEEP_STAGES {
             return;
@@ -334,6 +396,7 @@ impl BindMemo {
     /// (`on`: [`bind_memo_on`] and no per-call tags wanted). Nothing builds
     /// on this memo again until [`Self::done`].
     pub(crate) fn start(&mut self, on: bool, pipeline: usize, heaps: u64, stages: usize) -> bool {
+        self.fold();
         let partial = on && stages <= MEMO_STAGES && self.base == Some((pipeline, heaps));
         self.base = None;
         partial
@@ -365,12 +428,17 @@ impl BindMemo {
 
     /// Whether stage `i` of a partial bind keeps what it was given.
     pub(crate) fn keeps(&self, partial: bool, i: usize) -> bool {
-        partial && i < MEMO_STAGES && self.stages[i].is_some_and(|m| m & self.dirty == 0)
+        partial
+            && i < MEMO_STAGES
+            && self.stages[i].is_some_and(|m| m & (self.dirty | self.fresh) == 0)
     }
 
     /// Whether a partial bind keeps the table UAVs claimed and pooled.
     pub(crate) fn keeps_uavs(&self, partial: bool) -> bool {
-        partial && self.uavs.is_some_and(|m| m & self.dirty == 0)
+        partial
+            && self
+                .uavs
+                .is_some_and(|m| m & (self.dirty | self.fresh) == 0)
     }
 
     /// The stage masks so far (a partial bind keeps those of kept stages).
@@ -391,6 +459,7 @@ impl BindMemo {
         stages: [Option<u64>; MEMO_STAGES],
         uavs: Option<u64>,
     ) {
+        self.fold();
         self.dirty = 0;
         self.base = Some((pipeline, heaps));
         self.stages = stages;

@@ -83,10 +83,41 @@ impl DrawFacts {
 /// ([`Side::targets_gen`]), whether as rectangles, and it.
 type Drawn = (u64, bool, Pipeline);
 
+/// The stages whose plan an entry holds: as many as a drawn pipeline has here
+/// (vertex, geometry and pixel, or amplification, mesh and pixel).
+const PLANNED: usize = 3;
+
+/// Per stage of a pipeline, in its order, the Vulkan stage and its plan.
+type Plans = [Option<(Stage, &'static StagePlan)>; PLANNED];
+
+/// (What each draw reads lies together, ahead of the pipeline.)
+#[repr(C)]
 struct Entry {
     pipeline: usize,
     facts: DrawFacts,
+    plans: Plans,
     drawn: Option<Drawn>,
+}
+
+/// The plans of `this`'s stages, whose shaders are at `shader`.
+fn plans_of(this: This, shader: &[u8; MEMO_STAGES]) -> Plans {
+    let mut plans = [None; PLANNED];
+    let Some(vk) = crate::pipeline::vk_of(this) else {
+        return plans;
+    };
+    // (The late tables' log reads the translation at every bind.)
+    if !stage_plan_on() || late_tables_on() {
+        return plans;
+    }
+    let shaders = crate::pipeline::shaders_of(this);
+    for ((to, p), &at) in plans.iter_mut().zip(vk.stages()).zip(shader) {
+        let facts = shaders.get(usize::from(at)).and_then(|s| s.vk_facts());
+        *to = facts.and_then(|f| f.plan).map(|plan| (p.stage, plan));
+        if cfg!(any(test, debug_assertions)) {
+            assert!(to.is_none_or(|(_, plan)| plan.is_of(&p.root)));
+        }
+    }
+    plans
 }
 
 /// A recording's [`DrawFacts`] by pipeline: the entries in the order they came,
@@ -152,11 +183,22 @@ impl FactsCache {
             }
             p = (p + 1) % PLACES;
         }
-        self.keep(pipeline, DrawFacts::of(pipeline as This)?)
+        let this = pipeline as This;
+        let facts = DrawFacts::of(this)?;
+        self.keep(pipeline, facts, plans_of(this, &facts.shader))
+    }
+
+    /// The plan of stage `i` of `pipeline`, which [`FactsCache::get`] was just
+    /// asked for.
+    #[inline]
+    pub(super) fn plan(&self, pipeline: usize, i: usize) -> Option<(Stage, &'static StagePlan)> {
+        let e = self.entries.get(self.at)?;
+        debug_assert_eq!(e.pipeline, pipeline);
+        *e.plans.get(i).filter(|_| e.pipeline == pipeline)?
     }
 
     #[inline(never)]
-    fn keep(&mut self, pipeline: usize, facts: DrawFacts) -> Option<DrawFacts> {
+    fn keep(&mut self, pipeline: usize, facts: DrawFacts, plans: Plans) -> Option<DrawFacts> {
         if self.entries.len() == MOST {
             self.clear();
         }
@@ -170,6 +212,7 @@ impl FactsCache {
         self.entries.push(Entry {
             pipeline,
             facts,
+            plans,
             drawn: None,
         });
         Some(facts)
@@ -235,7 +278,7 @@ mod tests {
         let at = |n: usize| 0x7ff0_0000 + n * 0x180;
         for round in 0..3 {
             for n in 0..MOST {
-                c.keep(at(n), facts(n + round));
+                c.keep(at(n), facts(n + round), [None; PLANNED]);
             }
             for n in (0..MOST).rev().chain(0..MOST) {
                 assert_eq!(c.get(at(n)), Some(facts(n + round)));
@@ -243,7 +286,7 @@ mod tests {
                 assert!(c.drawn(at(n) + 1, 1, false).is_none());
             }
             if round == 1 {
-                c.keep(at(MOST), facts(7));
+                c.keep(at(MOST), facts(7), [None; PLANNED]);
                 assert_eq!(c.entries.len(), 1);
                 assert_eq!(c.get(at(MOST)), Some(facts(7)));
             }
