@@ -388,14 +388,16 @@ fn vk_gpu_shared_pipelines_draw_what_baked_ones_do() {
             unsafe { dev.device.destroy_pipeline(p.pipeline, None) };
         }
         // Mesh programs among vertex ones, whose topology and restart must
-        // outlast them. (The picture is the baked vertex programs': baked mesh
-        // pipelines are not right with the switch off, `fixed::states`.)
-        let mesh = keys.iter().map(|k| mesh_of(dev, &pools[1], k));
-        if let Some(mesh) = mesh.collect::<Option<Vec<_>>>() {
-            assert_eq!(handles(&mesh), 1);
-            let [baked, shared] = &pipes;
-            let mixed = [baked.repeat(2), [mesh, shared.clone()].concat()];
-            same_picture((&w, dev), &depth, &mixed, 90);
+        // outlast them, with the switch on and off. (The picture is the baked
+        // vertex programs'. A baked mesh pipeline that declared a dynamic
+        // topology lost its bias, `fixed::states`.)
+        for (on, p) in pools.iter().enumerate() {
+            let mesh = keys.iter().map(|k| mesh_of(dev, p, k));
+            if let Some(mesh) = mesh.collect::<Option<Vec<_>>>() {
+                assert_eq!(handles(&mesh), on);
+                let mixed = [pipes[0].repeat(2), [mesh, pipes[on].clone()].concat()];
+                same_picture((&w, dev), &depth, &mixed, 90);
+            }
         }
         for p in pools {
             p.destroy(dev);
