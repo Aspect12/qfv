@@ -30,7 +30,16 @@ struct OverlaySlot {
     card: Vec<u8>,
     /// The overlay version `card` holds (`held` for `buf`).
     card_held: Option<u32>,
+    /// The bytes of `card` that `pq` was last converted from, and how it was
+    /// (`None`: it holds nothing yet): only the rows that differ are converted
+    /// and written again (`hdr::overlay_fast`).
+    shown: Vec<u8>,
+    shown_as: Option<ShownAs>,
 }
+
+/// How a slot's `pq` was made: the box's pitch, width and height, the
+/// swapchain's format, and paper white (its bits).
+type ShownAs = (usize, usize, usize, vk::Format, u32);
 
 impl OverlaySlot {
     /// No flip holds the slot's buffers (the ring's handles are the only
@@ -142,6 +151,8 @@ pub(super) fn vk_overlay_for(b: &Backend, extent: vk::Extent2D) -> Option<FlipOv
         pq: None,
         card: Vec::new(),
         card_held: None,
+        shown: Vec::new(),
+        shown_as: None,
     };
     let slot = match v.ring.iter().position(OverlaySlot::free) {
         Some(i) => {
@@ -174,15 +185,33 @@ pub(super) fn vk_overlay_for(b: &Backend, extent: vk::Extent2D) -> Option<FlipOv
         crate::stats_draw::Overlay::count(&crate::stats::SOURCE, &frame, text_ns);
         if s.pq.as_ref().is_none_or(|p| p.size() < need) {
             s.pq = Some(b.overlay_buffer(need).ok()?);
+            s.shown_as = None;
         }
         let conv = pq_converter(&mut v.pq, b, format)?;
-        if v.scratch.len() < size {
-            v.scratch.resize(size, 0);
-        }
         let (pitch, w, h) = (placed.pitch, placed.width as usize, placed.height as usize);
-        conv.convert(&s.card[..size], &mut v.scratch[..size], pitch, w, h);
         let pq = s.pq.as_ref()?;
-        pq.with_bytes(|to| to[..size].copy_from_slice(&v.scratch[..size]))?;
+        if victory_vk::hdr::overlay_fast() {
+            // (Taken: a write that fails leaves nothing to rely on.)
+            let how = (pitch, w, h, format, conv.paper_nits().to_bits());
+            let all = s.shown_as.take() != Some(how) || s.shown.len() != size;
+            s.shown.resize(size, 0);
+            pq.with_bytes(|to| {
+                conv.convert_changed(
+                    &s.card[..size],
+                    &mut s.shown,
+                    all,
+                    (pitch, w, h),
+                    |at, texels| to[at..at + texels.len()].copy_from_slice(texels),
+                );
+            })?;
+            s.shown_as = Some(how);
+        } else {
+            if v.scratch.len() < size {
+                v.scratch.resize(size, 0);
+            }
+            conv.convert(&s.card[..size], &mut v.scratch[..size], pitch, w, h);
+            pq.with_bytes(|to| to[..size].copy_from_slice(&v.scratch[..size]))?;
+        }
         (pq.clone(), format)
     } else {
         let held = v.ring[slot].held;
