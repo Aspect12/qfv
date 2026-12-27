@@ -252,13 +252,13 @@ fn add_index(cur: i16, bits: u8, refv: i16, ref_bits: u8) -> i16 {
 
 /// Little-endian bit writer for one 128-bit block.
 #[derive(Default)]
-struct Bits {
-    v: u128,
+pub(super) struct Bits {
+    pub(super) v: u128,
     at: u32,
 }
 
 impl Bits {
-    fn put(&mut self, value: u64, n: u32) {
+    pub(super) fn put(&mut self, value: u64, n: u32) {
         if n > 0 && self.at < 128 {
             self.v |= (u128::from(value) & ((1u128 << n) - 1)) << self.at;
         }
