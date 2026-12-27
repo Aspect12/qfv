@@ -102,12 +102,11 @@ pub fn environment(s: &Settings, cores: usize) -> Vec<(String, String)> {
     let (w, h) = s.display_size();
     set(&mut env, "VICTORY_DISPLAY_MODE", format!("{w}x{h}"));
     // The title's own output size (`VICTORY_DISPLAY_MODE` changes nothing
-    // there): the sizes it has a display mode for, and wide ones (21:9,
-    // 32:9, ...: the loader's ultrawide patches; `VICTORY_ULTRAWIDE=0` in the
-    // extra settings turns those off).
-    if let Some((w, h)) = s.output_size() {
-        set(&mut env, "VICTORY_OUTPUT", format!("{w}x{h}"));
-    }
+    // there), always: without it the title takes the one it saved last. A
+    // size it has no display mode for is the loader's ultrawide patches'
+    // (`VICTORY_ULTRAWIDE=0` in the extra settings turns those off).
+    let (w, h) = s.output_size();
+    set(&mut env, "VICTORY_OUTPUT", format!("{w}x{h}"));
     if s.dlss {
         // DLSS does the upscaling at its mode's scale: the title's own
         // upscaler and the render scale are ignored by the engine then.
@@ -127,7 +126,7 @@ pub fn environment(s: &Settings, cores: usize) -> Vec<(String, String)> {
         // default, renders black.
         set(&mut env, "VICTORY_UPSCALER", s.upscaler.env());
         // Left unset at the title's own 2/3.
-        if s.render_scale_pct != DEFAULT_RENDER_SCALE_PCT {
+        if s.render_scale_pct() != DEFAULT_RENDER_SCALE_PCT {
             set(
                 &mut env,
                 "VICTORY_RENDER_SCALE",
@@ -736,6 +735,7 @@ mod tests {
             dlss_preset: DlssPreset::K,
             dlss_rr: true,
             render_scale_pct: 80,
+            resolution: Resolution::R1440,
             ..Settings::default()
         };
         let env = environment(&s, 12);
@@ -989,7 +989,7 @@ mod tests {
         let env = environment(&s, 12);
         assert_eq!(get(&env, "VICTORY_OUTPUT"), Some("3440x1440"));
         assert_eq!(get(&env, "VICTORY_DISPLAY_MODE"), Some("3440x1440"));
-        // A 16:9 size it has no mode for (1600x900): the display mode only.
+        // So is a 16:9 size it has no mode for (1600x900).
         let s = Settings {
             resolution: Resolution::Custom,
             custom_width: 1600,
@@ -997,8 +997,18 @@ mod tests {
             ..Settings::default()
         };
         let env = environment(&s, 12);
-        assert_eq!(get(&env, "VICTORY_OUTPUT"), None);
+        assert_eq!(get(&env, "VICTORY_OUTPUT"), Some("1600x900"));
         assert_eq!(get(&env, "VICTORY_DISPLAY_MODE"), Some("1600x900"));
+        // One the loader does not take: one it does, never none.
+        let s = Settings {
+            resolution: Resolution::Custom,
+            custom_width: 800,
+            custom_height: 600,
+            ..Settings::default()
+        };
+        let env = environment(&s, 12);
+        assert_eq!(get(&env, "VICTORY_OUTPUT"), Some("1280x720"));
+        assert_eq!(get(&env, "VICTORY_DISPLAY_MODE"), Some("800x600"));
         // The kill switch is the user's to set in the extra settings.
         let s = Settings {
             resolution: Resolution::Custom,
@@ -1041,6 +1051,7 @@ mod tests {
             GraphicsPreset::SeriesS,
             GraphicsPreset::Medium,
             GraphicsPreset::SeriesX,
+            GraphicsPreset::Ultra,
         ] {
             let mut s = Settings::default();
             p.apply(&mut s);
@@ -1050,8 +1061,18 @@ mod tests {
                 "{p:?}"
             );
         }
-        let mut s = Settings::default();
-        GraphicsPreset::Ultra.apply(&mut s);
+        // Native 4K without DLSS stops the title: kept at its own 2/3.
+        let mut s = Settings {
+            render_scale_pct: 100,
+            ..Settings::default()
+        };
+        assert_eq!(get(&environment(&s, 12), "VICTORY_RENDER_SCALE"), None);
+        s.resolution = Resolution::W5120x1440;
+        assert_eq!(
+            get(&environment(&s, 12), "VICTORY_RENDER_SCALE"),
+            Some("0.50")
+        );
+        s.resolution = Resolution::R1440;
         assert_eq!(
             get(&environment(&s, 12), "VICTORY_RENDER_SCALE"),
             Some("1.00")

@@ -1112,10 +1112,9 @@ impl Backend {
             f.stale |= f.sc.fill_spare(&self.dev);
         }
         let dst_extent = f.sc.extent;
-        // A picture that is not 16:9 (a wide output) keeps its shape in a
-        // window of another one, black bars round it (`VICTORY_FIT_BARS`);
-        // a 16:9 one fills the window as it always did.
-        let fit = if crate::device::present::bars_wanted(src.extent) {
+        // The picture keeps its shape in a window of another one, black bars
+        // round it (`VICTORY_FIT_BARS=0`: stretched).
+        let fit = if crate::device::present::bars_wanted() {
             crate::device::present::fit_rect(src.extent, dst_extent)
         } else {
             None
@@ -1150,7 +1149,7 @@ impl Backend {
         // Wave B: a PQ scene's lay-over (`HDR_FS`): the interface plane
         // composited in linear light on an HDR10 swapchain, or the whole
         // picture tone-mapped on an SDR one. An SDR scene: as before.
-        let picture = fit.unwrap_or([0, 0, dst_extent.width as i32, dst_extent.height as i32]);
+        let picture = crate::device::present::picture_rect(fit, dst_extent);
         let hdr_out = pq.then_some(if f.sc.hdr10 {
             crate::device::composite::HdrOut::Pq
         } else {

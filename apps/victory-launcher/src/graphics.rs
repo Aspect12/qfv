@@ -253,7 +253,9 @@ impl GraphicsPreset {
             GraphicsPreset::SeriesX => {
                 "Xbox Series X profile: 4K output (1440p internal) with full ray tracing."
             }
-            GraphicsPreset::Ultra => "Native 4K output with all detail settings at maximum.",
+            GraphicsPreset::Ultra => {
+                "4K output (1440p internal) with all detail settings at maximum."
+            }
             GraphicsPreset::Custom => "Modified from the presets above. Choose a preset to reset.",
         }
     }
@@ -382,7 +384,8 @@ impl GraphicsPreset {
             GraphicsPreset::Ultra => Values {
                 console: Console::SeriesX,
                 resolution: Resolution::R2160,
-                render_scale_pct: 100,
+                // The most the title's memory takes at this output.
+                render_scale_pct: 67,
                 ray_tracing: true,
                 upscaler: Upscaler::Title,
                 graphics: Graphics {
@@ -429,7 +432,7 @@ impl GraphicsPreset {
         };
         v.resolution.size() == Some(s.display_size())
             && s.console == v.console
-            && s.render_scale_pct == v.render_scale_pct
+            && s.render_scale_pct() == v.render_scale_pct
             && s.ray_tracing == v.ray_tracing
             && s.upscaler == v.upscaler
             && s.graphics.same_as(&v.graphics)
@@ -492,7 +495,7 @@ mod tests {
             |s| s.graphics.manual_mip_bias = -0.25,
             |s| s.graphics.water_reflection_res = WaterReflectionRes::R1024,
             |s| s.graphics.decoration_resolution_shift = 1,
-            |s| s.render_scale_pct = 80,
+            |s| s.render_scale_pct = 50,
             |s| s.upscaler = Upscaler::FidelityFx,
             |s| s.ray_tracing = false,
             |s| s.resolution = Resolution::R1440,
@@ -618,8 +621,15 @@ mod tests {
     fn ultra_values() {
         let s = applied(GraphicsPreset::Ultra);
         assert_eq!(s.display_size(), (3840, 2160));
-        assert_eq!(s.render_scale_pct, 100);
-        assert_eq!(s.internal_size(), (3840, 2160), "native 4K");
+        assert_eq!(s.render_scale_pct, 67);
+        assert_eq!(s.internal_size(), (2560, 1440), "what its memory takes");
+        // Saved by a launcher that had it at 100: the same preset.
+        let old = Settings {
+            render_scale_pct: 100,
+            ..s.clone()
+        };
+        assert_eq!(GraphicsPreset::detect(&old), GraphicsPreset::Ultra);
+        assert_eq!(old.internal_size(), (2560, 1440));
         let g = s.graphics;
         assert!(g.rt_lod_light_shadows && g.shadow_long_shadows);
         assert_eq!(g.ssro_sample_count, 4);

@@ -1,40 +1,88 @@
-# Ultrawide (21:9, 32:9, other wide shapes)
+# Output sizes: ultrawide, below 4K, Series S above 1080p
 
-Wide output is Hor+: the title draws more of the world sideways, the HUD keeps
-its 4K vertical scale and sits in the output's shape. 16:9 outputs
-(1920x1080, 2560x1440, 3840x2160 ...) take none of these paths and behave as
-before.
+The title is laid out for two outputs: 3840x2160 on Series X and 1920x1080 on
+Series S. At any other size QFV changes the title's code in memory as it is
+loaded, so that the picture, the interface and the memory fit. At those two
+sizes, and at the title's own 16:9 sizes on Series S, the picture and the
+interface are the title's own code.
 
-Credit: the patch set (aspect snap, mode slot, UI root, pause-map and cursor
-transform) follows mothercore's `ultrawide.rs` (GPL-3.0-or-later, read
-2026-12-16). Stock bytes at each site are stored as BLAKE3 hashes only
-(`crates/victory-loader/src/ultrawide.rs`); each group is written all-or-nothing
-and only when every site still matches.
+- **Wide outputs** (21:9, 32:9, 16:10, ...) are Hor+: the vertical field of
+  view stays and the sides show more. The HUD keeps its 4K proportions.
+- **Below 4K on Series X** the interface is laid out for 4K and scaled to the
+  output. Without this it is 1.5 times too large at 2560x1440 and twice too
+  large at 1920x1080.
+- **Series S above 1080p** gets the memory it needs. Without it the title stops
+  while it starts, at `title+0x56a2afd`.
 
-## Turning it on
+## Choosing a size
 
-| Setting | Effect |
-|---|---|
-| `VICTORY_OUTPUT=3440x1440` | A wide size (aspect 1.25..4.0, not 16:9, even, 1280..7680 x 720..4320) turns the patches on. The launcher sets this for a custom wide display size. |
-| `VICTORY_ULTRAWIDE=0` | Kill switch: wide sizes are refused as before. |
-| `VICTORY_ULTRAWIDE_UI=0` | Skip the UI root patch (HUD keeps the stock layout). |
-| `VICTORY_ULTRAWIDE_CURSOR=0` | Skip the pause-map cursor patch. |
-| `VICTORY_FIT_BARS=1` / `0` | Vulkan flip: always / never draw black bars. Default: bars only when the source is not 16:9, so a 16:9 source takes the old stretch path with no extra commands. |
+In the launcher: **Display > Output resolution**. "Match monitor" takes the main
+monitor's size. From the command line: `VICTORY_OUTPUT=3440x1440`. Both sides
+must be even, 1280 to 7680 by 720 to 4320, with a shape between 5:4 and 4:1.
 
-## What it changes
+Without `VICTORY_OUTPUT` (or a `settings.ini` with a `resolution`) the output is
+the console's own size. The size the title saved in its `settings.xml` is never
+used: it may be from the other console.
 
-- The title's scene memory is laid out for 2560x1440, so the scene is capped
-  there (`scene_cap`); the upscaler (own scale, FFX, or DLSS) fills the output.
-  DLSS Quality needs `ffx_mode >= 2` with the scale as a literal when the cap
-  lowers it (`dlss_scale`).
-- The aspect snap that forces 16:9 is skipped so the true aspect reaches the
-  camera.
-- The UI root gets (w * 2160 / h, 2160).
-- The pause-map target and cursor are brought to the same stage.
-- Vulkan flip: if the presented image and the swapchain differ in shape, the
-  picture is kept in shape inside black bars instead of being stretched.
+The switches are in [switches.md](switches.md).
 
-## Not verified
+## Render scale without DLSS
 
-Written without a game or GPU run. Check at 3440x1440 (DLSS Quality and TAAU),
-5120x1440, the pause-map cursor, and a 16:9 regression run.
+The title has memory for a scene of 2560x1440 at most. A larger one stops it at
+`title+0x2219650`. The launcher's render scale ends where that limit does: 67%
+at 4K, 74% at 3440x1440, 50% at 5120x1440. DLSS quality modes render below it.
+At a size the title has no mode for, the loader keeps every scale inside it.
+
+## What is changed
+
+Offsets are for the 1.0.2.1 executable. Every place is compared with the bytes
+expected there first, and a group of places is written all or not at all.
+Another build of the title is left alone, and the log says so.
+
+| Group | Places | Applied at |
+|---|---|---|
+| Output arena (`output_memory.rs`) | `+0x247ad45`, `+0x247af25` | every size |
+| Render target heap, alias pool (`output_memory.rs`) | `+0x6186268`, `+0x61862b8`, `+0x1d488ac` and the pool's page table | Series S above 1080p, either console above 4K |
+| Display modes | the table at `+0x615c0c0` | sizes the title has no mode for |
+| Interface: layout size, composite, pause map and its cursor, pause submenus | `+0x1de410a`, `+0x4fa3227`, `+0x5eb2614` and 26 more | Series X except at 4K, Series S at other shapes than 16:9 |
+| Cameras: aspect, five camera calls, field-of-view divisor | `+0x5e13216`, `+0x4163225`, `+0x4163240` and 6 more | shapes other than 16:9 |
+| Button prompts | `+0x12a5002` | shapes other than 16:9 |
+| Loading art | `+0x13cc090`, `+0x13cc16f` | shapes other than 16:9 |
+| Safe zone floor | `+0x6c591e4`, `+0x2398522`, `+0x22c2b57` | wider than 16:9 |
+
+The arena holds every copy of the back buffer, and on Series S of the
+interface's plane: `copies * (surface(output) + surface(plane))`, rounded up to
+2 MB, where `surface(w, h)` is `ceil(w/128) * ceil(h/128) * 64 KiB`. There are
+two copies, or three with `VICTORY_TITLE_FRAMES`. `output_memory.rs` is the only
+code that writes the arena's size. If it cannot, the title keeps two copies.
+
+On Series S the title's own FidelityFX works at 1920x1080 only, so the title's
+own upscaler is used at any other size.
+
+## Black bars
+
+If the picture and the window differ in shape, the picture keeps its shape and
+the rest is black. The interface plane and generated frames go in the same
+rectangle. `VICTORY_FIT_BARS=0` stretches the picture to the window.
+
+## Known limits
+
+- On outputs wider than 16:9 some title cards and the intro cutscene are
+  stretched, as in VI-Ultrawide.
+- On a wide output the loading art is shown whole, with black at its sides.
+
+## Tested
+
+On an RTX 5070 Ti: Series S at 3440x1440 (it starts, and the scene is right; its
+interface plane is not in a frame capture and was not looked at), Series X at
+3440x1440 (scene, HUD, pause menu, loading art) and Series X at 2560x1440 (the
+same and the pause map). Not run on the card: 32:9, outputs above 4K, and black
+bars on a monitor of another shape.
+
+## Sources
+
+- [VI-Ultrawide](https://github.com/outcome/VI-Ultrawide) `9f5c60f` (MIT): the
+  interface, camera, prompt, loading-art and safe-zone patches, and the pool
+  sizes. Its licence is in `crates/victory-loader/src/ultrawide/ui.rs`.
+- [tequila](https://github.com/recompdev/tequila) `207a096` (GPL-3.0-or-later):
+  the output arena's sum.

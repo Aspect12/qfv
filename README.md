@@ -118,7 +118,8 @@ To customize keys, mouse buttons, the scroll wheel, or look sensitivity, copy [`
 | :--- | :--- |
 | **[Building from Source, CLI & Diagnostics](docs/building-and-cli.md)** | Compiling from source, CLI commands, default paths, input switches, diagnostics builds, and hot-reloading the shader translator. |
 | **[NVIDIA DLSS Setup](docs/dlss.md)** | Enabling DLSS Super Resolution, Ray Reconstruction, Frame Generation, and Streamline SDK notes. |
-| **[Ultrawide Support](docs/ultrawide.md)** | Supporting `21:9` and `32:9` aspect ratios, along with configuration switches. |
+| **[Output Sizes & Ultrawide](docs/ultrawide.md)** | `21:9` and `32:9` outputs, Series X below 4K, and Series S above 1080p. |
+| **[Display Switches](docs/switches.md)** | Environment variables for the output size, black bars, and the ultrawide patches. |
 | **[Asset Policy](docs/asset-policy.md)** | Rules for what may and may not be stored in this repository. |
 | **[Credits & Attributions](CREDITS.md)** | The base project, community forks, libraries, and tools used here. |
 
@@ -126,4 +127,4 @@ To customize keys, mouse buttons, the scroll wheel, or look sensitivity, copy [`
 
 ## License
 
-Licensed under **GPL-3.0-or-later**. See [LICENSE](LICENSE). The license does not cover the constant tables for the BCPack format noted in [docs/asset-policy.md](docs/asset-policy.md). Full attributions for the base project, forks, and third-party libraries are listed in [CREDITS.md](CREDITS.md).
+Licensed under **GPL-3.0-or-later**. See [LICENSE](LICENSE). The license does not cover the constant tables for the BCPack format noted in [docs/asset-policy.md](docs/asset-policy.md). Full attributions for the base project, forks, and third-party libraries are listed in [CREDITS.md](CREDITS.md). The support for other output sizes ([docs/ultrawide.md](docs/ultrawide.md)) is ported from [VI-Ultrawide](https://github.com/outcome/VI-Ultrawide) `9f5c60f` (MIT), with the output memory sizing from [tequila](https://github.com/recompdev/tequila) `207a096` (GPL-3.0-or-later).

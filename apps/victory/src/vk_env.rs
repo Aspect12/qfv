@@ -209,10 +209,11 @@ pub fn compat(get: Get, series_s_flag: bool) -> Vec<(&'static str, String, &'sta
         _ => series_s_flag,
     };
 
-    // The output size: `VICTORY_RESOLUTION` when it is one of the title's.
+    // The output size: `VICTORY_RESOLUTION` when it is one we take.
     if unset("VICTORY_OUTPUT")
         && let Some(spec) = value(get, "VICTORY_RESOLUTION")
-        && let Some((w, h)) = parse_output(&spec)
+        && let Some((w, h)) =
+            parse_output(&spec).or_else(|| victory_loader::ultrawide::parse(&spec))
     {
         out.push(("VICTORY_OUTPUT", format!("{w}x{h}"), "VICTORY_RESOLUTION"));
     }
@@ -439,10 +440,13 @@ mod tests {
         }
         let asked = asks(&[("VICTORY_RESOLUTION", " 1920X1080 ")], false);
         assert_eq!(has(&asked, "VICTORY_OUTPUT").as_deref(), Some("1920x1080"));
-        // A size the title has no mode for is not passed on.
+        // Nor does a size have to be one of the title's modes ...
+        let asked = asks(&[("VICTORY_RESOLUTION", "3440x1440")], true);
+        assert_eq!(has(&asked, "VICTORY_OUTPUT").as_deref(), Some("3440x1440"));
+        // ... but one the loader does not take is not passed on.
         assert_eq!(
             has(
-                &asks(&[("VICTORY_RESOLUTION", "1600x900")], true),
+                &asks(&[("VICTORY_RESOLUTION", "640x480")], true),
                 "VICTORY_OUTPUT"
             ),
             None

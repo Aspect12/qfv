@@ -36,6 +36,9 @@ pub mod live_settings;
 #[cfg_attr(not(windows), allow(dead_code))]
 pub mod mapdata_guard;
 pub mod mips_tex_hooks;
+/// The title's fixed-size memory that the output size decides.
+#[cfg_attr(not(windows), allow(dead_code))]
+pub mod output_memory;
 pub mod prepare;
 pub mod resolution;
 pub mod resolve;
@@ -58,6 +61,7 @@ mod thunks;
 pub mod title_hooks;
 #[cfg(windows)]
 mod tls;
+#[cfg_attr(not(windows), allow(dead_code))]
 pub mod ultrawide;
 #[cfg(windows)]
 mod windows;

@@ -32,9 +32,16 @@ hashes in those comments identify the exact revisions.
   (`VICTORY_VK_GUARD_REST_US`, `victory-mem/src/guard`), NaN scrubbing
   (`victory-shader/src/emit/lower/nan_scrub.rs`), pure-waterfall collapse
   (`collapse.rs`), lifecycle shutdown helpers (`lifecycle.rs`), the linear
-  gain-ramped `chad.dll` audio DSP convolution (`victory-hle/src/modules/dsp`),
-  and the ultrawide patch set (aspect snap, mode slot, UI root, pause-map cursor;
-  `victory-loader/src/ultrawide.rs`, from its `ultrawide.rs`, GPL-3.0-or-later).
+  gain-ramped `chad.dll` audio DSP convolution (`victory-hle/src/modules/dsp`).
+- **[VI-Ultrawide](https://github.com/outcome/VI-Ultrawide)** by PicaroDL and its
+  contributors (MIT, commit `9f5c60f`): the interface, camera, button prompt,
+  loading-art and safe-zone patches for other output sizes
+  (`victory-loader/src/ultrawide/ui.rs`, which holds its licence), and the
+  render target heap and alias pool sizes (`victory-loader/src/output_memory.rs`).
+- **[tequila](https://github.com/recompdev/tequila)** (GPL-3.0-or-later): the
+  output arena's size, `backbuffer_budget_for` of commit `207a096`
+  (`victory-loader/src/output_memory.rs`). What else was ported from it is named
+  in the source files, with the commits.
 - **[XCL](https://github.com/ivall/xcl)** by ivall and its contributors
   (GPL-3.0): the decoder and handler that emulate console-only CPU
   instructions (`victory-loader/src/console_insn*.rs`), ported from its

@@ -21,9 +21,7 @@
 //!   (+0x204/+0x208), then the title's own else-path (screen size set,
 //!   +0xd8c3a0 if the height changed). Everything that reads the settings
 //!   after it (the device parameters +0x1e0fb30, the render size +0x7b4e10)
-//!   sees the same size. The back buffers' pool (64 MB on Series X) is
-//!   checked to be used up but for 2 MB (+0x247af25, an `int3`); for another
-//!   size that check is jumped over.
+//!   sees the same size. The memory for it is [`crate::output_memory`]'s.
 //! - **Render scale.** The upscaler the title picks (+0x7e93f0: 6, its own,
 //!   except on Series S with a flag, 7, AMD FidelityFX) gives the render
 //!   size from the output size (+0x7e92f0 → the upscaler's +0x50 method):
@@ -68,18 +66,75 @@ pub const MODES: [(u32, u32); 5] = [
     (3840, 2160),
 ];
 
-/// `VICTORY_OUTPUT=<w>x<h>`: one of [`MODES`], or a size of another shape
-/// (21:9, 32:9, 16:10, ... [`crate::ultrawide`]). `None` if unset or neither
-/// (said why).
-pub fn asked_output() -> Option<(u32, u32)> {
-    let spec = std::env::var("VICTORY_OUTPUT").ok()?;
-    let size = parse_output(&spec).or_else(|| crate::ultrawide::parse(&spec));
-    if size.is_none() {
+/// This run's output size, once [`decide_output`] has settled it.
+static OUTPUT_SIZE: std::sync::OnceLock<(u32, u32)> = std::sync::OnceLock::new();
+
+/// This run's output size: `None` before [`decide_output`].
+pub fn output() -> Option<(u32, u32)> {
+    OUTPUT_SIZE.get().copied()
+}
+
+/// The size each console's title is laid out for.
+pub fn console_output(series_s: bool) -> (u32, u32) {
+    if series_s { (1920, 1080) } else { (3840, 2160) }
+}
+
+/// Settles this run's output size, and says which it is and why:
+/// `VICTORY_OUTPUT` (one of [`MODES`], or any size [`crate::ultrawide::parse`]
+/// takes), else `ini` (a `settings.ini`'s), else [`console_output`]. The
+/// title's own saved size never decides: it is whatever the last run had,
+/// perhaps of the other console or a size only our patches make work, and
+/// neither console starts at another size than its own without them.
+pub fn decide_output(series_s: bool, ini: Option<(u32, u32)>) -> (u32, u32) {
+    let asked = std::env::var("VICTORY_OUTPUT").ok();
+    let (size, from) = pick_output(asked.as_deref(), ini, series_s);
+    if from == Picked::Refused {
         eprintln!(
-            "VIctory: VICTORY_OUTPUT={spec}: expected one of the title's modes: 1920x1080, 2560x1440, 1280x720, 1664x936, 3840x2160, or a wide size such as 3440x1440 or 5120x1440 (even width and height, 1280..=7680 by 720..=4320; VICTORY_ULTRAWIDE=0 turns wide sizes off)"
+            "VIctory: VICTORY_OUTPUT={}: expected a size such as 1920x1080, 2560x1440, 3840x2160, 3440x1440 or 5120x1440 (even width and height, 1280..=7680 by 720..=4320, no shape past 5:4 or 4:1; with VICTORY_ULTRAWIDE=0 only 1280x720, 1664x936, 1920x1080, 2560x1440 and 3840x2160)",
+            asked.unwrap_or_default()
         );
     }
+    let size = *OUTPUT_SIZE.get_or_init(|| size);
+    println!("output         {}x{} ({})", size.0, size.1, from.words());
     size
+}
+
+/// Where the output size came from.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Picked {
+    Asked,
+    Ini,
+    Console,
+    /// The console's, `VICTORY_OUTPUT` being no size we take.
+    Refused,
+}
+
+impl Picked {
+    fn words(self) -> &'static str {
+        match self {
+            Picked::Asked => "VICTORY_OUTPUT",
+            Picked::Ini => "settings.ini",
+            Picked::Console => "the console's own",
+            Picked::Refused => "the console's own, VICTORY_OUTPUT was not taken",
+        }
+    }
+}
+
+fn pick_output(
+    asked: Option<&str>,
+    ini: Option<(u32, u32)>,
+    series_s: bool,
+) -> ((u32, u32), Picked) {
+    match asked.filter(|v| !v.trim().is_empty()) {
+        Some(spec) => match parse_output(spec).or_else(|| crate::ultrawide::parse(spec)) {
+            Some(size) => (size, Picked::Asked),
+            None => (console_output(series_s), Picked::Refused),
+        },
+        None => match ini {
+            Some(size) => (size, Picked::Ini),
+            None => (console_output(series_s), Picked::Console),
+        },
+    }
 }
 
 pub fn parse_output(spec: &str) -> Option<(u32, u32)> {
@@ -186,24 +241,6 @@ pub const OUTPUT: Site = Site {
         0xe8, 0x38, 0x8e, 0xb4, 0xfe, // call +0xd8c3a0
     ],
 };
-
-/// +0x247ad10, after the back buffers are made in their pool (64 MB on
-/// Series X, 82 MB on Series S, from +0x247ad45): `int3` unless less than
-/// 2 MB of the pool is left over. Sized for 3840x2160; at 1920x1080 49 MB
-/// are left (run res-1 stopped here). With another output size the check
-/// becomes a jump over the `int3`; the pool stays as large.
-pub const POOL_CHECK: Site = Site {
-    at: 0x247af25,
-    what: "back buffer pool's left-over check",
-    bytes: &[0x48, 0x3d, 0xff, 0xff, 0x1f, 0x00, 0x76, 0x01, 0xcc], // cmp rax, 1FFFFFh ; jbe +1 ; int3
-};
-
-/// What goes at [`POOL_CHECK`]: `jmp +1` in place of `jbe +1`.
-pub fn pool_check_code() -> Vec<u8> {
-    let mut c = POOL_CHECK.bytes[..8].to_vec();
-    c[6] = 0xeb;
-    c
-}
 
 /// The title's own upscaler, its method +0x28f1e70: `mov dword [rcx+90h],
 /// 2/3` (the scale +0x7e9440 renders at).
@@ -413,24 +450,29 @@ pub(crate) unsafe fn poke(at: usize, code: &[u8]) -> Patched {
     Patched::Done
 }
 
-/// Applies what the switches ask for; a line each in the log and on
-/// standard output.
+/// Whether the title's FidelityFX can run at `output`: on Series S it has
+/// tables for 1920x1080 only, and divides by zero at +0x28f03e8 at any other
+/// size (DLSS answers for it there, see `victory_gpu::streamline`).
+fn fidelityfx_runs(series_s: bool, output: Option<(u32, u32)>) -> bool {
+    !series_s || output.is_none_or(|o| o == (1920, 1080))
+}
+
+/// Applies this run's output size ([`output`]) and what the switches ask for;
+/// a line each in the log and on standard output.
+///
+/// With `dlss` (DLSS on, [`apply_dlss`] sets the renderer and scale) only
+/// the output size is applied: `VICTORY_RENDER_SCALE`, `VICTORY_FFX_SCALE`
+/// and `VICTORY_UPSCALER` are said to be ignored.
 ///
 /// # Safety
 /// The image of `size` bytes at `base` stays mapped and no thread runs its
 /// code yet.
-/// With `dlss` (DLSS on, [`apply_dlss`] sets the renderer and scale) only
-/// the output size is applied: `VICTORY_RENDER_SCALE`, `VICTORY_FFX_SCALE`
-/// and `VICTORY_UPSCALER` are said to be ignored.
 #[cfg(windows)]
-pub unsafe fn apply_asked(base: usize, size: usize, dlss: bool) {
+pub unsafe fn apply_asked(base: usize, size: usize, dlss: bool, series_s: bool) {
     let mut asked: Vec<(&Site, Vec<u8>, String)> = Vec::new();
-    let output = asked_output();
+    let output = output();
     if let Some((w, h)) = output {
         asked.push((&OUTPUT, output_code(w, h), format!("{w}x{h}")));
-        if (w, h) != (3840, 2160) {
-            asked.push((&POOL_CHECK, pool_check_code(), format!("{w}x{h}")));
-        }
     }
     // A wide output (not one of the title's modes): its scene is kept inside
     // the 2560x1440 the title's memory is laid out for ([`crate::ultrawide`]).
@@ -450,7 +492,15 @@ pub unsafe fn apply_asked(base: usize, size: usize, dlss: bool) {
             }
         }
     } else {
-        let upscaler = asked_upscaler();
+        let mut upscaler = asked_upscaler();
+        if upscaler != Some(6) && !fidelityfx_runs(series_s, output) {
+            if upscaler.is_some() {
+                eprintln!(
+                    "VIctory: VICTORY_UPSCALER: FidelityFX on Series S only runs at 1920x1080; the title's own upscaler is used"
+                );
+            }
+            upscaler = Some(6);
+        }
         let mut own = asked_render_scale();
         let mut ffx = asked_ffx_scale();
         if let Some(size) = wide {
@@ -622,6 +672,46 @@ mod tests {
     }
 
     #[test]
+    fn a_run_always_has_an_output_size() {
+        let pick = |asked, ini, s| pick_output(asked, ini, s);
+        // Asked for: one of the title's modes, or any size we take.
+        for (spec, size) in [
+            ("2560x1440", (2560, 1440)),
+            ("3440x1440", (3440, 1440)),
+            ("1600x900", (1600, 900)),
+        ] {
+            for s in [false, true] {
+                assert_eq!(pick(Some(spec), None, s), (size, Picked::Asked));
+                assert_eq!(
+                    pick(Some(spec), Some((1920, 1080)), s),
+                    (size, Picked::Asked)
+                );
+            }
+        }
+        // Not asked for: the settings.ini's, then the console's own, never
+        // what the title saved last.
+        for blank in [None, Some(""), Some("  ")] {
+            assert_eq!(
+                pick(blank, Some((2560, 1440)), false),
+                ((2560, 1440), Picked::Ini)
+            );
+            assert_eq!(pick(blank, None, false), ((3840, 2160), Picked::Console));
+            assert_eq!(pick(blank, None, true), ((1920, 1080), Picked::Console));
+        }
+        for bad in ["1080p", "3441x1440", "640x480"] {
+            assert_eq!(pick(Some(bad), None, true), ((1920, 1080), Picked::Refused));
+        }
+    }
+
+    #[test]
+    fn fidelityfx_is_left_out_where_series_s_cannot_run_it() {
+        assert!(fidelityfx_runs(true, Some((1920, 1080))));
+        assert!(!fidelityfx_runs(true, Some((2560, 1440))));
+        assert!(!fidelityfx_runs(true, Some((3440, 1440))));
+        assert!(fidelityfx_runs(false, Some((3440, 1440))));
+    }
+
+    #[test]
     fn upscaler_names_parse() {
         for (spec, kind) in [
             ("6", Some(6)),
@@ -726,10 +816,6 @@ mod tests {
             || (0x36..0x3a).contains(&i)
             || (0x64..0x68).contains(&i)));
         assert_eq!(picker_code(7), [0xb8, 7, 0, 0, 0, 0xc3]);
-        assert_eq!(
-            pool_check_code(),
-            [0x48, 0x3d, 0xff, 0xff, 0x1f, 0x00, 0xeb, 0x01]
-        );
     }
 
     #[cfg(windows)]

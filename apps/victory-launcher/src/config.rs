@@ -47,15 +47,27 @@ pub enum Resolution {
     R1080,
     R1440,
     R2160,
+    /// 21:9 and 32:9.
+    W2560x1080,
+    W3440x1440,
+    W3840x1600,
+    W5120x1440,
+    /// The main monitor's own size ([`crate::monitor`]).
+    Monitor,
     Custom,
 }
 
 impl Resolution {
-    pub const ALL: [Resolution; 5] = [
+    pub const ALL: [Resolution; 10] = [
+        Resolution::Monitor,
         Resolution::R720,
         Resolution::R1080,
         Resolution::R1440,
         Resolution::R2160,
+        Resolution::W2560x1080,
+        Resolution::W3440x1440,
+        Resolution::W3840x1600,
+        Resolution::W5120x1440,
         Resolution::Custom,
     ];
     pub fn size(self) -> Option<(u32, u32)> {
@@ -64,13 +76,19 @@ impl Resolution {
             Resolution::R1080 => Some((1920, 1080)),
             Resolution::R1440 => Some((2560, 1440)),
             Resolution::R2160 => Some((3840, 2160)),
+            Resolution::W2560x1080 => Some((2560, 1080)),
+            Resolution::W3440x1440 => Some((3440, 1440)),
+            Resolution::W3840x1600 => Some((3840, 1600)),
+            Resolution::W5120x1440 => Some((5120, 1440)),
+            Resolution::Monitor => crate::monitor::size(),
             Resolution::Custom => None,
         }
     }
     pub fn label(self) -> String {
-        match self.size() {
-            Some((w, h)) => format!("{w} x {h}"),
-            None => "Custom".into(),
+        match (self, self.size()) {
+            (Resolution::Monitor, _) => "Match monitor".into(),
+            (_, Some((w, h))) => format!("{w} x {h}"),
+            (_, None) => "Custom".into(),
         }
     }
 }
@@ -80,7 +98,7 @@ pub const WIDTHS: std::ops::RangeInclusive<u32> = 640..=7680;
 pub const HEIGHTS: std::ops::RangeInclusive<u32> = 360..=4320;
 
 /// The output sizes the title has a display mode for (`victory-loader`'s
-/// `resolution::MODES`): the only ones `VICTORY_OUTPUT` accepts.
+/// `resolution::MODES`), smallest first.
 pub const OUTPUT_MODES: [(u32, u32); 5] = [
     (1280, 720),
     (1664, 936),
@@ -89,17 +107,20 @@ pub const OUTPUT_MODES: [(u32, u32); 5] = [
     (3840, 2160),
 ];
 
-/// The wide sizes `VICTORY_OUTPUT` accepts besides [`OUTPUT_MODES`]
-/// (`victory-loader`'s `ultrawide::parse_size`, the same rules): a shape that
-/// is not 16:9 (within 0.02) and between 5:4 and 4:1, both sizes even,
-/// 1280..=7680 by 720..=4320.
-pub fn is_wide_output(w: u32, h: u32) -> bool {
-    if !(1280..=7680).contains(&w) || !(720..=4320).contains(&h) || w % 2 != 0 || h % 2 != 0 {
-        return false;
-    }
-    let aspect = f64::from(w) / f64::from(h);
-    (1.25..=4.0).contains(&aspect) && (aspect - 16.0 / 9.0).abs() > 0.02
+/// The sizes `VICTORY_OUTPUT` accepts (`victory-loader`'s
+/// `ultrawide::parse_size`, the same rules; [`OUTPUT_MODES`] are among them):
+/// a shape between 5:4 and 4:1, both sizes even, 1280..=7680 by 720..=4320.
+pub fn is_output(w: u32, h: u32) -> bool {
+    (1280..=7680).contains(&w)
+        && (720..=4320).contains(&h)
+        && w % 2 == 0
+        && h % 2 == 0
+        && (1.25..=4.0).contains(&(f64::from(w) / f64::from(h)))
 }
+
+/// The largest scene the title's memory takes; a larger one needs DLSS, which
+/// renders below it.
+pub const SCENE_MAX: (u32, u32) = (2560, 1440);
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
@@ -473,18 +494,49 @@ impl Settings {
         Some(self.display_size()).filter(|size| OUTPUT_MODES.contains(size))
     }
 
-    /// The size `VICTORY_OUTPUT` gets: [`Self::output_mode`], or a wide size
-    /// the loader takes ([`is_wide_output`]: 21:9, 32:9, any shape but 16:9).
-    pub fn output_size(&self) -> Option<(u32, u32)> {
-        self.output_mode()
-            .or_else(|| Some(self.display_size()).filter(|&(w, h)| is_wide_output(w, h)))
+    /// The size `VICTORY_OUTPUT` gets: the display size on even sides where
+    /// the loader takes it ([`is_output`]), else the largest of the title's
+    /// own that fits it, or the smallest. Never none: the title would then
+    /// start at whatever size it saved last.
+    pub fn output_size(&self) -> (u32, u32) {
+        let (w, h) = self.display_size();
+        let (w, h) = (w & !1, h & !1);
+        if is_output(w, h) {
+            return (w, h);
+        }
+        let fits = OUTPUT_MODES.iter().rev().find(|m| m.0 <= w && m.1 <= h);
+        *fits.unwrap_or(&OUTPUT_MODES[0])
     }
 
-    /// The render scale, kept in the title's range (67 per cent is 2/3).
+    /// The highest render scale the title's memory takes at this output
+    /// without DLSS (its scene inside [`SCENE_MAX`]), within
+    /// [`RENDER_SCALE_PCT`]; 67 is 2/3, which fits at 3840 x 2160.
+    pub fn render_scale_pct_max(&self) -> u32 {
+        let (w, h) = self.output_size();
+        if self.dlss {
+            return *RENDER_SCALE_PCT.end();
+        }
+        let fit = (f64::from(SCENE_MAX.0) / f64::from(w))
+            .min(f64::from(SCENE_MAX.1) / f64::from(h))
+            .min(1.0);
+        let pct = (fit * 100.0 + 1e-9).floor() as u32;
+        let pct = if fit + 1e-9 >= 2.0 / 3.0 {
+            pct.max(DEFAULT_RENDER_SCALE_PCT)
+        } else {
+            pct
+        };
+        pct.clamp(*RENDER_SCALE_PCT.start(), *RENDER_SCALE_PCT.end())
+    }
+
+    /// The render scale in per cent, kept in what the title takes here.
+    pub fn render_scale_pct(&self) -> u32 {
+        self.render_scale_pct
+            .clamp(*RENDER_SCALE_PCT.start(), self.render_scale_pct_max())
+    }
+
+    /// The render scale (67 per cent is 2/3).
     pub fn render_scale(&self) -> f64 {
-        let pct = self
-            .render_scale_pct
-            .clamp(*RENDER_SCALE_PCT.start(), *RENDER_SCALE_PCT.end());
+        let pct = self.render_scale_pct();
         if pct == DEFAULT_RENDER_SCALE_PCT {
             2.0 / 3.0
         } else {
@@ -932,10 +984,11 @@ mod tests {
         // Out of range: kept in it.
         let s = Settings {
             render_scale_pct: 300,
+            resolution: Resolution::R1440,
             ..Settings::default()
         };
         assert_eq!(s.render_scale(), 1.0);
-        // A custom size the title has no mode for has no VICTORY_OUTPUT.
+        // A custom size the title has no mode for.
         let s = Settings {
             resolution: Resolution::Custom,
             custom_width: 3440,
@@ -943,8 +996,8 @@ mod tests {
             ..Settings::default()
         };
         assert_eq!(s.output_mode(), None);
-        // ... but a wide one is `VICTORY_OUTPUT`'s (the loader's ultrawide).
-        assert_eq!(s.output_size(), Some((3440, 1440)));
+        // ... is `VICTORY_OUTPUT`'s all the same (the loader's ultrawide).
+        assert_eq!(s.output_size(), (3440, 1440));
         let s = Settings {
             resolution: Resolution::Custom,
             custom_width: 1664,
@@ -952,11 +1005,73 @@ mod tests {
             ..Settings::default()
         };
         assert_eq!(s.output_mode(), Some((1664, 936)));
-        assert_eq!(s.output_size(), Some((1664, 936)));
+        assert_eq!(s.output_size(), (1664, 936));
+    }
+
+    /// Whatever the display size, `VICTORY_OUTPUT` gets one the loader takes.
+    #[test]
+    fn every_display_size_has_an_output() {
+        let output = |w, h| {
+            Settings {
+                resolution: Resolution::Custom,
+                custom_width: w,
+                custom_height: h,
+                ..Settings::default()
+            }
+            .output_size()
+        };
+        assert_eq!(output(1600, 900), (1600, 900));
+        assert_eq!(output(3441, 1441), (3440, 1440));
+        // Not taken: the largest of the title's own that fits, or 720p.
+        assert_eq!(output(1080, 1920), (1280, 720));
+        assert_eq!(output(1440, 2560), (1280, 720));
+        assert_eq!(output(2160, 3840), (1920, 1080));
+        assert_eq!(output(640, 360), (1280, 720));
+        for w in (640..=7680).step_by(130) {
+            for h in (360..=4320).step_by(77) {
+                let (ow, oh) = output(w, h);
+                assert!(is_output(ow, oh), "{w}x{h}: {ow}x{oh}");
+            }
+        }
+        for r in Resolution::ALL {
+            let s = Settings {
+                resolution: r,
+                ..Settings::default()
+            };
+            let (w, h) = s.output_size();
+            assert!(is_output(w, h), "{r:?}");
+        }
+    }
+
+    /// Without DLSS no slider position gives a scene the title has no memory
+    /// for; with it the slider does nothing and is left alone.
+    #[test]
+    fn the_render_scale_stops_where_the_titles_memory_does() {
+        for (r, max) in [
+            (Resolution::R1080, 100),
+            (Resolution::R1440, 100),
+            (Resolution::R2160, 67),
+            (Resolution::W2560x1080, 100),
+            (Resolution::W3440x1440, 74),
+            (Resolution::W3840x1600, 67),
+            (Resolution::W5120x1440, 50),
+        ] {
+            let mut s = Settings {
+                resolution: r,
+                render_scale_pct: 100,
+                ..Settings::default()
+            };
+            assert_eq!(s.render_scale_pct_max(), max, "{r:?}");
+            assert_eq!(s.render_scale_pct(), max, "{r:?}");
+            let (w, h) = s.internal_size();
+            assert!(w <= SCENE_MAX.0 && h <= SCENE_MAX.1, "{r:?}: {w}x{h}");
+            s.dlss = true;
+            assert_eq!(s.render_scale_pct_max(), 100);
+        }
     }
 
     #[test]
-    fn wide_outputs_follow_the_loaders_rules() {
+    fn outputs_follow_the_loaders_rules() {
         for (w, h) in [
             (3440, 1440),
             (5120, 1440),
@@ -964,18 +1079,10 @@ mod tests {
             (3840, 1600),
             (5120, 2160),
             (2560, 1600),
-        ] {
-            assert!(is_wide_output(w, h), "{w}x{h}");
-        }
-        // 16:9 sizes are the loader's modes (or no output at all), never wide.
-        for (w, h) in [
-            (1920, 1080),
-            (2560, 1440),
-            (3840, 2160),
             (1600, 900),
             (2194, 1234),
         ] {
-            assert!(!is_wide_output(w, h), "{w}x{h}");
+            assert!(is_output(w, h), "{w}x{h}");
         }
         for (w, h) in [
             (3441, 1440),
@@ -985,10 +1092,9 @@ mod tests {
             (9000, 1440),
             (3440, 0),
         ] {
-            assert!(!is_wide_output(w, h), "{w}x{h}");
+            assert!(!is_output(w, h), "{w}x{h}");
         }
-        // No wide size is one of the title's modes.
-        assert!(OUTPUT_MODES.iter().all(|&(w, h)| !is_wide_output(w, h)));
+        assert!(OUTPUT_MODES.iter().all(|&(w, h)| is_output(w, h)));
     }
 
     #[test]
