@@ -153,6 +153,8 @@ Common switches:
 | `VICTORY_VK_SCRATCH_AHEAD=0` | Reset the submitter's command pools as they are taken, not ahead on the `vk-scratch` thread |
 | `VICTORY_MAP_CUTS=0` | Commit the pages of every new view of game memory, committed already or not |
 | `VICTORY_ALIAS_CUTS=0` | Commit a page of game memory again through QFV's own view of it, though the game's mapping has done it, and the other way round |
+| `VICTORY_DSTORAGE_LATE_PRIO=2` | Run the storage workers for reads that have waited too long at the level of the game's recording and job threads, as in v0.4.1, not one below (`1`, the default; `0`: normal). `VICTORY_BENCH_AB` flips between 1 (on) and 2 (off). The `dstorage: last` line has it (`late_prio=`) |
+| `VICTORY_HOOK_STREAM_LATE=1` | Give the game's streaming thread a processor in short bursts while it is late and starved (off by default). `VICTORY_HOOK_STREAM_LATE_MS` (80), `_PRIO` (1), `_BURST_MS` (12), `_COOLDOWN_MS` (24) and `_STARVE_PCT` (30) tune it, and `VICTORY_HOOK_STREAM_LATE_SMART=0` is v0.4.1's way: [title-hooks.md](title-hooks.md#streaming-textures-and-world-in-time) |
 | `VICTORY_DSTORAGE_CEILING=0` | Leave a storage worker at its own low priority while it holds the lock that the game's requests need |
 | `VICTORY_VK_SPARSE_COMPACT=0` | Do not move live pages out of thin blocks of the sparse pool when the card is nearly full |
 | `VICTORY_VK_MID_VRAM=0` | Give a 16 GB card the buffer sizes of a larger one (`VICTORY_VK_ALIAS_HDR_ZERO_CLEAR` then is off too) |
