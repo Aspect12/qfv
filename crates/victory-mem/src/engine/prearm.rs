@@ -152,6 +152,8 @@ impl Engine {
         let ends = arm_parts::cut(pages, p99::ARM_CHUNK_SHARED, most, |a, b| {
             arm_parts::follows(*a, *b)
         });
+        // One raise for all the parts, not one each.
+        let _up = crate::ceiling::raise_for_mem();
         for some in arm_parts::ranges(&ends) {
             self.prearm_some(protector.as_ref(), &pages[some], why);
         }
@@ -350,6 +352,21 @@ mod tests {
         assert_ne!(os.units(pg(3)), u16::MAX);
         let plan = e.begin_submission(2, &[]);
         assert!(plan.push.runs.iter().any(|r| r.page == pg(3)));
+    }
+
+    /// A long write is guarded in parts; a thread below the ceiling is raised
+    /// and put back once for all of them.
+    #[test]
+    fn prearm_raises_a_low_thread_once() {
+        crate::ceiling::tests::on_thread(true, || {
+            let n = 3 * p99::ARM_CHUNK as u32;
+            let e = Engine::new(Range::new(A, u64::from(n) * PAGE));
+            e.set_protector(Box::new(ByShadow(Arc::default())));
+            let pages: Vec<_> = (0..n).map(pg).collect();
+            crate::ceiling::raises_of_this_thread();
+            e.prearm(&pages, Early::Written);
+            assert_eq!(crate::ceiling::raises_of_this_thread(), 1);
+        });
     }
 
     #[test]

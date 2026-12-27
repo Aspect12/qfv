@@ -149,6 +149,13 @@ pub struct Resource {
     pub bind: u16,
 }
 
+impl Resource {
+    /// A texture's header, not a buffer's.
+    fn texture(&self) -> bool {
+        self.mem_flags & 0x1F80 == 0x980
+    }
+}
+
 /// A lock record as it is now.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Lock {
@@ -177,6 +184,38 @@ pub struct Events {
     /// A buffer's memory `(memory, cpu_kind)` is about to go back.
     pub parts_released: fn(usize, u8),
 }
+
+// Most calls of these functions say nothing about final memory. Told all the
+// same, each cost the title's streaming thread, which is below its job threads,
+// four system calls for the locks' ceiling (`victory_mem::ceiling`), and being
+// put back at its own priority often cost it the processor (run 2950). So what
+// the memory engine would pass over is left out here. These follow the first
+// lines of its `wcheap_created`, `wcheap_locked`, `wcheap_unlocking` and
+// `wcheap_released`.
+
+/// Whether a creation is told.
+fn tells_created(r: &Resource, allocates: bool) -> bool {
+    allocates && r.memory != 0 && r.len != 0 && !r.texture()
+}
+
+/// Whether a lock handed out is told: one that may write a buffer.
+fn tells_locked(l: &Lock) -> bool {
+    l.mode != READ && l.resource.is_some_and(|r| !r.texture() && r.memory != 0)
+}
+
+/// Whether a lock about to close is told: any of a texture (its Unmap asks how
+/// it was locked), and of a buffer those that may have written.
+fn tells_unlocking(l: &Lock) -> bool {
+    l.resource.is_some_and(|r| r.texture() || l.mode != READ)
+}
+
+/// Whether a release of buffer memory is told: of the write-combined heap's.
+fn tells_released(memory: usize, cpu_kind: u8) -> bool {
+    memory != 0 && cpu_kind <= 1
+}
+
+/// The mode of a lock that only reads.
+const READ: u8 = 1;
 
 static EVENTS: OnceLock<Events> = OnceLock::new();
 static WINDOW_GLOBALS: [AtomicUsize; 3] = [const { AtomicUsize::new(0) }; 3];
@@ -336,7 +375,9 @@ extern "system" fn create_hook(buf: usize, init: usize) -> u64 {
     {
         // SAFETY: the buffer the title passed, alive for this call.
         let res = unsafe { resource_at(buf as *const u8) };
-        (ev.created)(res, allocates, data);
+        if tells_created(&res, allocates) {
+            (ev.created)(res, allocates, data);
+        }
     }
     r
 }
@@ -351,7 +392,10 @@ extern "system" fn lock_hook(lock: *mut u8) -> u64 {
         && let Some(ev) = EVENTS.get()
     {
         // SAFETY: the lock the title passed, alive for this call.
-        (ev.locked)(unsafe { lock_at(lock) });
+        let lock = unsafe { lock_at(lock) };
+        if tells_locked(&lock) {
+            (ev.locked)(lock);
+        }
     }
     r
 }
@@ -364,7 +408,10 @@ extern "system" fn unlock_hook(lock: *mut u8) -> u64 {
         && let Some(ev) = EVENTS.get()
     {
         // SAFETY: the lock the title passed, alive for this call.
-        (ev.unlocking)(unsafe { lock_at(lock) });
+        let lock = unsafe { lock_at(lock) };
+        if tells_unlocking(&lock) {
+            (ev.unlocking)(lock);
+        }
     }
     original(lock)
 }
@@ -383,7 +430,9 @@ extern "system" fn parts_hook(parts: *const u8) -> u64 {
                 parts.add(0x10).read(),
             )
         };
-        (ev.parts_released)(memory, cpu_kind);
+        if tells_released(memory, cpu_kind) {
+            (ev.parts_released)(memory, cpu_kind);
+        }
     }
     original(parts)
 }
@@ -691,6 +740,44 @@ mod tests {
             WINDOW_A
         );
         assert_eq!((WINDOW_SIZE - WINDOW_A, WINDOW_B - WINDOW_A), (8, 0x10));
+    }
+
+    #[test]
+    fn only_what_the_engine_acts_on_is_told() {
+        let buf = Resource {
+            memory: 0x1000,
+            len: 0x100,
+            mem_flags: 4,
+            bind: 0,
+        };
+        let tex = Resource {
+            mem_flags: 0x984,
+            ..buf
+        };
+        let nowhere = Resource { memory: 0, ..buf };
+        assert!(tells_created(&buf, true) && !tells_created(&buf, false));
+        assert!(!tells_created(&nowhere, true) && !tells_created(&tex, true));
+        assert!(!tells_created(&Resource { len: 0, ..buf }, true));
+
+        let lock = |mode, resource| Lock {
+            mode,
+            resource,
+            ..Lock::default()
+        };
+        for mode in [0, 2, 3] {
+            assert!(tells_locked(&lock(mode, Some(buf))));
+            assert!(tells_unlocking(&lock(mode, Some(buf))));
+            assert!(!tells_locked(&lock(mode, Some(tex))));
+            // (Counted as a lock that was no buffer's.)
+            assert!(tells_unlocking(&lock(mode, Some(nowhere))));
+        }
+        assert!(!tells_locked(&lock(READ, Some(buf))) && !tells_unlocking(&lock(READ, Some(buf))));
+        // A texture's Unmap asks whether its lock was to read only.
+        assert!(tells_unlocking(&lock(READ, Some(tex))) && tells_unlocking(&lock(2, Some(tex))));
+        assert!(!tells_locked(&lock(2, None)) && !tells_unlocking(&lock(2, None)));
+
+        assert!(tells_released(0x1000, 0) && tells_released(0x1000, 1));
+        assert!(!tells_released(0x1000, 2) && !tells_released(0, 0));
     }
 
     #[test]

@@ -1280,10 +1280,7 @@ impl Inner {
     /// the OS change to `ops`.
     fn watch_guard(&mut self, page: PhysPage, mask: u16, ops: &mut Vec<GuardOp>) {
         let sub = self.sub;
-        let g = self
-            .pages
-            .entry(page)
-            .or_insert_with(|| PageGuard::new(sub));
+        let g = self.pages.get_or_insert_with(page, || PageGuard::new(sub));
         // W41-2: a watch knows whole card pages only: one the card claimed
         // some units of is made no-access whole first (the fetch arms it).
         if g.part != 0 {
@@ -1489,10 +1486,7 @@ impl Inner {
             ls.push(Link { watch: id, va });
         }
         let sub = self.sub;
-        let g = self
-            .pages
-            .entry(phys)
-            .or_insert_with(|| PageGuard::new(sub));
+        let g = self.pages.get_or_insert_with(phys, || PageGuard::new(sub));
         let mask = s.mask();
         g.watched |= mask;
         if g.protect == Protect::Open {
