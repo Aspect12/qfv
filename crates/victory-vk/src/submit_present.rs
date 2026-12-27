@@ -10,8 +10,9 @@
 //!   most `ahead` flips are announced and not yet returned from
 //!   `vkQueuePresentKHR` (unlike async submit's unbounded run-ahead, run
 //!   1581). `ahead` is 0 with `VICTORY_VK_PRESENT_WAIT_BEFORE_KHR=0` (the
-//!   old run-ahead of one), else what the swapchain's spare images allow
-//!   (`Swapchain::present_ahead`, 1 with 5 images). A flip is *announced*
+//!   old run-ahead of one) for a flip that has yet to acquire its image, else
+//!   what the swapchain's spare images allow (`Swapchain::present_ahead`: 1
+//!   with 5 images, 4 with 8). A flip is *announced*
 //!   when the submitter hands it on (into the `vk-qsub` FIFO, or here), so
 //!   one still in that FIFO counts; a flip the FIFO drops is *abandoned*.
 //! - **Wait before the driver (H26).** The thread waits for the flip's blit
@@ -21,6 +22,11 @@
 //!   (4K: 22 ms a flip, run of e9910beea). Acquire and present both need
 //!   the swapchain externally synchronised: both take the submitter's
 //!   `swapchain` leaf lock around the driver call only.
+//! - **Turns.** A flip that has to acquire needs the `swapchain` lock, which
+//!   the thread takes again for the next present as soon as one returns: behind
+//!   several that block, the flip would wait for them all. So where the
+//!   swapchain asks for it (`next::between`) the thread leaves the lock to a
+//!   flip that is due before it takes the next present ([`TURN`] at most).
 //! - **Drain.** Anything that touches the swapchain or idles the device
 //!   (`with_idle`, `with_queue`) takes `st` (no new pushes), drains here
 //!   (every pushed present issued and returned), then takes `gfx_queue`.
@@ -42,6 +48,10 @@ pub(crate) fn present_thread_on() -> bool {
     })
 }
 
+/// The longest the thread waits for a flip to take its turn: long enough for an
+/// acquire and the flip's own work, up to its hand-off.
+const TURN: Duration = Duration::from_millis(2);
+
 struct PqState<T> {
     items: VecDeque<T>,
     /// Items pushed, and items whose present returned (taken items included
@@ -51,6 +61,9 @@ struct PqState<T> {
     /// H26: flips announced ([`PresentQueue::announce`]) and not yet pushed
     /// or abandoned: still in the `vk-qsub` FIFO.
     announced: u64,
+    /// A flip is on its way through `Backend::present`, and may acquire once
+    /// at most so many are un-issued.
+    turn: Option<u64>,
     stop: bool,
     /// The worker has exited (stopped or panicked): nobody waits on it.
     dead: bool,
@@ -75,6 +88,7 @@ impl<T> PresentQueue<T> {
                 pushed: 0,
                 issued: 0,
                 announced: 0,
+                turn: None,
                 stop: false,
                 dead: false,
                 failed: None,
@@ -88,6 +102,7 @@ impl<T> PresentQueue<T> {
         let mut g = lock(&self.st);
         g.items.push_back(item);
         g.pushed += 1;
+        g.turn = None;
         let n = g.pushed;
         drop(g);
         self.cv.notify_all();
@@ -98,7 +113,13 @@ impl<T> PresentQueue<T> {
     /// un-issued from now on, until [`push_announced`](Self::push_announced)
     /// hands it over or [`abandon`](Self::abandon) drops it.
     pub(crate) fn announce(&self) {
-        lock(&self.st).announced += 1;
+        let mut g = lock(&self.st);
+        g.announced += 1;
+        let turn = g.turn.take();
+        drop(g);
+        if turn.is_some() {
+            self.cv.notify_all();
+        }
     }
 
     /// [`push`](Self::push) of a flip [`announce`](Self::announce)d earlier.
@@ -133,8 +154,15 @@ impl<T> PresentQueue<T> {
     /// waiting if the worker is gone, or after `limit` (then the caller just
     /// goes on).
     pub(crate) fn wait_ahead(&self, ahead: u64, limit: Duration) -> u64 {
+        self.wait_ahead_turn(ahead, limit, crate::device::present::next::between())
+    }
+
+    /// [`wait_ahead`](Self::wait_ahead); with `turn` the flip comes before the
+    /// next present, until it is announced.
+    pub(crate) fn wait_ahead_turn(&self, ahead: u64, limit: Duration, turn: bool) -> u64 {
         let t0 = Instant::now();
         let mut g = lock(&self.st);
+        g.turn = turn.then_some(ahead);
         while g.pushed - g.issued + g.announced > ahead && !g.dead {
             let left = limit.saturating_sub(t0.elapsed());
             if left.is_zero() {
@@ -174,9 +202,27 @@ impl<T> PresentQueue<T> {
         }
     }
 
-    /// The worker's next item (FIFO); `None` once stopped and empty.
+    /// The worker's next item (FIFO); `None` once stopped and empty. A flip
+    /// whose turn it is goes first.
     fn pop(&self) -> Option<T> {
         let mut g = lock(&self.st);
+        let due = |g: &mut PqState<T>| {
+            !g.stop
+                && !g.items.is_empty()
+                && g.turn
+                    .is_some_and(|ahead| g.pushed - g.issued + g.announced <= ahead)
+        };
+        if due(&mut g) {
+            let (left, timeout) = self
+                .cv
+                .wait_timeout_while(g, TURN, due)
+                .unwrap_or_else(|p| p.into_inner());
+            g = left;
+            if timeout.timed_out() {
+                // It was skipped, or is held behind the title's work.
+                g.turn = None;
+            }
+        }
         loop {
             if let Some(it) = g.items.pop_front() {
                 return Some(it);
@@ -457,6 +503,49 @@ mod tests {
         assert_eq!(q.unissued(), 0);
         assert!(q.wait_ahead(0, Duration::from_secs(5)) < 1_000_000_000);
         assert!(q.take_failed().is_some());
+    }
+
+    // A flip that has to take the lock the presents hold gets it after the
+    // present in hand, not after all that are queued; one that never comes
+    // holds them up for a moment only.
+    #[test]
+    fn serial_present_thread_leaves_the_lock_to_a_flip_whose_turn_it_is() {
+        for turn in [false, true] {
+            let q = Arc::new(PresentQueue::new());
+            let log = Arc::new(Mutex::new(Vec::new()));
+            let gfx = Arc::new(Mutex::new(()));
+            let w = spawn(&q, &log, &gfx, Duration::from_millis(30));
+            for n in 1..=3 {
+                q.push(n);
+            }
+            q.wait_ahead_turn(2, Duration::from_secs(5), turn);
+            // On its way to the acquire, with the thread ready to go on. (A
+            // sleep this short takes over a millisecond on Windows.)
+            let t0 = Instant::now();
+            while t0.elapsed() < Duration::from_micros(200) {
+                std::hint::spin_loop();
+            }
+            let seen = {
+                let _swapchain = gfx.lock().unwrap();
+                log.lock().unwrap().len()
+            };
+            if turn {
+                assert_eq!(seen, 1, "it waited for more than the present in hand");
+            }
+            q.push(4);
+            q.drain();
+            assert_eq!(*log.lock().unwrap(), [1, 2, 3, 4]);
+            // Its turn comes, but the flip does not.
+            q.push(5);
+            q.push(6);
+            q.wait_ahead_turn(1, Duration::from_secs(5), turn);
+            let t0 = Instant::now();
+            q.drain();
+            assert!(t0.elapsed() < Duration::from_millis(200));
+            assert_eq!(log.lock().unwrap().len(), 6);
+            q.stop();
+            w.join().unwrap();
+        }
     }
 
     // The hand-off wait is bounded: a present stuck in the driver past the
