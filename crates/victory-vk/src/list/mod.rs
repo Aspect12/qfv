@@ -42,8 +42,10 @@ pub mod clamp_pool;
 pub mod indirect;
 pub mod indirect_vis;
 mod lean;
+mod named;
 mod programs;
 pub mod rgb9e5;
+mod rooms;
 /// DLSS Ray Reconstruction's guides and the SR/RR bias mask (Wave C).
 pub mod rr_guides;
 pub mod rv_ring;
@@ -2842,14 +2844,14 @@ struct RvRec {
 }
 
 impl RvRec {
-    fn new() -> RvRec {
+    fn new(shadow: Vec<u8>) -> RvRec {
         RvRec {
             have: false,
             ring: 0,
             at: 0,
             valid: 0,
             content: [(0, 0); crate::shader::layout::ROOT_VIEW_BINDINGS as usize],
-            shadow: Vec::new(),
+            shadow,
         }
     }
 }
@@ -2863,7 +2865,7 @@ type VertexView = (vk::Buffer, u64, u64, u64);
 struct Shadow {
     // What the title set.
     pipeline: [Option<Pipeline>; 2],
-    args: [[StageArgs; 6]; 2],
+    args: rooms::ArgsTable,
     colors: Vec<ColorTarget>,
     depth: Option<DepthTarget>,
     viewports: Vec<vk::Viewport>,
@@ -2904,14 +2906,15 @@ struct Shadow {
 }
 
 impl Shadow {
-    fn new() -> Shadow {
+    fn new(rooms: &mut rooms::Rooms) -> Shadow {
+        use std::mem::take;
         Shadow {
             pipeline: [None; 2],
-            args: [[StageArgs::default(); 6]; 2],
-            colors: Vec::with_capacity(MAX_TARGETS),
+            args: take(&mut rooms.args),
+            colors: take(&mut rooms.colors),
             depth: None,
-            viewports: Vec::with_capacity(16),
-            scissors: Vec::with_capacity(16),
+            viewports: take(&mut rooms.viewports),
+            scissors: take(&mut rooms.scissors),
             topology: vk::PrimitiveTopology::TRIANGLE_LIST,
             blend: [1.0; 4],
             stencil_ref: 0,
@@ -3341,6 +3344,7 @@ pub struct Recorder {
     pass_dirty: bool,
     gpu_writes: Vec<victory_mem::Range>,
     named: Vec<victory_mem::Range>,
+    named_pages: named::NamedPages,
     named_weak: Vec<victory_mem::Range>,
     /// None of the switches that look at every name, write and call is on
     /// ([`lean::quiet`], asked once a recording).
@@ -3633,6 +3637,17 @@ impl Drop for Recorder {
             }
         }
         self.counts.add();
+        {
+            use std::mem::take;
+            rooms::give_back(rooms::Rooms {
+                args: take(&mut self.st.args),
+                named: take(&mut self.named_pages),
+                shadows: self.rv.each_mut().map(|r| take(&mut r.shadow)),
+                colors: take(&mut self.st.colors),
+                viewports: take(&mut self.st.viewports),
+                scissors: take(&mut self.st.scissors),
+            });
+        }
         // A list abandoned without `finish`: its arena is free again (its
         // buffers were never submitted; the pool's reset thread resets it).
         if let Some(mut a) = self.arena.take() {
@@ -3724,6 +3739,7 @@ impl Recorder {
             }
         };
         let limits = &dev.props.limits;
+        let mut rooms = rooms::take();
         static SEQ: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(1);
         // Boxed (WPR 1684: the ~14 KB recorder was memcpy'd at each list's
         // begin, close and discard); it stays at this address until dropped.
@@ -3756,14 +3772,15 @@ impl Recorder {
             pass_dirty: false,
             gpu_writes: Vec::new(),
             named: Vec::new(),
+            named_pages: std::mem::take(&mut rooms.named),
             named_weak: Vec::new(),
             named_unknown: Vec::new(),
             staged: Vec::new(),
             counters: ListCounters::default(),
-            rv: [RvRec::new(), RvRec::new()],
+            rv: std::mem::take(&mut rooms.shadows).map(RvRec::new),
             rv_clean: [false; 2],
             rv_limit: u64::from(limits.max_storage_buffer_range),
-            st: Shadow::new(),
+            st: Shadow::new(&mut rooms),
             max_fb: (limits.max_framebuffer_width, limits.max_framebuffer_height),
             precise_ok: dev.feats.core.features.occlusion_query_precise == vk::TRUE,
             pass_open: false,
@@ -3858,7 +3875,7 @@ impl Recorder {
     /// The frontend: the list names title range `r` (see the module notes).
     pub fn note_named(&mut self, r: victory_mem::Range) {
         crate::trace_hook::named(r.start, r.end.saturating_sub(r.start));
-        push_unless_last(&mut self.named, r);
+        self.named_pages.push(&mut self.named, r);
     }
 
     /// [`note_named`](Self::note_named), counting the pages per naming site
@@ -5210,7 +5227,7 @@ impl Recorder {
         if first >= end {
             return;
         }
-        let dst = &mut self.st.args[b][stage as usize].words[first..end];
+        let dst = &mut self.st.args.stage(b, stage as usize).words[first..end];
         let src = &words[..end - first];
         if dst != src {
             dst.copy_from_slice(src);
@@ -5231,7 +5248,7 @@ impl Recorder {
             (index as usize) < MAX_VIEWS,
             "root view past the push block"
         );
-        let args = &mut self.st.args[b][stage as usize];
+        let args = self.st.args.stage(b, stage as usize);
         let i = index as usize;
         if i >= MAX_VIEWS {
             return;
@@ -5276,7 +5293,7 @@ impl Recorder {
             (index as usize) < MAX_VIEWS,
             "root view past the push block"
         );
-        let args = &mut self.st.args[b][stage as usize];
+        let args = self.st.args.stage(b, stage as usize);
         let i = index as usize;
         if i >= MAX_VIEWS {
             return;

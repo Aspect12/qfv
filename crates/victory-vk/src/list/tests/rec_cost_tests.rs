@@ -162,6 +162,47 @@ fn vk_gpu_p99_bench_draw_and_dispatch() {
     w.end(dev);
 }
 
+/// Prints what a recording's begin and end cost with a call in it, by itself and
+/// for six threads at once; asserts nothing about time.
+#[test]
+fn vk_gpu_p99_bench_begin_and_end() {
+    let Some(k) = crate::testkit::Kit::for_test() else {
+        return;
+    };
+    let dev = &k.dev;
+    let w = world(dev, "begin-cost");
+    let count = counter_pipeline(&w);
+    eprintln!("a recorder: {} bytes", size_of::<Recorder>());
+    for threads in [1, 6] {
+        let one = || {
+            let (mut begin, mut end) = (Vec::new(), Vec::new());
+            for i in 0..600 {
+                let t = Instant::now();
+                let mut r = w.recorder(dev);
+                begin.push(t.elapsed().as_nanos() as f64);
+                r.set_pipeline(&count);
+                r.set_root_view(Bind::Compute, Stage::Compute, 0, 0x1000 + i * 256);
+                let t = Instant::now();
+                drop(r);
+                end.push(t.elapsed().as_nanos() as f64);
+                std::thread::sleep(Duration::from_micros(200));
+            }
+            [begin, end].map(|mut v| {
+                v.sort_unstable_by(f64::total_cmp);
+                v[v.len() / 2]
+            })
+        };
+        let all: Vec<[f64; 2]> = std::thread::scope(|s| {
+            let all: Vec<_> = (0..threads).map(|_| s.spawn(one)).collect();
+            all.into_iter().map(|t| t.join().unwrap()).collect()
+        });
+        let mean = |i: usize| all.iter().map(|t| t[i]).sum::<f64>() / threads as f64;
+        let (begin, end) = (mean(0), mean(1));
+        eprintln!("on {threads}: begin {begin:.0} ns, end {end:.0} ns (medians)");
+    }
+    w.end(dev);
+}
+
 /// What the driver takes for each command a draw or dispatch may need.
 /// Prints; asserts nothing about time.
 #[test]
