@@ -28,6 +28,13 @@
 //! that is not there (paged out, never touched, no access) is asked of
 //! `VirtualQuery` as before.
 //!
+//! A texture of up to 256 KiB is not asked about at all
+//! (`VICTORY_VK_TEX_SAFE_COPY`, on; `=0` off): run 2971 took 38 to 59 us a
+//! question, behind other threads' changes to the address space. Its bytes are
+//! copied into a buffer of ours, by a copy that ends at a page that is not there
+//! ([`victory_mem::safe_copy`]), and detiled from it ([`class_a_source`]). A copy
+//! cut short is asked about as before.
+//!
 //! Off, every check asks Windows.
 
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -124,6 +131,102 @@ fn resident(_address: u64, _len: u64) -> Option<bool> {
     None
 }
 
+/// The largest texture that is copied rather than asked about.
+const COPY_MOST: u64 = 256 << 10;
+
+/// `[textures copied, ns, copies that met a missing page]` since the last
+/// [`take_ways`].
+static COPIED: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+
+fn copy_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        victory_mem::safe_copy::works()
+            && std::env::var("VICTORY_VK_TEX_SAFE_COPY")
+                .map_or(true, |v| !matches!(v.trim(), "0" | "off"))
+    })
+}
+
+/// Where a class A texture's bytes are read from.
+pub(crate) enum Source {
+    /// They are not all committed: from nowhere.
+    None,
+    /// The title's memory: all committed.
+    Title,
+    /// All of them, copied.
+    Copy(Copied),
+}
+
+thread_local! {
+    static SPARE: std::cell::Cell<Vec<u8>> = const { std::cell::Cell::new(Vec::new()) };
+}
+
+/// A texture's bytes, in a buffer that the thread keeps.
+pub(crate) struct Copied {
+    buf: Vec<u8>,
+    len: usize,
+}
+
+impl Copied {
+    /// `None`: too large, or not all there.
+    fn of(address: u64, len: u64) -> Option<Copied> {
+        if len > COPY_MOST {
+            return None;
+        }
+        let t = std::time::Instant::now();
+        let mut c = Copied {
+            buf: SPARE.take(),
+            len: len as usize,
+        };
+        if c.buf.len() < c.len {
+            c.buf.resize(c.len, 0);
+        }
+        let whole = victory_mem::safe_copy::copy_from(address, &mut c.buf[..len as usize]);
+        COPIED[if whole { 0 } else { 2 }].fetch_add(1, Ordering::Relaxed);
+        COPIED[1].fetch_add(t.elapsed().as_nanos() as u64, Ordering::Relaxed);
+        whole.then_some(c)
+    }
+
+    pub(crate) fn bytes(&self) -> &[u8] {
+        &self.buf[..self.len]
+    }
+}
+
+impl Drop for Copied {
+    fn drop(&mut self) {
+        SPARE.set(std::mem::take(&mut self.buf));
+    }
+}
+
+/// Where to read a class A texture's `[address, address + len)` from, `read`
+/// being the ranges this call read in full so far ([`class_a_committed`]).
+/// `copy`: whether a copy will do (not for memory that is slow to read, which
+/// the caller copies in its own way).
+pub(crate) fn class_a_source(address: u64, len: u64, read: &[Range], copy: bool) -> Source {
+    source(copy && copy_on(), address, len, read)
+}
+
+fn source(copy: bool, address: u64, len: u64, read: &[Range]) -> Source {
+    // What is known is read in place, for nothing.
+    let known = || {
+        victory_mem::committed::enabled()
+            && (read_covers(address, len, read)
+                || victory_mem::committed::known_committed(address, len)
+                || victory_mem::committed::verified_committed(address, len))
+    };
+    if copy
+        && len != 0
+        && !known()
+        && let Some(c) = Copied::of(address, len)
+    {
+        return Source::Copy(c);
+    }
+    match class_a_committed(address, len, read) {
+        true => Source::Title,
+        false => Source::None,
+    }
+}
+
 /// Checks answered `[read whole, table, OS]` since the last [`take_ways`].
 static WAYS: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
 
@@ -136,6 +239,13 @@ pub(crate) fn take_ways() -> [u64; 3] {
             "vk commit checks of untracked memory: resident={n} ({:.2} ms) queried={others} ({:.2} ms)",
             ns as f64 / 1e6,
             others_ns as f64 / 1e6
+        );
+    }
+    let [n, ns, cut] = COPIED.each_ref().map(|a| a.swap(0, Ordering::Relaxed));
+    if n + cut != 0 {
+        tracing::info!(
+            "vk class A textures copied unasked: n={n} cut_short={cut} ({:.2} ms)",
+            ns as f64 / 1e6
         );
     }
     std::array::from_fn(|i| WAYS[i].swap(0, Ordering::Relaxed))
@@ -496,6 +606,54 @@ mod tests {
             assert_eq!(resident(base, (RESIDENT_MOST + 1) << 12), None);
             assert_ne!(VirtualFree(at, 0, RELEASE), 0);
             assert_eq!(resident(base, len), None, "released");
+        }
+    }
+
+    /// A texture in heap memory is copied; one that is known, too large or not
+    /// all there is not, and the last is not read at all.
+    #[test]
+    fn a_small_texture_is_copied_unless_a_page_is_missing() {
+        let v: Vec<u8> = (0..0x5_0000u32).map(|i| (i / 3) as u8).collect();
+        let at = v.as_ptr() as u64;
+        let from = |copy, a, len, read: &[Range]| source(copy, a, len, read);
+        for len in [1u64, 100, 0x3000, COPY_MOST] {
+            match from(true, at + 7, len, &[]) {
+                Source::Copy(c) => assert_eq!(c.bytes(), &v[7..7 + len as usize]),
+                Source::Title => assert!(!victory_mem::safe_copy::works()),
+                Source::None => panic!("{len} bytes that are there"),
+            }
+        }
+        assert!(matches!(from(true, at, COPY_MOST + 1, &[]), Source::Title));
+        assert!(matches!(from(false, at, 100, &[]), Source::Title));
+        let known = victory_mem::committed::enabled();
+        let whole = from(true, at, 100, &[r(at, at + 100)]);
+        assert!(!known || matches!(whole, Source::Title));
+        // Mapped by no one (run 2182): off Windows nothing says so.
+        let none = from(true, 0x7e00_0000_0000, 0x3000, &[]);
+        assert_eq!(matches!(none, Source::None), cfg!(windows));
+    }
+
+    /// A copy against a question, by the texture's size. Prints. (wine's
+    /// question is far cheaper than the game's.)
+    #[cfg(windows)]
+    #[test]
+    fn serial_bench_copy_against_question() {
+        let v = vec![1u8; 64 << 20];
+        let at = (v.as_ptr() as u64).next_multiple_of(0x1000);
+        for kb in [4u64, 12, 64, 256] {
+            let time = |f: &dyn Fn(u64)| {
+                let t = std::time::Instant::now();
+                for i in 0..2000 {
+                    f(at + (i % 200) * 0x4_0000);
+                }
+                t.elapsed().as_nanos() as f64 / 2e6
+            };
+            eprintln!(
+                "{kb} KiB: copy {:.2} us, resident {:.2} us, query {:.2} us",
+                time(&|a| assert!(Copied::of(a, kb << 10).is_some())),
+                time(&|a| assert!(resident(a, kb << 10).is_some())),
+                time(&|a| assert!(os_query(a, kb << 10).0)),
+            );
         }
     }
 
