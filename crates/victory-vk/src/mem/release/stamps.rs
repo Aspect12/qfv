@@ -6,6 +6,8 @@
 //! batch its stamps only until the next flush of the pool's binds
 //! (`submit::stamps_after_on`).
 
+use std::sync::OnceLock;
+
 use victory_mem::{PAGE, Range};
 
 use super::{MemRelease, Prepared, lock_pool, stamp_unpinned};
@@ -55,6 +57,31 @@ fn title_spans(ranges: &[Range], out: &mut Spans) {
             _ => out.push((s, e)),
         }
     }
+}
+
+/// `VICTORY_VK_STAMP_LAST` (on; `=0`: each batch stamps all of its lists): of
+/// the batches that one pump hands out, a list with segments in several is
+/// stamped for the last one on each queue ([`stamped_later`]).
+pub(crate) fn last_on() -> bool {
+    #[cfg(test)]
+    if let n @ 1.. = FORCE_LAST.load(std::sync::atomic::Ordering::Relaxed) {
+        return n == 2;
+    }
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| super::unless_off("VICTORY_VK_STAMP_LAST"))
+}
+
+/// [`last_on`] for a test: 1 off, 2 on.
+#[cfg(test)]
+pub(crate) static FORCE_LAST: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+
+/// Whether a batch on queue `q` leaves the stamps of a list to one of the
+/// batches `after` it, stamped in the same go: `(queue, whether the list is in
+/// it)`. A stamp is the greatest value of a queue that names a page, and a
+/// queue's values only grow: the later batch's overwrites every one that this
+/// one's would leave. Another queue's does not.
+pub(crate) fn stamped_later(q: usize, mut after: impl Iterator<Item = (usize, bool)>) -> bool {
+    after.any(|(of, has)| of == q && has)
 }
 
 impl MemRelease {
@@ -125,5 +152,19 @@ impl MemRelease {
             pool.stamp_names(q, v, names);
             pool.log_names(q, v, &names.exact);
         });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn vk_cpu_a_list_is_left_to_a_later_batch_of_its_queue_only() {
+        let later = |q, after: &[(usize, bool)]| stamped_later(q, after.iter().copied());
+        assert!(!later(0, &[]));
+        assert!(!later(0, &[(1, true), (0, false)]));
+        assert!(later(0, &[(1, false), (0, true)]));
+        assert!(later(1, &[(1, true)]));
     }
 }
