@@ -2042,6 +2042,40 @@ impl QsubJob {
             _ => false,
         }
     }
+
+    /// `VICTORY_VK_QSUB_REGROUP`: whether `next`, queued behind `over`, may
+    /// go to Vulkan ahead of it: submissions to two queues, of which `over`
+    /// signals nothing that `next` waits for or signals. (A binary semaphore,
+    /// value 0, that `over` waits for is not signalled again before it, either.)
+    fn passes(next: &QsubJob, over: &QsubJob) -> bool {
+        let (
+            QsubJob::Submit {
+                lane: a, infos: n, ..
+            },
+            QsubJob::Submit {
+                lane: b, infos: o, ..
+            },
+        ) = (next, over)
+        else {
+            return false;
+        };
+        let signalled = |s: &vk::SemaphoreSubmitInfo<'_>| {
+            o.iter()
+                .flat_map(|i| &i.signals)
+                .any(|x| x.semaphore == s.semaphore)
+        };
+        let binary_waited = |s: &vk::SemaphoreSubmitInfo<'_>| {
+            s.value == 0
+                && o.iter()
+                    .flat_map(|i| &i.waits)
+                    .any(|x| x.semaphore == s.semaphore)
+        };
+        a.queue != b.queue
+            && !n.iter().any(|i| {
+                i.waits.iter().any(signalled)
+                    || i.signals.iter().any(|s| signalled(s) || binary_waited(s))
+            })
+    }
 }
 
 impl QsubInfo {
@@ -2337,7 +2371,7 @@ impl Shared {
         }
     }
 
-    /// H29 (`submit_qsub::run_coalesced`): the `vk-qsub` thread's step for
+    /// H29 (`submit_qsub::run_regrouped`): the `vk-qsub` thread's step for
     /// a run of jobs. One job is [`qsub_job`](Self::qsub_job); several are
     /// submissions to one lane ([`QsubJob::joins`]), made in one
     /// `vkQueueSubmit2` with their infos in FIFO order.
@@ -4968,10 +5002,12 @@ impl Submitter {
                     crate::raise_gating_thread();
                     // H29: adjacent submissions to one queue in one call.
                     crate::feed_prio::apply(crate::submit_thread_priority());
-                    crate::submit_qsub::run_coalesced(
+                    let regroup = crate::submit_qsub::regroup_on();
+                    crate::submit_qsub::run_regrouped(
                         &q,
                         crate::submit_qsub::qsub_coalesce_max(),
                         QsubJob::joins,
+                        |next, over| regroup && QsubJob::passes(next, over),
                         |jobs| {
                             let r = w.qsub_jobs(jobs);
                             if let Err(ref e) = r {
@@ -6148,6 +6184,10 @@ impl SubmitHandle {
         Ok(f())
     }
 }
+
+#[cfg(test)]
+#[path = "submit_regroup_tests.rs"]
+mod regroup_tests;
 
 #[cfg(test)]
 mod tests {
