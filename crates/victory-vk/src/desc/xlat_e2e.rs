@@ -2095,6 +2095,62 @@ fn vk_gpu_xlat_h25_statistics_direct_and_copied_count_alike() {
     }
 }
 
+/// Three laps of the staging ring with the card two batches behind, the last
+/// batch of a lap larger than what is left of it: every page finds room
+/// (`bench_stage` asks for it), and the card's descriptors are each record's.
+/// Before, the seventh batch found room for 2,768 of its 5,000 pages.
+#[test]
+fn vk_gpu_xlat_batches_past_the_rings_end_are_the_cards() {
+    let Some(k) = Kit::for_test() else { return };
+    let Some((mut r, a)) = bench_rig(k, true, "wrap") else {
+        return;
+    };
+    let groups = r.x().slots / GROUP_SLOTS;
+    let n = groups.min(5000);
+    let mut pending = std::collections::VecDeque::new();
+    let (mut staged, mut wraps, mut last, mut t) = (0, 0, 0, std::time::Duration::ZERO);
+    let mut round = 0;
+    while staged < 3 * xl::STAGE_RUNS {
+        round += 1;
+        // (A masked lane of a group that is not looked at.)
+        let start = {
+            let w = r.g.core.writer();
+            let run = w.stage(groups - 1, 0, 1).expect("room");
+            run.mask(0);
+            run.index()
+        };
+        let t0 = std::time::Instant::now();
+        bench_stage(&r, 0, n, round);
+        t += t0.elapsed();
+        staged += n as usize;
+        wraps += u32::from(start < last);
+        last = start;
+        pending.push_back(r.prelude(k));
+        if pending.len() > 2 {
+            r.finish(k, pending.pop_front().unwrap());
+        }
+    }
+    for v in pending {
+        r.finish(k, v);
+    }
+    assert!(wraps >= 2, "{wraps} laps");
+    eprintln!("{staged} pages in {round} batches, {wraps} laps, {t:?} to stage");
+    let pk = r.heap.fast_storage.map(FastBufDesc::packing).unwrap();
+    let vec4 = crate::desc::cbv_vec4::heap_cbv_vec4();
+    for slot in (0..n * GROUP_SLOTS).step_by(37) {
+        let at = a.address + (u64::from(slot) * 256 + round * 16) % (A_BYTES - 0x1000);
+        let (at, len) = match slot % 2 == 0 {
+            true if vec4 => crate::desc::cbv_vec4::on_rows(at, 64),
+            true => (at, 64),
+            false => (at + 0x40, 512),
+        };
+        assert_eq!(r.b0(slot), pk.pack(at, len).unwrap(), "slot {slot}");
+    }
+    k.vvl_check().unwrap();
+    k.dev.free(&a);
+    r.destroy(k);
+}
+
 #[test]
 #[ignore = "bench: run by name on the card (t3-gpu-test.sh)"]
 fn vk_gpu_xlat_h25_bench_prelude_card_time() {
