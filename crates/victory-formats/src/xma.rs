@@ -11,6 +11,7 @@
 //! under GPL-3.0-or-later) restricted to what XMA needs: at most two
 //! channels, four subframe sizes (512 down to 128), no LFE channel.
 
+mod simd;
 mod tables;
 
 use std::sync::OnceLock;
@@ -413,22 +414,22 @@ fn imdct_half(input: &[f32], out: &mut [f32], scale: f32) {
 }
 
 /// The twiddles [`imdct_half`] computes for `n` coefficients, made once:
-/// `(sin, cos)` before the FFT (`m = n / 2` of them) and after it.
+/// sines and cosines before the FFT (`m = n / 2` of them) and after it.
 struct Twiddles {
-    pre: Vec<(f64, f64)>,
-    post: Vec<(f64, f64)>,
+    pre: [Vec<f64>; 2],
+    post: [Vec<f64>; 2],
 }
 
 impl Twiddles {
     fn new(n: usize) -> Twiddles {
         let m = n / 2;
+        let of = |angle: &dyn Fn(usize) -> f64| {
+            let (sin, cos) = (0..m).map(|k| angle(k).sin_cos()).unzip();
+            [sin, cos]
+        };
         Twiddles {
-            pre: (0..m)
-                .map(|k| (-std::f64::consts::PI * k as f64 / n as f64).sin_cos())
-                .collect(),
-            post: (0..m)
-                .map(|k| (-std::f64::consts::PI * (4 * k + 1) as f64 / (4 * n) as f64).sin_cos())
-                .collect(),
+            pre: of(&|k| -std::f64::consts::PI * k as f64 / n as f64),
+            post: of(&|k| -std::f64::consts::PI * (4 * k + 1) as f64 / (4 * n) as f64),
         }
     }
 }
@@ -465,12 +466,12 @@ fn imdct_half_tables(
     im.resize(m, 0.0);
     for k in 0..m {
         let (a, b) = (input[2 * k] as f64, input[n - 1 - 2 * k] as f64);
-        let (s, c) = t.pre[k];
+        let (s, c) = (t.pre[0][k], t.pre[1][k]);
         (re[k], im[k]) = (a * c - b * s, a * s + b * c);
     }
     fft(re, im);
     for k in 0..m {
-        let (s, c) = t.post[k];
+        let (s, c) = (t.post[0][k], t.post[1][k]);
         let (wr, wi) = (re[k] * c - im[k] * s, re[k] * s + im[k] * c);
         out[n - 1 - 2 * k] = (wr as f32) * scale;
         out[2 * k] = -(wi as f32) * scale;
@@ -693,9 +694,14 @@ impl Channel {
     }
 }
 
-/// Decodes the frames of one mono or stereo stream.
+/// Decodes the frames of one mono or stereo stream. (Its 14 KB of state stay
+/// where they are when it moves: `audio.rs` hands a voice's decoder to a job and
+/// back at every frame, one out of the cache too.)
 #[derive(Clone)]
-pub struct Decoder {
+pub struct Decoder(Box<State>);
+
+#[derive(Clone)]
+struct State {
     channels: usize,
     num_sfb: [usize; BLOCK_SIZES],
     sfb_offsets: [[usize; MAX_BANDS + 1]; BLOCK_SIZES],
@@ -718,10 +724,49 @@ pub struct Decoder {
     scratch: (Vec<f64>, Vec<f64>),
 }
 
-/// What the decoder needs from the stream format: the channel count and
-/// the sample rate, which sets the scale factor band layout.
 impl Decoder {
+    /// What the decoder needs from the stream format: the channel count and
+    /// the sample rate, which sets the scale factor band layout.
     pub fn new(channels: usize, sample_rate: u32) -> Decoder {
+        Decoder(Box::new(State::new(channels, sample_rate)))
+    }
+
+    /// With `on`, the inverse transform takes its twiddles from tables made
+    /// once per block size and keeps its scratch between subframes, and the
+    /// dequantizer takes `10^(e/20)` from a table by exponent. Each table
+    /// entry is the same expression the plain path computes each time, so
+    /// the output is identical bit for bit (reaudit 12-01: the plain path's
+    /// `sin_cos` and allocations were ~5 ms a frame of the audio thread at
+    /// the house, run 996).
+    pub fn set_tables(&mut self, on: bool) {
+        self.0.tables = on;
+    }
+
+    pub fn channels(&self) -> usize {
+        self.0.channels
+    }
+
+    /// Forgets the overlap with earlier frames (a new stream or a seek).
+    pub fn reset(&mut self) {
+        self.0.ch = [Channel::new(), Channel::new()];
+    }
+
+    /// Decodes one frame (`frame.data`, `frame.bits`) and appends
+    /// `FRAME_SAMPLES` interleaved samples per channel to `out`.
+    pub fn decode(&mut self, data: &[u8], bits: usize, out: &mut Vec<i16>) -> Result<(), Error> {
+        self.0.decode(data, bits, out)
+    }
+
+    /// The overlap left after the last frame, as it is with nothing after it:
+    /// half a frame of samples per channel. The decoder keeps it for the next
+    /// frame.
+    pub fn tail(&self, out: &mut Vec<i16>) {
+        self.0.tail(out);
+    }
+}
+
+impl State {
+    fn new(channels: usize, sample_rate: u32) -> State {
         let channels = channels.clamp(1, 2);
         let rate = match sample_rate {
             r if r > 44_100 => 48_000,
@@ -764,7 +809,7 @@ impl Decoder {
                 }
             }
         }
-        Decoder {
+        State {
             channels,
             num_sfb,
             sfb_offsets,
@@ -785,29 +830,8 @@ impl Decoder {
         }
     }
 
-    /// With `on`, the inverse transform takes its twiddles from tables made
-    /// once per block size and keeps its scratch between subframes, and the
-    /// dequantizer takes `10^(e/20)` from a table by exponent. Each table
-    /// entry is the same expression the plain path computes each time, so
-    /// the output is identical bit for bit (reaudit 12-01: the plain path's
-    /// `sin_cos` and allocations were ~5 ms a frame of the audio thread at
-    /// the house, run 996).
-    pub fn set_tables(&mut self, on: bool) {
-        self.tables = on;
-    }
-
-    pub fn channels(&self) -> usize {
-        self.channels
-    }
-
-    /// Forgets the overlap with earlier frames (a new stream or a seek).
-    pub fn reset(&mut self) {
-        self.ch = [Channel::new(), Channel::new()];
-    }
-
-    /// Decodes one frame (`frame.data`, `frame.bits`) and appends
-    /// `FRAME_SAMPLES` interleaved samples per channel to `out`.
-    pub fn decode(&mut self, data: &[u8], bits: usize, out: &mut Vec<i16>) -> Result<(), Error> {
+    /// [`Decoder::decode`].
+    fn decode(&mut self, data: &[u8], bits: usize, out: &mut Vec<i16>) -> Result<(), Error> {
         let mut b = Bits {
             data,
             pos: 0,
@@ -821,9 +845,16 @@ impl Decoder {
                 self.ch[c].out = [0.0; FRAME_SAMPLES + FRAME_SAMPLES / 2];
             }
         }
-        for i in 0..FRAME_SAMPLES {
-            for c in 0..self.channels {
-                out.push(to_i16(self.ch[c].out[i]));
+        if simd::on() {
+            let first = out.len();
+            out.resize(first + FRAME_SAMPLES * self.channels, 0);
+            let frames = self.ch.each_ref().map(|c| c.out.first_chunk().unwrap());
+            simd::samples(&frames[..self.channels], &mut out[first..]);
+        } else {
+            for i in 0..FRAME_SAMPLES {
+                for c in 0..self.channels {
+                    out.push(to_i16(self.ch[c].out[i]));
+                }
             }
         }
         for c in 0..self.channels {
@@ -832,10 +863,8 @@ impl Decoder {
         result
     }
 
-    /// The overlap left after the last frame, as it is with nothing after it:
-    /// half a frame of samples per channel. The decoder keeps it for the next
-    /// frame.
-    pub fn tail(&self, out: &mut Vec<i16>) {
+    /// [`Decoder::tail`].
+    fn tail(&self, out: &mut Vec<i16>) {
         for i in 0..FRAME_SAMPLES / 2 {
             for c in 0..self.channels {
                 out.push(to_i16(self.ch[c].out[i]));
@@ -1273,19 +1302,13 @@ impl Decoder {
                         *t = c * quant;
                     }
                 }
-                if self.tables {
-                    imdct_half_tables(
-                        &tmp[..subframe_len],
-                        &mut ch.out[at..at + subframe_len],
-                        scale,
-                        &mut self.scratch,
-                    );
+                let to = &mut ch.out[at..at + subframe_len];
+                if self.tables && simd::on() && simd::imdct_half(&tmp[..subframe_len], to, scale) {
+                    // Done.
+                } else if self.tables {
+                    imdct_half_tables(&tmp[..subframe_len], to, scale, &mut self.scratch);
                 } else {
-                    imdct_half(
-                        &tmp[..subframe_len],
-                        &mut ch.out[at..at + subframe_len],
-                        scale,
-                    );
+                    imdct_half(&tmp[..subframe_len], to, scale);
                 }
             }
         } else {
@@ -1303,10 +1326,13 @@ impl Decoder {
                 start += (winlen - subframe_len) / 2;
                 winlen = subframe_len;
             }
-            window_overlap(
-                &mut ch.out[start..start + winlen],
-                &windows()[log2(winlen) as usize - 7],
-            );
+            let block = &mut ch.out[start..start + winlen];
+            let window = &windows()[log2(winlen) as usize - 7];
+            if simd::on() {
+                simd::window_overlap(block, window);
+            } else {
+                window_overlap(block, window);
+            }
             ch.prev_block_len = subframe_len;
         }
 
