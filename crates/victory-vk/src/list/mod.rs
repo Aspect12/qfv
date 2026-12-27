@@ -39,6 +39,7 @@ pub mod card_time;
 pub mod chain_trace;
 /// Wave D: the arenas' clamp rings and tables as chunks of two buffers.
 pub mod clamp_pool;
+pub(crate) mod fixed;
 pub mod indirect;
 pub mod indirect_vis;
 mod lean;
@@ -2618,7 +2619,9 @@ const D_STENCIL: u32 = 16;
 const D_BOUNDS: u32 = 32;
 const D_INDEX: u32 = 64;
 const D_VERTEX: u32 = 128;
-const D_ALL: u32 = 255;
+/// The set pipeline's own state, where it is dynamic ([`fixed`]).
+const D_FIXED: u32 = 256;
+const D_ALL: u32 = 511;
 
 /// Index of a [`Bind`] in the shadow's per-bind-point arrays.
 const GFX: usize = 0;
@@ -2901,6 +2904,11 @@ struct Shadow {
     /// Primitive restart as last set on the command buffer (dynamic:
     /// `Pipeline::strip_cut` on a strip topology only).
     restart: Option<bool>,
+    /// The state [`fixed`] sets, as last set on the command buffer.
+    held: fixed::Held,
+    /// The graphics pipeline on the command buffer, where the set one is not
+    /// (`pipe_dirty`); null: none, or not known.
+    bound: vk::Pipeline,
     /// `D_*` bits.
     dirty: u32,
 }
@@ -2932,6 +2940,8 @@ impl Shadow {
             rv_buf: None,
             rv_bound: [None; 2],
             restart: None,
+            held: fixed::Held::default(),
+            bound: vk::Pipeline::null(),
             dirty: D_ALL,
         }
     }
@@ -2947,6 +2957,8 @@ impl Shadow {
         self.rv_buf = None;
         self.rv_bound = [None; 2];
         self.restart = None;
+        self.held = fixed::Held::default();
+        self.bound = vk::Pipeline::null();
         self.dirty = D_ALL;
         self.vertex_args.forget();
     }
@@ -3439,6 +3451,8 @@ pub struct Recorder {
     w30: bool,
     /// Wave 30: this recording's [`W30_COUNTS`], added at drop.
     w30_counts: [u64; W30_N],
+    /// This recording's `shader::pipeline::fixed::COUNTS`, added at drop.
+    fixed_counts: [u64; 3],
     /// Wave 35: this recording's [`w35::COUNTS`], added at drop.
     w35_counts: [u64; w35::N],
     /// `VICTORY_VK_REC_LEAN` ([`lean`]).
@@ -3627,6 +3641,7 @@ impl Drop for Recorder {
             rv_ring::RECORD_BYTES.fetch_add(reserved, Ordering::Relaxed);
         }
         // Wave 30: one add a recording.
+        crate::shader::pipeline::fixed::count(&self.fixed_counts);
         for (c, &n) in W30_COUNTS.iter().zip(&self.w30_counts) {
             if n != 0 {
                 c.fetch_add(n, Ordering::Relaxed);
@@ -3811,6 +3826,7 @@ impl Recorder {
             w28a_counts: [0; W28A_N],
             w30: crate::shader::layout::w30_bda_roots() != 0 && heaps.root_views.sink != 0,
             w30_counts: [0; W30_N],
+            fixed_counts: [0; 3],
             w35_counts: [0; w35::N],
             lean: lean::on(),
             counts: lean::Counts::new(),
@@ -5108,6 +5124,14 @@ impl Recorder {
         let st = &mut self.st;
         let m = st.dirty;
         let mut cmds = 0u64;
+        if m & D_FIXED != 0 {
+            let id = st.pipeline[GFX].map_or(0, |p| p.fixed());
+            // SAFETY: recording; the set pipeline has these states dynamic
+            // unless `id` is 0.
+            let n = unsafe { st.held.set(d, cb, id) };
+            self.fixed_counts[crate::shader::pipeline::fixed::SETS] += n;
+            cmds += n;
+        }
         // SAFETY: recording; every pipeline has these states dynamic
         // (`DYNAMIC_STATES`).
         unsafe {
@@ -5209,11 +5233,15 @@ impl Recorder {
             vk::PipelineBindPoint::COMPUTE => Bind::Compute,
             _ => Bind::Graphics,
         });
+        if b == GFX && p.fixed() != 0 && self.set_shared(p) {
+            return;
+        }
         if self.st.pipeline[b].as_ref() != Some(p) {
+            let bind = b == CMP || self.replaces(p);
             self.st.pipeline[b] = Some(*p);
             self.st.facts[b] = lean::Facts::of(p, self.needs_rv(p));
             self.st.push_whole[b] = true;
-            self.st.pipe_dirty[b] = true;
+            self.st.pipe_dirty[b] = bind;
             // Another pipeline: its layout and part offsets may differ.
             self.st.args_dirty[b] = true;
             self.rv_clean[b] = false;
@@ -7740,6 +7768,9 @@ mod tests {
     // The counters every recording thread adds to.
     mod lean_tests;
     mod rec_cost_tests;
+
+    // `VICTORY_VK_DYNAMIC_PSO`: pipelines that share one, and their states.
+    mod fixed_tests;
     mod tally_tests;
 
     // Wave 19A: whole-target clears as the next pass's load op.
