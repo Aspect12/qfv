@@ -174,7 +174,7 @@ impl Drop for Stream {
 /// A stream's convolution, by the switch ([`tiered::on`]).
 enum Engine {
     Tiered(Box<tiered::Convolver>),
-    Short(convolve::Convolver),
+    Short(Box<convolve::Convolver>),
 }
 
 impl Engine {
@@ -182,7 +182,7 @@ impl Engine {
         if tiered::on() {
             tiered::Convolver::new(ir).map(|c| Engine::Tiered(Box::new(c)))
         } else {
-            convolve::Convolver::new(ir).map(Engine::Short)
+            convolve::Convolver::new(ir).map(|c| Engine::Short(Box::new(c)))
         }
     }
 

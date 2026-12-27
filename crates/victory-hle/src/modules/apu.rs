@@ -13,6 +13,14 @@
 //! connection lock, and the result stays pending until its job is done. The
 //! title already polls for pending results, and keeps a packet and its output
 //! buffer until it has dequeued the result.
+//!
+//! `VICTORY_APU_QUICK` (on; `=0`: as before): a command that needs no decode (a
+//! packet the decode cache has, 60 % of them in a dense drive, and everything
+//! but a packet) is answered as it is queued, if its stream has nothing with a
+//! worker: it costs less than the job and the wake it would be. And a stream
+//! makes its decoder (70 KB of buffers a channel) at its first packet that is
+//! not in the cache, out of one an ended stream left if there is one, and
+//! resets it only before it decodes again ([`Stream::ready`]).
 #![allow(non_snake_case)]
 #![allow(clippy::not_unsafe_ptr_arg_deref)]
 
@@ -185,8 +193,9 @@ struct State {
     results: VecDeque<Slot>,
     /// The ticket of `results[0]`; a job finds its slot by its ticket.
     front: u64,
-    /// Jobs queued to the workers and not yet done.
+    /// Jobs queued to the workers and not yet done, in all and per stream.
     in_flight: usize,
+    pending: Vec<u32>,
     commands: u32,
     dequeued: u32,
 }
@@ -209,8 +218,88 @@ fn lock_decoder(c: &Shared, stream: usize) -> std::sync::MutexGuard<'_, Option<S
 /// An active stream: its decoder, and its place in the decode cache
 /// (Wave 20B, [`chain`]).
 struct Stream {
-    decoder: OpusDecoder,
+    channels: usize,
+    /// None until a packet needs it, with [`quick`].
+    decoder: Option<Box<OpusDecoder>>,
+    /// The decoder is to be reset before it decodes.
+    stale: bool,
     follow: Follow,
+}
+
+/// `VICTORY_APU_QUICK` (the module's notes).
+fn quick() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var("VICTORY_APU_QUICK").map_or(true, |v| v.trim() != "0"))
+}
+
+/// Decoders ended streams left, for mono and stereo ones: this many of each.
+const SPARE_MAX: usize = 8;
+static SPARE: [Mutex<Vec<Box<OpusDecoder>>>; 2] = [const { Mutex::new(Vec::new()) }; 2];
+
+fn spare(channels: usize) -> std::sync::MutexGuard<'static, Vec<Box<OpusDecoder>>> {
+    SPARE[channels - 1]
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+}
+
+impl Stream {
+    /// `channels` is 1 or 2.
+    fn new(channels: usize, lazy: bool, on: bool) -> Option<Stream> {
+        let mut stream = Stream {
+            channels,
+            decoder: None,
+            stale: false,
+            follow: Follow::default(),
+        };
+        if !lazy {
+            stream.decoder = Some(Box::new(OpusDecoder::new(48_000, channels).ok()?));
+        }
+        stream.follow.restart(opus_seed(channels), on);
+        Some(stream)
+    }
+
+    /// The stream starts over. (`reset_state` sets every field to what `new`
+    /// gives it, opus-pure 0.2.4, so a reset stream's chain starts where an
+    /// activated one's does.)
+    fn reset(&mut self, lazy: bool, on: bool) {
+        self.stale = self.decoder.is_some();
+        if !lazy {
+            self.ready();
+        }
+        self.follow.restart(opus_seed(self.channels), on);
+    }
+
+    /// Has the decoder there, in the state the stream's packets so far (less the
+    /// ones it owes, [`Follow`]) left it in; false if none could be made.
+    fn ready(&mut self) -> bool {
+        if self.decoder.is_none() {
+            self.decoder = spare(self.channels).pop();
+            self.stale = self.decoder.is_some();
+        }
+        match &mut self.decoder {
+            Some(decoder) => {
+                if self.stale {
+                    let _ = decoder.reset_state();
+                    self.stale = false;
+                }
+            }
+            none => *none = OpusDecoder::new(48_000, self.channels).ok().map(Box::new),
+        }
+        self.decoder.is_some()
+    }
+}
+
+impl Drop for Stream {
+    fn drop(&mut self) {
+        if quick()
+            && let Some(decoder) = self.decoder.take()
+        {
+            let mut spare = spare(self.channels);
+            if spare.len() < SPARE_MAX {
+                spare.push(decoder);
+            }
+        }
+    }
 }
 
 /// Decoded Opus packets by chain (`VICTORY_APU_CACHE_MB`, default 256: ~68k
@@ -305,6 +394,7 @@ fn connect(
                 results: VecDeque::new(),
                 front: 0,
                 in_flight: 0,
+                pending: vec![0; streams],
                 commands: 0,
                 dequeued: 0,
             }),
@@ -363,6 +453,24 @@ fn run(stream: &mut Option<Stream>, options: u32, command: &Command, result: &mu
     run_with(stream, chain::opt(), options, command, result);
 }
 
+/// [`run`] if that takes no decode, with the same result; false, and nothing
+/// done, if it does.
+fn run_quick(
+    stream: &mut Option<Stream>,
+    on: bool,
+    options: u32,
+    command: &Command,
+    result: &mut ApuResult,
+) -> bool {
+    if let Command::Process(command) = command
+        && let Some(stream) = stream
+    {
+        return process_hit(stream, on, options, command, result);
+    }
+    run_with(stream, on, options, command, result);
+    true
+}
+
 /// [`run`], with the decode cache `on` or not.
 fn run_with(
     stream: &mut Option<Stream>,
@@ -380,26 +488,17 @@ fn run_with(
             );
             result.error = if stream.is_some() {
                 ALREADY_ACTIVE
+            } else if !(1..=2).contains(&channels) {
+                E_INVALIDARG
             } else {
-                match OpusDecoder::new(48_000, channels as usize) {
-                    Ok(decoder) if (1..=2).contains(&channels) => {
-                        let mut follow = Follow::default();
-                        follow.restart(opus_seed(channels as usize), on);
-                        *stream = Some(Stream { decoder, follow });
-                        S_OK
-                    }
-                    _ => E_INVALIDARG,
-                }
+                *stream = Stream::new(channels as usize, quick(), on);
+                if stream.is_some() { S_OK } else { E_INVALIDARG }
             };
         }
         Command::Deactivate => *stream = None,
         Command::Reset => {
             if let Some(s) = stream {
-                // `reset_state` sets every field to what `new` gives it
-                // (opus-pure 0.2.4), so a reset stream's chain starts where
-                // an activated one's does.
-                let _ = s.decoder.reset_state();
-                s.follow.restart(opus_seed(s.decoder.channels()), on);
+                s.reset(quick(), on);
             }
         }
         Command::Notify => {}
@@ -519,6 +618,7 @@ fn work(mut job: Job) {
     slot.result = job.result;
     slot.done = true;
     state.in_flight -= 1;
+    state.pending[job.stream] -= 1;
     if job.result.id.options & SIGNAL != 0 && !shared.event.is_null() {
         // SAFETY: our event; closed only after the last job lets go.
         unsafe { SetEvent(shared.event) };
@@ -533,8 +633,9 @@ fn work(mut job: Job) {
 
 /// The async line (`apu: …`, every ~5 s, info): jobs, the longest a result
 /// was pending (queued to done), dequeues that found the front not done yet,
-/// and time spent running jobs on the workers.
-static ASYNC_COUNTS: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+/// time spent running jobs on the workers, and commands answered as they were
+/// queued ([`quick`]).
+static ASYNC_COUNTS: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
 static ASYNC_LAST: Mutex<Option<Instant>> = Mutex::new(None);
 
 fn meter_job(pending: std::time::Duration, ran: std::time::Duration) {
@@ -553,11 +654,12 @@ fn meter_job(pending: std::time::Duration, ran: std::time::Duration) {
     drop(last);
     let v: Vec<u64> = c.iter().map(|x| x.swap(0, Relaxed)).collect();
     tracing::info!(
-        "apu: {:.0} jobs/s, max pending age {:.2} ms, {:.1} dequeue_pending/s, {:.1} decode ms/s",
+        "apu: {:.0} jobs/s, max pending age {:.2} ms, {:.1} dequeue_pending/s, {:.1} decode ms/s, {:.0} answered at once/s",
         v[0] as f64 / secs,
         v[1] as f64 / 1000.0,
         v[2] as f64 / secs,
-        v[3] as f64 / 1000.0 / secs
+        v[3] as f64 / 1000.0 / secs,
+        v[4] as f64 / secs
     );
 }
 
@@ -611,6 +713,26 @@ pub extern "system" fn XApuEnqueueCommand(
         // SAFETY: optional out parameter.
         unsafe { total.write(state.commands) };
     }
+    if shared.asynchronous
+        && quick()
+        && state.pending[stream] == 0
+        && let Ok(mut decoder) = shared.decoders[stream].try_lock()
+        && run_quick(
+            &mut decoder,
+            chain::opt(),
+            shared.options,
+            &parsed,
+            &mut result,
+        )
+    {
+        ASYNC_COUNTS[4].fetch_add(1, Relaxed);
+        state.results.push_back(Slot { result, done: true });
+        if id.options & SIGNAL != 0 && !shared.event.is_null() {
+            // SAFETY: our event.
+            unsafe { SetEvent(shared.event) };
+        }
+        return S_OK;
+    }
     if shared.asynchronous {
         let ticket = state.front + state.results.len() as u64;
         state.results.push_back(Slot {
@@ -618,6 +740,7 @@ pub extern "system" fn XApuEnqueueCommand(
             done: false,
         });
         state.in_flight += 1;
+        state.pending[stream] += 1;
         drop(state);
         let pool = workers();
         let job = Job {
@@ -654,9 +777,9 @@ pub extern "system" fn XApuEnqueueCommand(
 /// Packets; of them SILK, hybrid, CELT (by the TOC); stereo; frames decoded
 /// (48 kHz, per channel); frames kept for the title; packets that kept
 /// fewer frames than they decoded; packets with a pitch asked other than 1;
-/// bytes in; microseconds decoding.
-static COUNTS: [std::sync::atomic::AtomicU64; 11] =
-    [const { std::sync::atomic::AtomicU64::new(0) }; 11];
+/// bytes in; microseconds decoding; packets decoded though one with the same
+/// bytes was lately ([`note_bytes`]).
+static COUNTS: [AtomicU64; 12] = [const { AtomicU64::new(0) }; 12];
 static LAST_LINE: Mutex<Option<std::time::Instant>> = Mutex::new(None);
 
 /// `cycles`: this thread's CPU cycles in the decode (Wave 20B), beside
@@ -720,13 +843,14 @@ fn count(
     let s = OPUS_CACHE.take_stats();
     let all = (s.hits + s.misses).max(1) as f64;
     tracing::info!(
-        "audio decoder cache (VICTORY_W20B_BGCPU_OPT={}): {:.0} Mcycles/s decoding, {:.1}% of packets from the cache, {:.0} decoded again to catch up/s, {:.0} chains kept/s, {:.1} MB kept",
+        "audio decoder cache (VICTORY_W20B_BGCPU_OPT={}): {:.0} Mcycles/s decoding, {:.1}% of packets from the cache, {:.0} decoded again to catch up/s, {:.0} chains kept/s, {:.1} MB kept, {:.0} decoded/s with the bytes of one lately under another chain",
         u8::from(chain::opt()),
         v[10] / 1e6,
         100.0 * s.hits as f64 / all,
         s.replayed as f64 / secs,
         s.admitted as f64 / secs,
-        s.kept_mb
+        s.kept_mb,
+        v[11]
     );
 }
 
@@ -746,6 +870,54 @@ fn process(stream: &mut Stream, on: bool, options: u32, command: &Process, resul
     });
 }
 
+/// A process command's packet, its result begun; `None` (and the result says
+/// so) if it is not one.
+fn packet_of<'a>(command: &Process, result: &mut ApuResult) -> Option<&'a [u8]> {
+    let (input, input_length) = (command.input, command.input_length);
+    result.input = input;
+    result.input_length = input_length;
+    result.output = command.output;
+    if input.is_null() || result.output.is_null() || input_length == 0 {
+        result.error = E_INVALIDARG;
+        return None;
+    }
+    // SAFETY: the title's packet in its connection memory, which it leaves
+    // alone until it has dequeued the result.
+    Some(unsafe { std::slice::from_raw_parts(input, input_length as usize) })
+}
+
+/// [`process`], if the packet is in the cache; else false, and nothing done.
+fn process_hit(
+    stream: &mut Stream,
+    on: bool,
+    options: u32,
+    command: &Process,
+    result: &mut ApuResult,
+) -> bool {
+    let began = Instant::now();
+    let mut started = *result;
+    let Some(packet) = packet_of(command, &mut started) else {
+        *result = started;
+        return true;
+    };
+    let channels = stream.channels;
+    let Some((key, hit)) = stream
+        .follow
+        .next(packet, 0, on)
+        .and_then(|k| OPUS_CACHE.get(k).map(|hit| (k, hit)))
+        .filter(|(_, hit)| hit.len() <= MAX_FRAMES * channels)
+    else {
+        return false;
+    };
+    *result = started;
+    stream.follow.owe(packet, 0, key);
+    let meter = chain::Meter::start();
+    hand_out(
+        &hit, packet, channels, options, command, result, began, meter,
+    );
+    true
+}
+
 fn process_with(
     stream: &mut Stream,
     on: bool,
@@ -754,52 +926,77 @@ fn process_with(
     result: &mut ApuResult,
     pcm: &mut [f32],
 ) {
-    let Stream { decoder, follow } = stream;
-    let channels = decoder.channels();
-    let (input, input_length) = (command.input, command.input_length);
-    let (output, output_length) = (command.output, command.output_length);
-    result.input = input;
-    result.input_length = input_length;
-    result.output = output;
-    if input.is_null() || output.is_null() || input_length == 0 {
-        result.error = E_INVALIDARG;
-        return;
-    }
-    // SAFETY: the title's packet in its connection memory.
-    let packet = unsafe { std::slice::from_raw_parts(input, input_length as usize) };
-    let pcm = &mut pcm[..MAX_FRAMES * channels];
-    let began = std::time::Instant::now();
-    let meter = chain::Meter::start();
     // Wave 20B: the packet's samples from the cache when its chain was
     // decoded before; else the decoder catches up on what the cache handed
     // out, then decodes it.
-    let key = follow.next(packet, 0, on);
-    let decoded = match key.and_then(|k| OPUS_CACHE.get(k).map(|hit| (k, hit))) {
-        Some((k, hit)) if hit.len() <= pcm.len() => {
-            pcm[..hit.len()].copy_from_slice(&hit);
-            follow.owe(packet, 0, k);
-            hit.len() / channels
-        }
-        _ => {
-            follow.catch_up(&OPUS_CACHE, |owed, _| {
-                let _ = decoder.decode(owed, MAX_FRAMES, pcm);
-            });
-            match decoder.decode(packet, MAX_FRAMES, pcm) {
-                Ok(n) => {
-                    follow.decoded(key, true);
-                    if let Some(k) = key {
-                        OPUS_CACHE.offer(k, &pcm[..n * channels]);
-                    }
-                    n
-                }
-                Err(_) => {
-                    follow.decoded(None, false);
-                    result.error = BAD_PACKET;
-                    return;
-                }
-            }
-        }
+    if process_hit(stream, on, options, command, result) {
+        return;
+    }
+    let Some(packet) = packet_of(command, result) else {
+        return;
     };
+    let channels = stream.channels;
+    let pcm = &mut pcm[..MAX_FRAMES * channels];
+    let began = Instant::now();
+    let meter = chain::Meter::start();
+    let key = stream.follow.next(packet, 0, on);
+    if !stream.ready() {
+        result.error = E_OUTOFMEMORY;
+        return;
+    }
+    let Stream {
+        decoder, follow, ..
+    } = stream;
+    let Some(decoder) = decoder else { return };
+    follow.catch_up(&OPUS_CACHE, |owed, _| {
+        let _ = decoder.decode(owed, MAX_FRAMES, pcm);
+    });
+    match decoder.decode(packet, MAX_FRAMES, pcm) {
+        Ok(n) => {
+            follow.decoded(key, true);
+            let pcm = &pcm[..n * channels];
+            if let Some(k) = key {
+                note_bytes(packet);
+                OPUS_CACHE.offer(k, pcm);
+            }
+            hand_out(
+                pcm, packet, channels, options, command, result, began, meter,
+            );
+        }
+        Err(_) => {
+            follow.decoded(None, false);
+            result.error = BAD_PACKET;
+        }
+    }
+}
+
+/// Counts (in [`COUNTS`]) whether `packet`, whose chain the cache had not, has
+/// the bytes of another such packet lately: a sound played before, from another
+/// start or after other packets. Those a larger cache does not find, and a key
+/// that knew less of the past would.
+fn note_bytes(packet: &[u8]) {
+    static LATELY: [AtomicU64; 1 << 16] = [const { AtomicU64::new(0) }; 1 << 16];
+    let hash = chain::link(0, packet, 1) as u64;
+    let slot = &LATELY[(hash >> 48) as usize];
+    if slot.swap(hash, Relaxed) == hash {
+        COUNTS[11].fetch_add(1, Relaxed);
+    }
+}
+
+/// `pcm`, all of a packet's samples, as the command asks for them.
+#[allow(clippy::too_many_arguments)]
+fn hand_out(
+    pcm: &[f32],
+    packet: &[u8],
+    channels: usize,
+    options: u32,
+    command: &Process,
+    result: &mut ApuResult,
+    began: Instant,
+    meter: chain::Meter,
+) {
+    let (output, output_length) = (command.output, command.output_length);
+    let decoded = pcm.len() / channels;
     let first = (command.first_frame as usize).min(decoded);
     let frames = (decoded - first)
         .min(command.frame_count as usize)
@@ -1059,6 +1256,127 @@ mod tests {
             key = chain::link(key, p, 0);
         }
         assert!(OPUS_CACHE.get(key).is_some(), "a repeated chain is kept");
+    }
+
+    /// Sounds started, cut off and started again on a few streams, through the
+    /// console's calls: the samples are those of a new decoder for each sound,
+    /// though packets come from the cache as they are queued and decoders go
+    /// from ended streams to new ones.
+    #[test]
+    fn quick_answers_are_a_new_decoders_samples() {
+        let sounds: Vec<Vec<Vec<u8>>> = (0..4)
+            .map(|s| packets(500.0 + 90.0 * s as f32, 8))
+            .collect();
+        let alone: Vec<Vec<f32>> = sounds
+            .iter()
+            .map(|sound| {
+                let mut decoder = OpusDecoder::new(48_000, 2).unwrap();
+                let mut out = vec![0f32; 1920 * sound.len()];
+                for (packet, out) in sound.iter().zip(out.chunks_mut(1920)) {
+                    assert_eq!(decoder.decode(packet, 960, out).unwrap(), 960);
+                }
+                out
+            })
+            .collect();
+        let handle = connect_for_test(true, 3, 16);
+        let queue = |command: *const CommandId| {
+            assert_eq!(
+                XApuEnqueueCommand(handle, command, std::ptr::null_mut()),
+                S_OK
+            );
+        };
+        for round in 0..24usize {
+            let (stream, s) = (round % 3, round * 7 % 4);
+            // Played whole, or cut off.
+            let n = [8, 3, 8, 5][round % 4];
+            if round < 3 {
+                activate(handle, stream as u32, 0);
+            } else if round % 5 == 0 {
+                queue(&id(DEACTIVATE, stream as u32));
+                activate(handle, stream as u32, 0);
+            } else {
+                queue(&id(RESET, stream as u32));
+            }
+            let mut out = vec![0f32; 1920 * n];
+            for (packet, out) in sounds[s].iter().zip(out.chunks_mut(1920)) {
+                let command = process_command(stream as u32, 0, packet, out);
+                queue((&raw const command).cast());
+            }
+            let mut left = n + 1 + usize::from(round >= 3 && round % 5 == 0);
+            while left > 0 {
+                wait_ready(handle, 1);
+                let error = dequeue(handle).error;
+                assert_eq!(error, S_OK);
+                left -= 1;
+            }
+            assert!(out == alone[s][..1920 * n], "round {round}");
+        }
+        assert_eq!(XApuDisconnect(handle), S_OK);
+    }
+
+    /// What a stream's start and a cached packet cost (`--ignored
+    /// --nocapture`, with `VICTORY_APU_QUICK=0` for the old way).
+    #[test]
+    #[ignore = "a measurement"]
+    fn speed() {
+        const STREAMS: u32 = 64;
+        let sound = packets(410.0, 12);
+        let handle = connect_for_test(true, STREAMS, 16);
+        let mut out = vec![0f32; 1920 * STREAMS as usize];
+        let drain = |n: u32| {
+            for _ in 0..n {
+                let mut result = std::mem::MaybeUninit::<ApuResult>::zeroed();
+                while XApuDequeueResult(handle, result.as_mut_ptr()) == PENDING_RESULTS {
+                    std::hint::spin_loop();
+                }
+            }
+        };
+        let (mut start, mut queue, mut all) = (f64::MAX, f64::MAX, f64::MAX);
+        for _ in 0..40 {
+            let at = Instant::now();
+            for s in 0..STREAMS {
+                activate(handle, s, 0);
+            }
+            drain(STREAMS);
+            start = start.min(at.elapsed().as_secs_f64());
+            for packet in &sound {
+                let at = Instant::now();
+                for (s, out) in out.chunks_mut(1920).enumerate() {
+                    let command = process_command(s as u32, 0, packet, out);
+                    XApuEnqueueCommand(handle, (&raw const command).cast(), std::ptr::null_mut());
+                }
+                let queued = at.elapsed().as_secs_f64();
+                drain(STREAMS);
+                queue = queue.min(queued);
+                all = all.min(at.elapsed().as_secs_f64());
+            }
+            for s in 0..STREAMS {
+                XApuEnqueueCommand(handle, &id(DEACTIVATE, s), std::ptr::null_mut());
+            }
+            drain(STREAMS);
+        }
+        let us = |t: f64| t * 1e6 / f64::from(STREAMS);
+        println!(
+            "quick {}: start {:.2} us, cached packet queued in {:.2} us, done in {:.2} us",
+            quick(),
+            us(start),
+            us(queue),
+            us(all)
+        );
+        let mut parts = [f64::MAX; 2];
+        for _ in 0..200 {
+            let at = Instant::now();
+            let mut decoder = Box::new(OpusDecoder::new(48_000, 1).unwrap());
+            parts[0] = parts[0].min(at.elapsed().as_secs_f64() * 1e6);
+            let at = Instant::now();
+            let _ = decoder.reset_state();
+            parts[1] = parts[1].min(at.elapsed().as_secs_f64() * 1e6);
+        }
+        println!(
+            "a mono decoder made {:.2} us, reset {:.2} us",
+            parts[0], parts[1]
+        );
+        assert_eq!(XApuDisconnect(handle), S_OK);
     }
 
     #[test]
