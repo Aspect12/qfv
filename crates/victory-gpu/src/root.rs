@@ -78,6 +78,66 @@ fn host_export(cache: &OnceLock<Option<usize>>, name: &CStr) -> Option<usize> {
     })
 }
 
+/// Root signature flags a host `d3d12.dll` older than Windows 11's refuses
+/// with `E_INVALIDARG` (CBV_SRV_UAV_HEAP_DIRECTLY_INDEXED 0x400 and
+/// SAMPLER_HEAP_DIRECTLY_INDEXED 0x800). The title sets them on most of its
+/// root signatures; a refusal makes it drop the program, silently, and it
+/// later reads the null program (image+0xb5a5f8). They are taken out for
+/// the host's call and written back into the blob it returns.
+const NEWER_HOST_FLAGS: u32 = 0xc00;
+
+/// Writes `flags` into the flags word of the `RTS0` part of the host's
+/// blob (`ID3DBlob`: pointer at slot 0x18, size at 0x20).
+fn restore_flags(blob: *mut c_void, flags: u32) {
+    if blob.is_null() || flags == 0 {
+        return;
+    }
+    // SAFETY: a COM object the host just made: its first word is its table
+    // of functions, GetBufferPointer fourth and GetBufferSize fifth.
+    let (data, size) = unsafe {
+        let table = *blob.cast::<*const usize>();
+        let pointer: unsafe extern "system" fn(*mut c_void) -> *mut u8 =
+            std::mem::transmute(*table.add(3));
+        let length: unsafe extern "system" fn(*mut c_void) -> usize =
+            std::mem::transmute(*table.add(4));
+        (pointer(blob), length(blob))
+    };
+    if data.is_null() || size < 32 {
+        return;
+    }
+    // SAFETY: the blob's own bytes, `size` of them, ours until the title gets it.
+    let bytes = unsafe { std::slice::from_raw_parts_mut(data, size) };
+    let word = |b: &[u8], at: usize| -> Option<usize> {
+        Some(u32::from_le_bytes(b.get(at..at + 4)?.try_into().ok()?) as usize)
+    };
+    if &bytes[0..4] != b"DXBC" {
+        return;
+    }
+    let Some(count) = word(bytes, 28) else { return };
+    for i in 0..count {
+        let Some(at) = word(bytes, 32 + 4 * i) else {
+            return;
+        };
+        if bytes.get(at..at + 4) == Some(b"RTS0") {
+            // Part header 8 bytes; then version, parameter count and offset,
+            // sampler count and offset, flags.
+            let field = at + 8 + 20;
+            if let Some(old) = word(bytes, field) {
+                bytes[field..field + 4].copy_from_slice(&((old as u32) | flags).to_le_bytes());
+                static TOLD: std::sync::atomic::AtomicBool =
+                    std::sync::atomic::AtomicBool::new(false);
+                if !TOLD.swap(true, std::sync::atomic::Ordering::Relaxed) {
+                    tracing::info!(
+                        flags = format_args!("{flags:#x}"),
+                        "root signatures: flags the host's serializer may refuse are kept from it and written back into its blob"
+                    );
+                }
+            }
+            return;
+        }
+    }
+}
+
 fn without_console_flags(desc: Desc) -> Desc {
     if desc.flags & CONSOLE_FLAGS != 0 {
         tracing::debug!(
@@ -107,15 +167,17 @@ pub extern "system" fn serialize(
         tracing::warn!("no host d3d12.dll to serialize root signatures");
         return E_NOTIMPL;
     };
+    let kept = desc.flags & NEWER_HOST_FLAGS;
+    let mut host = without_console_flags(desc);
+    host.flags &= !NEWER_HOST_FLAGS;
     // SAFETY: the export has this signature; it takes what the title passed.
-    unsafe {
-        std::mem::transmute::<usize, Serialize>(address)(
-            &without_console_flags(desc),
-            version,
-            blob,
-            error,
-        )
+    let result =
+        unsafe { std::mem::transmute::<usize, Serialize>(address)(&host, version, blob, error) };
+    if result >= 0 && !blob.is_null() {
+        // SAFETY: the title's out pointer, just written by the host.
+        restore_flags(unsafe { *blob }, kept);
     }
+    result
 }
 
 /// `d3d12_xs!D3D12SerializeVersionedRootSignature`.
@@ -133,12 +195,18 @@ pub extern "system" fn serialize_versioned(
         tracing::warn!("no host d3d12.dll to serialize root signatures");
         return E_NOTIMPL;
     };
-    let desc = VersionedDesc {
-        desc: without_console_flags(desc.desc),
-        ..desc
-    };
+    let kept = desc.desc.flags & NEWER_HOST_FLAGS;
+    let mut host = without_console_flags(desc.desc);
+    host.flags &= !NEWER_HOST_FLAGS;
+    let desc = VersionedDesc { desc: host, ..desc };
     // SAFETY: the export has this signature; it takes what the title passed.
-    unsafe { std::mem::transmute::<usize, SerializeVersioned>(address)(&desc, blob, error) }
+    let result =
+        unsafe { std::mem::transmute::<usize, SerializeVersioned>(address)(&desc, blob, error) };
+    if result >= 0 && !blob.is_null() {
+        // SAFETY: the title's out pointer, just written by the host.
+        restore_flags(unsafe { *blob }, kept);
+    }
+    result
 }
 
 type Deserialize =
@@ -320,5 +388,48 @@ mod tests {
             serialize_versioned(std::ptr::null(), &mut blob.cast_mut().cast(), &mut error),
             E_INVALIDARG
         );
+    }
+
+    /// The flags word of the `RTS0` part of a serialized root signature.
+    fn blob_flags(bytes: &[u8]) -> Option<u32> {
+        let word = |at: usize| Some(u32::from_le_bytes(bytes.get(at..at + 4)?.try_into().ok()?));
+        (0..word(28)? as usize).find_map(|i| {
+            let at = word(32 + 4 * i)? as usize;
+            (bytes.get(at..at + 4)? == b"RTS0").then(|| word(at + 8 + 20))?
+        })
+    }
+
+    /// The directly indexed heap flags (0x400, 0x800), which Windows 10's
+    /// `d3d12.dll` refuses: both entry points serialize on any host, and
+    /// the blob carries the flags the title asked for.
+    #[cfg(windows)]
+    #[test]
+    fn directly_indexed_heap_flags_serialize_on_any_host() {
+        let read = |blob: *mut c_void| {
+            let blob = blob.cast_const().cast::<Object>();
+            let data = slot::<extern "system" fn(This) -> *const u8>(blob, 0x18)(blob);
+            let size = slot::<extern "system" fn(This) -> usize>(blob, 0x20)(blob);
+            // SAFETY: the blob's bytes, alive until its release below.
+            let flags = blob_flags(unsafe { std::slice::from_raw_parts(data, size) });
+            slot::<extern "system" fn(This) -> u32>(blob, 0x10)(blob);
+            flags
+        };
+        for flags in [0x400, 0x800, 0x0100_0c01] {
+            let desc = Desc {
+                parameter_count: 0,
+                parameters: std::ptr::null(),
+                sampler_count: 0,
+                samplers: std::ptr::null(),
+                flags,
+            };
+            let kept = Some(flags & !CONSOLE_FLAGS);
+            let (mut blob, mut error) = (std::ptr::null_mut(), std::ptr::null_mut());
+            let versioned = VersionedDesc { version: 2, desc };
+            assert_eq!(serialize_versioned(&versioned, &mut blob, &mut error), S_OK);
+            assert_eq!(read(blob), kept);
+            let mut blob = std::ptr::null_mut();
+            assert_eq!(serialize(&desc, 1, &mut blob, &mut error), S_OK);
+            assert_eq!(read(blob), kept);
+        }
     }
 }
