@@ -622,6 +622,10 @@ impl Textures {
             "VICTORY_VK_CLASS_B_GPU_DETILE",
             on
         ));
+        victory_vk::tex::set_class_c_gpu_detile(crate::toggled!(
+            "VICTORY_VK_CLASS_C_GPU_DETILE",
+            on
+        ));
         victory_mem::guard::set_keep_open(crate::toggled!("VICTORY_VK_KEEP_OPEN", on));
         victory_vk::tex::set_class_a_wc_scratch(class_a_wc_scratch_on());
         // H24: the submitter's 10 s `hook_split` (the ring sync with its

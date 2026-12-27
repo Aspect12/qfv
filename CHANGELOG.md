@@ -5,6 +5,7 @@ All notable changes to QFV are documented in this file.
 ## Unreleased
 
 - **Duty-cycled, starvation-aware `VICTORY_HOOK_STREAM_LATE` + lower late DirectStorage worker priority (`VICTORY_DSTORAGE_LATE_PRIO=1`):** Moves priority changes onto the watcher thread (lock-aware with `victory_mem::ceiling`), only boosts late passes (>80 ms) whose CPU share fell below 30% in 12 ms / 24 ms bursts at `+2` (`VICTORY_HOOK_STREAM_LATE_PRIO=2`), and runs late DirectStorage workers at `+1`. Keeps roads and murals crisp on dense-city drives while gaining `+2.9 fps` (`−3.2 ms` mean, `−4.4 ms` p90, `−19%` disk I/O, `−146 MB` peak VRAM) over the v0.4.1 tune.
+- **Fixed the startup crash and 1–5 fps on some RTX 50-series + Intel systems (`VICTORY_VK_CLASS_C_GPU_DETILE`, on by default; `=0` turns it off):** Tiled textures in the title's card memory (Class C) were read back over PCIe by the CPU before every upload. Where such reads run at 30–100 MB/s, one texture walk could hold the submit thread for up to 29 s, and the title's watchdog then ended the process at `+0x2215c35`. A compute shader now untiles them on the card, straight from that memory, including small mips and rows that are not whole words. The `vk h31 tex_hook` log line shows how Class C textures went (`class_c=`). Found and fixed by [@Magn-coder](https://github.com/Magn-coder) ([#7](https://github.com/lewisdoesstuff/QFV/issues/7), also reported in [#6](https://github.com/lewisdoesstuff/QFV/issues/6)).
 
 ## v0.4.1 — 2026-12-26
 

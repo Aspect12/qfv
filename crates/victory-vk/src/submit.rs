@@ -1398,6 +1398,15 @@ fn maybe_log_submit_sub() {
                         crate::tex::take_gpu_detile_ways()
                     )
                 },
+                // How class C jobs went (`VICTORY_VK_CLASS_C_GPU_DETILE`):
+                // `card` detiled from the BAR arena, `linear` copied from
+                // it, the rest read by the CPU across the bus, by reason.
+                // Their bytes: `class_c` on `vk h31 tex_hook`.
+                class_c_detile = %format_args!(
+                    "on={} ways={}",
+                    crate::tex::class_c_gpu_detile_on(),
+                    crate::tex::take_class_c_detile_ways()
+                ),
                 // vk-submit-pace: the cap (items, 0 off), the waits, and per
                 // queue g/c/t the items in flight after a title batch's
                 // submit (peak/mean), and graphics' at each present.

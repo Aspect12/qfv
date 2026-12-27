@@ -56,10 +56,10 @@
 //! glyph cache) whose bytes lie in a placed BAR arena is copied on the card
 //! (`victory_vk::tex`'s class C branch: a `vkCmdCopyBuffer` out of the
 //! arena's buffer, `vram::class_c_card_read`), with no CPU read of the BAR,
-//! so it is refreshed every [`CARD_INTERVAL`] frame. A tiled one is read
-//! from the BAR on the CPU and detiled there (the GPU detile,
-//! `VICTORY_VK_GPU_DETILE`, is gone since 5568bde78), so it runs at most once
-//! every [`CPU_INTERVAL`] frames per texture
+//! so it is refreshed every [`CARD_INTERVAL`] frame. A tiled one is detiled
+//! on the card too now (`VICTORY_VK_CLASS_C_GPU_DETILE`), but a layout the
+//! shader does not know is still read from the BAR on the CPU, so a tiled one
+//! runs at most once every [`CPU_INTERVAL`] frames per texture
 //! (`VICTORY_VK_CLASS_C_REFRESH_INTERVAL=<frames>` overrides that, at least
 //! 1). Until 12-13 every texture waited [`CPU_INTERVAL`], the glyph cache
 //! too.
