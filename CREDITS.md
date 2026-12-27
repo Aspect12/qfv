@@ -90,6 +90,23 @@ hashes in those comments identify the exact revisions.
   `block_arena`). It names VODKA, rinsrevenge, Kestrel Next, Darner,
   larp-more-better, leonida, sov87 and Legend as the finders of the faults. The
   code here is our own, written from the title's behaviour.
+- **[PengVIn](https://git.gtahub.st/Panzanella/PengVIn)** (`868b0c8`,
+  GPL-3.0-or-later): the in-place weather fixes, the rain fix, and the rain
+  height range (`title_hooks/fixes/weather.rs`, `rain.rs`, `rain_range.rs`, from
+  its `weather.rs`, `rain.rs` and `rainrange.rs`). It has the last two from
+  **VODKA** v0.9.0-rc.4 (GPL-3.0-or-later).
+- **[Tequila](https://github.com/recompdev/tequila)** (`be81e62`, `207a096`,
+  GPL-3.0-or-later): when a weather lock counts as left behind, which types and
+  states are the story's, and the title's weather lock.
+- **[sov87/larp-weather-fix](https://github.com/sov87/larp-weather-fix)**
+  (`4a675df`, GPL-3.0-or-later): the places in the title and the faults behind
+  the weather fix, on which both of the above build.
+- **[LarpCity's larp](https://git.gtahub.st/github/git.larpcity.xyz--larpcity--larp)**
+  (`507b0b8b`, GPL-3.0-or-later): taking a lock of the title's without waiting
+  (`weather/rain.rs`), and the rain height range (`rainrange.rs`).
+- **[KetcappDev/Larp-Universal-Rain-Fix](https://github.com/KetcappDev/Larp-Universal-Rain-Fix)**
+  (`ec173d9`, MIT): the finding that the seasons' rain types can borrow a rainy
+  sky preset. No code of it is used.
 - **yuriko**: the setting behind the `release-thin` profile.
 - Pull requests merged into this fork earlier: #305 by Flyander, #648 and #670
   by Jonirulah, #747 by AscilCH, and #999 by cxy0072019-sketch, which ports a

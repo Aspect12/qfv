@@ -203,6 +203,57 @@ on `tests/title_fixes.rs`, which makes each of them in the title's own code.
 | `VICTORY_FIX_RANGE_LOCK` | Two job threads can resize the same range at once, which breaks the allocator's list (a hang or a crash) | One lock around the whole step |
 | `VICTORY_FIX_ELEMENT_POOL` | A full pool of elements traps | It answers "none", as for an unknown element |
 
+### Fixes: the weather
+
+The title has these faults on the consoles too. They are **on by default** and
+switched like the fixes above, but they do change what is on screen.
+`VICTORY_BENCH` leaves the first two out, because a benchmark is compared with
+runs of other builds. Their own switch (`=1`) brings them back there.
+`VICTORY_TITLE_FIXES=1` does not.
+
+| Switch | Fault | Change |
+|---|---|---|
+| `VICTORY_FIX_WEATHER` | A weather that a script forced can stay for days of the game, or for good | The way back to the schedule is mended, and a lock that a script left behind is let go |
+| `VICTORY_FIX_RAIN` | Most of the seasons' wet types have a sky without falling rain: the ground gets wet and nothing falls | They borrow the sky and the atmosphere of the base type of their kind, and the rain gets the strength of the blend |
+| `VICTORY_FIX_RAIN_RANGE` | In rain, a map of heights can be read with the next frame's top and bottom, and the fog on the ground jumps for a frame | The two are copied together with the frame's view |
+
+`VICTORY_FIX_WEATHER` does five things:
+
+- The end of the hold after a release is worked out from the clock that the
+  title compares it with, which has the schedule's offsets of days and time.
+- The day before the schedule's first is its last.
+- A script's `CLEAR_WEATHER_TYPE_PERSIST` during a timed change keeps that change
+  from forcing its type at the end.
+- A hold that is over ends while a type is forced, too.
+- A lock left behind goes back to the schedule in the way of the script's own
+  "clear": two minutes of play after the mission that it came from, or after ten
+  minutes if it came without one.
+
+A lock is never let go in a mission or a cutscene, while a change, a blend or a
+hold is under way, or if its type is not an ordinary one. Hurricanes, tropical
+storms, hail, sandstorms and types of a kind that is not known belong to the
+story and stay for as long as the story leaves them. If a lock is back within ten
+seconds, a script still sets it, and it is left alone. The release takes both of
+the title's locks on this data (the weather's and the scripts') and never waits
+for them.
+
+Some ports of this fix also set the season by the story's progress. QFV does not:
+the season is part of the save. The mended paths are the title's own, so a save
+made afterwards holds what the title itself would have written.
+
+`VICTORY_FIX_RAIN` writes to the title's memory only and puts everything back
+when the wet type leaves the screen, and in missions and cutscenes. The first two
+fixes share one detour of the title's weather update, and either works without
+the other.
+
+To see the rain fix in a benchmark route, hold a wet type of a season (such as
+winter's shower, `hold-weather 0x29fedf36`) and set `VICTORY_FIX_RAIN=1`. The
+types that a route can name (`RAIN` is `0x54a69840`) are base types, which have
+rain of their own.
+
+Ported from PengVIn, Tequila, LarpCity's `larp` and `sov87/larp-weather-fix`; see
+[CREDITS.md](../CREDITS.md).
+
 ## Tried and dropped
 
 | Hook | Why |

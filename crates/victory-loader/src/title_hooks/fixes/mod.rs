@@ -1,9 +1,15 @@
-//! Faults of the title's own that crash or hang it, mended.
+//! Faults of the title's own, mended.
 //!
-//! Each is a race or an unchecked answer that a console seldom meets and a PC,
-//! with its other timing, meets more often. The change is the smallest that
-//! ends the fault, mostly along a way that the title already has. None changes
-//! the picture or the game.
+//! The first six crash or hang it. Each is a race or an unchecked answer that a
+//! console seldom meets and a PC, with its other timing, meets more often. The
+//! change is the smallest that ends the fault, mostly along a way that the title
+//! already has. None changes the picture or the game.
+//!
+//! The last three are faults of its weather, on a console too. They do change
+//! the picture: that is what they are for. A benchmark compares pictures and
+//! frame times with those of other builds, so [`NOT_IN_A_BENCH`] names the two
+//! that change which weather there is; `VICTORY_BENCH` leaves them out unless
+//! their own switch asks for them.
 //!
 //! | Switch | Fault |
 //! |---|---|
@@ -13,6 +19,9 @@
 //! | `VICTORY_FIX_REFLECT_DOUBLE_FREE` | [`reflect_free`]: reflection buffers are freed twice |
 //! | `VICTORY_FIX_RANGE_LOCK` | [`range_lock`]: two threads resize the same range |
 //! | `VICTORY_FIX_ELEMENT_POOL` | [`element_pool`]: a full pool traps |
+//! | `VICTORY_FIX_WEATHER` | [`weather`]: a forced weather does not let go |
+//! | `VICTORY_FIX_RAIN` | [`rain`]: rain types of the seasons without rain |
+//! | `VICTORY_FIX_RAIN_RANGE` | [`rain_range`]: a height map read with the next frame's range |
 //!
 //! All are on ([`ON`]). A fix's own switch (`=0`) leaves it out, and
 //! [`GROUP`]`=0` leaves out all that have no switch of their own set.
@@ -21,8 +30,12 @@ pub mod comp_null;
 pub mod element_pool;
 pub mod frame_pool;
 pub mod mixer_lock;
+pub mod rain;
+pub mod rain_range;
 pub mod range_lock;
 pub mod reflect_free;
+pub mod weather;
+mod weather_update;
 
 use super::{Class, Hook, is_off};
 
@@ -39,10 +52,22 @@ const ON: &[&str] = &[
     "reflect-double-free",
     "range-lock",
     "element-pool",
+    "weather",
+    "rain",
+    "rain-range",
 ];
+
+/// Set to a route's file, it runs a benchmark.
+const BENCH: &str = "VICTORY_BENCH";
+
+/// The fixes that a benchmark goes without unless their own switch is set.
+const NOT_IN_A_BENCH: &[&str] = &["weather", "rain"];
 
 /// Whether `hook` is on though its own switch is not set.
 pub(super) fn by_default(hook: &Hook, env: &dyn Fn(&str) -> Option<String>) -> bool {
+    if NOT_IN_A_BENCH.contains(&hook.name) && env(BENCH).is_some() {
+        return false;
+    }
     match env(GROUP) {
         Some(v) if hook.class == Class::Fix => !is_off(&v),
         _ => ON.contains(&hook.name),
@@ -65,7 +90,7 @@ mod tests {
             .is_some()
         };
         let fixes = HOOKS.iter().filter(|h| h.class == Class::Fix);
-        assert_eq!(fixes.clone().count(), 6);
+        assert_eq!(fixes.clone().count(), 9);
         // The speed hooks have a switch of their own: out of the way.
         let speed_off = ("VICTORY_TITLE_HOOKS", "0");
         for h in HOOKS {
@@ -93,7 +118,39 @@ mod tests {
 
     #[test]
     fn every_default_names_a_hook() {
-        assert!(ON.iter().all(|n| HOOKS.iter().any(|h| h.name == *n)));
+        let mut names = ON.iter().chain(NOT_IN_A_BENCH);
+        assert!(names.all(|n| HOOKS.iter().any(|h| h.name == *n)));
+    }
+
+    #[test]
+    fn a_benchmark_keeps_its_weather_unless_told_otherwise() {
+        let ask = |name: &str, env: &[(&str, &str)]| {
+            let hook = HOOKS.iter().find(|h| h.name == name).unwrap();
+            let read = |n: &str| Some(env.iter().find(|(k, _)| *k == n)?.1.to_owned());
+            asked(hook, &read).is_some()
+        };
+        let bench = (BENCH, "routes/house.txt");
+        for (name, switch) in [
+            ("weather", "VICTORY_FIX_WEATHER"),
+            ("rain", "VICTORY_FIX_RAIN"),
+        ] {
+            assert!(ask(name, &[]));
+            assert!(!ask(name, &[bench]));
+            // The group is not the fix's own switch.
+            assert!(!ask(name, &[bench, (GROUP, "1")]));
+            assert!(ask(name, &[bench, (switch, "1")]));
+            assert!(ask(name, &[bench, (switch, "1"), (GROUP, "0")]));
+            assert!(!ask(name, &[bench, (switch, "0")]));
+            assert!(!ask(name, &[(switch, "0")]));
+        }
+        // Each by its own switch only.
+        assert!(!ask("rain", &[bench, ("VICTORY_FIX_WEATHER", "1")]));
+        assert!(!ask("weather", &[bench, ("VICTORY_FIX_RAIN", "1")]));
+        // The others are as without a benchmark.
+        for name in ON.iter().filter(|n| !NOT_IN_A_BENCH.contains(n)) {
+            assert!(ask(name, &[bench]), "{name}");
+        }
+        assert!(!ask("rain-range", &[("VICTORY_FIX_RAIN_RANGE", "0")]));
     }
 
     /// The heap feed writes over the end of the same function.

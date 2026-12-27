@@ -11,7 +11,7 @@
 //! |---|---|
 //! | [`Class::Parity`] | same picture, same game: on by default, measured on a real PC |
 //! | [`Class::Tier`] | gives up something visible for speed: opt-in only, but for [`vram_budget`] |
-//! | [`Class::Fix`] | mends a crash or a hang of the title's own ([`fixes`]): on by default |
+//! | [`Class::Fix`] | mends a fault of the title's own ([`fixes`]): on by default |
 //! | [`Class::Probe`] | changes nothing, writes a figure to the log |
 //!
 //! `VICTORY_TITLE_HOOKS=0` leaves every parity hook out; a hook's own switch
@@ -96,6 +96,9 @@ pub const HOOKS: &[&Hook] = &[
     &fixes::reflect_free::HOOK,
     &fixes::range_lock::HOOK,
     &fixes::element_pool::HOOK,
+    &fixes::weather::HOOK,
+    &fixes::rain::HOOK,
+    &fixes::rain_range::HOOK,
     &shared_table_race::HOOK,
 ];
 
