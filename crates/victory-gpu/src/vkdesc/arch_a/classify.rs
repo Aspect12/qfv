@@ -114,6 +114,8 @@ pub(super) struct Cx<'a> {
     /// V5 is on for this staging (`img::v5_on`), and its frame.
     pub(super) v5: bool,
     pub(super) frame: u32,
+    /// `VICTORY_VK_ARCH_A_LEAN` (`stage::lean_on`).
+    pub(super) lean: bool,
 }
 
 /// A dictionary record's plan as the card makes it ([`dict_plan`]).
@@ -268,6 +270,69 @@ fn texel_entry_holds(cx: Cx<'_>, xg: &XlatGpu, i: u32, generation: u32) -> bool 
 /// in the sweep's range (V4: a texture view is the card's only there).
 #[inline]
 pub(super) fn classify(
+    cx: Cx<'_>,
+    w: &Writer<'_>,
+    xg: &XlatGpu,
+    x: &XCore,
+    words: [u32; 3],
+    ring: bool,
+) -> Class {
+    if cx.lean && words[0] == crate::descriptor::VIEW_TAG {
+        match words[2] >> 30 {
+            0 => {
+                if let Some(c) = known(cx, w.serial(), x, words, ring) {
+                    return c;
+                }
+            }
+            3 if cx.v5 && ring => return img::placed::classify(cx, w, xg, x, words),
+            _ => {}
+        }
+    }
+    classify_any(cx, w, xg, x, words, ring)
+}
+
+/// The class of a table entry's record that the card has already, as
+/// [`classify_any`] tells and stamps it (nearly every one: its frame of some
+/// hundred bytes and all its cases cost each more than this). `None`: not such
+/// a one, or a typed view, whose address is looked at.
+#[inline]
+pub(super) fn known(
+    cx: Cx<'_>,
+    serial: u64,
+    x: &XCore,
+    words: [u32; 3],
+    ring: bool,
+) -> Option<Class> {
+    let (i, generation) = (words[1], words[2]);
+    if i as usize >= img::placed::OWN_BASE || !crate::descriptor::record_still_names(words) {
+        return None;
+    }
+    let st = x.dict_state[i as usize].load(std::sync::atomic::Ordering::Acquire);
+    if st >> 8 != u64::from(generation) || st & 3 != D_CARD {
+        return None;
+    }
+    let image = match (st >> 2 & 0x3f) as u8 {
+        WC_PLAIN | WC_NULL | WC_NULL_IMG => false,
+        img::WC_IMG if ring => true,
+        img::WC_IMG_U if ring && cx.v5 => true,
+        _ => return None,
+    };
+    if image {
+        img::met(i, cx.frame);
+    }
+    let use_ = &x.dict_use[i as usize * 2 + (generation & 1) as usize];
+    if use_.load(Relaxed) != serial {
+        use_.store(serial, Relaxed);
+    }
+    Some(Class::Card {
+        texel: false,
+        img: image,
+    })
+}
+
+/// [`classify()`] of any record.
+#[inline(never)]
+fn classify_any(
     cx: Cx<'_>,
     w: &Writer<'_>,
     xg: &XlatGpu,
