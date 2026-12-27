@@ -167,6 +167,9 @@ pub(crate) enum Dest {
     Pages = 2,
 }
 
+/// Set in `DEST` while a destination is being filled ([`writing_to`]).
+const FILLING: u8 = 4;
+
 thread_local! {
     static WORKER: Cell<bool> = const { Cell::new(false) };
     static DEST: Cell<u8> = const { Cell::new(0) };
@@ -200,10 +203,17 @@ pub(crate) fn timed<R>(phase: Phase, bytes: usize, f: impl FnOnce() -> R) -> R {
 
 /// Runs `f` with decodes counted against `dest`.
 pub(crate) fn writing_to<R>(dest: Dest, f: impl FnOnce() -> R) -> R {
-    let before = DEST.with(|d| d.replace(dest as u8));
+    let before = DEST.with(|d| d.replace(dest as u8 | FILLING));
     let r = f();
     DEST.with(|d| d.set(before));
     r
+}
+
+/// Whether this thread fills a request's destination that is memory of ours: a
+/// buffer, or our own view of a section. (Not a title address.)
+pub(crate) fn writes_to_ours() -> bool {
+    let d = DEST.with(Cell::get);
+    d == FILLING | Dest::Buffer as u8 || d == FILLING | Dest::Pages as u8
 }
 
 /// The inflate or BCPack phase for where this thread writes now.
@@ -214,7 +224,7 @@ pub(crate) fn decode_phase(bcpack: bool) -> Phase {
         Phase::InflatePages,
     ];
     const BCPACK: [Phase; 3] = [Phase::BcpackBuffer, Phase::BcpackPlain, Phase::BcpackPages];
-    let d = DEST.with(Cell::get).min(2) as usize;
+    let d = (DEST.with(Cell::get) & !FILLING).min(2) as usize;
     if bcpack { BCPACK[d] } else { INFLATE[d] }
 }
 

@@ -154,6 +154,16 @@ pub(super) fn split() -> bool {
     crate::toggled!("VICTORY_VK_MIPS_SPLIT", on)
 }
 
+/// `VICTORY_VK_MIPS_WAKE_TRIM` (on; `=0`: as before): the worker is woken for
+/// a queued handle only. Before, the title's threads woke it at every change
+/// issued, though its reads were still to land, and the DirectStorage workers
+/// at every read landed, though others of the change were not: a system call
+/// for the waker, and for the worker a turn with the records' exclusive lock
+/// (which the title's hooks and every landing take) to find nothing.
+pub(super) fn wake_trim() -> bool {
+    crate::toggled!("VICTORY_VK_MIPS_WAKE_TRIM", on)
+}
+
 /// Wakes the worker.
 pub(super) fn wake() {
     *WORK_FLAG.lock().unwrap_or_else(|e| e.into_inner()) = true;

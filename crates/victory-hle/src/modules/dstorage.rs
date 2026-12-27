@@ -38,6 +38,7 @@ mod io;
 mod late;
 mod latency;
 pub(crate) mod prof;
+mod reuse;
 mod w27b;
 use prof::{Dest, Phase};
 
@@ -2085,6 +2086,7 @@ impl Lanes {
             tracing::info!("{}", batch::line(info_elapsed));
             // zero-popin: Submit to start and to done, by class.
             tracing::info!("{}", latency::line());
+            tracing::info!("{}", reuse::line());
             self.info = Default::default();
         }
         let since = *self.since.get_or_insert(started);
@@ -2656,9 +2658,11 @@ fn execute_in(request: &Request, buffers: &mut io::Buffers) -> Result<Option<Def
         // frame, with the D3D12 host's guards, which could close again
         // after `kernel_will_write`). It is read beside and copied in: our
         // copy faults into the guard like the title's own writes.
+        // (Not into a view of our own, which no guard closes: the kernel
+        // writes there as it does for physical pages.)
         let bounce = options & (PAGE_DESTINATION | MEMORY_SOURCE) == 0;
         into_destination(request, size, |out| {
-            if !bounce {
+            if !bounce || in_place() {
                 return read_into(request, out).map(|()| size);
             }
             // (Bytes read ahead are copied in from their read's buffer.)
@@ -2682,6 +2686,14 @@ fn execute_in(request: &Request, buffers: &mut io::Buffers) -> Result<Option<Def
     let mut held = None;
     let source = read_source(request, &mut buffers.source, &mut held)
         .map_err(|hr| fail(hr, "reading the source"))?;
+    if options & MEMORY_SOURCE == 0 {
+        reuse::note(
+            request.source as usize,
+            request.offset,
+            request.source_size,
+            size as u64,
+        );
+    }
     // The console's order: zlib first, then BCPack.
     let source = if bc != 0 && options & ZLIB != 0 {
         let packed = io::reused_prefix(
@@ -2770,8 +2782,11 @@ const STAGE_KEPT_BYTES: usize = 1 << 20;
 /// Only the returned length is copied, so bytes past a short stream stay
 /// as they were. A stream that fails is inflated again in place, so a
 /// failure leaves the destination as an in-place inflate does.
+///
+/// A destination that is known to be the processor's own memory is inflated
+/// in place ([`in_place`]).
 fn inflate_to_destination(source: &[u8], out: &mut [u8]) -> Result<usize, HRESULT> {
-    if !inflate_stage() {
+    if !inflate_stage() || (in_place() && INFLATE_SHORT.load(Ordering::Relaxed) == 0) {
         return inflate(source, out);
     }
     thread_local! {
@@ -2814,6 +2829,25 @@ fn inflate_to_destination(source: &[u8], out: &mut [u8]) -> Result<usize, HRESUL
     };
     prof::add(phase, started.elapsed(), bytes);
     staged.or_else(|_| inflate(source, out))
+}
+
+/// `VICTORY_DSTORAGE_IN_PLACE` (on; `=0`: as before): a request whose bytes go
+/// through our own view of a section, or into a buffer of ours that is written
+/// to the pages after, is inflated (or read) straight there, not beside first
+/// and copied. Both are plain cached memory of this process that no guard ever
+/// closes: a section is backed by the paging file, never by the card
+/// (`xmem::Section`), so neither reason to stage holds. A title address outside
+/// every view is staged still: it may be the card's memory.
+///
+/// A stream that ends short may have scratch of libdeflate's past its end
+/// ([`inflate`]), inside the request's own destination. The title's streams
+/// fill theirs exactly; from the first one that did not on, all are staged.
+fn in_place() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    prof::writes_to_ours()
+        && *ON.get_or_init(|| {
+            std::env::var("VICTORY_DSTORAGE_IN_PLACE").map_or(true, |v| v.trim() != "0")
+        })
 }
 
 /// Wave 20B (`VICTORY_W20B_BGCPU_OPT`): staging buffers for destinations
@@ -3209,7 +3243,7 @@ fn into_destination(
     };
     // Consecutive pages of one allocation (the usual case): written in
     // place through one view.
-    if let Some(mut window) = super::xmem::page_window(pages, offset, len) {
+    if let Some((mut window, written)) = super::xmem::page_window(pages, offset, len) {
         prof::kind(1, len);
         let filled = prof::writing_to(Dest::Pages, || fill(window.bytes())).map(drop);
         drop(window);
@@ -3218,7 +3252,10 @@ fn into_destination(
         // learn of the bytes only from this (upstream c75fdba, fork PR
         // #571). After a decode that failed part way too: what it wrote
         // is there.
-        prof::timed(Phase::PageNotify, 0, || pages_done(pages, offset, len));
+        prof::timed(Phase::PageNotify, 0, || match written {
+            Some(written) => written_done(written),
+            None => pages_done(pages, offset, len),
+        });
         return filled;
     }
     prof::kind(2, len);
@@ -4853,6 +4890,127 @@ mod tests {
                 inflate_to_destination(&packed, &mut out[..n - 1]),
                 Err(INVALID_DATA)
             );
+        }
+    }
+
+    /// In place only while a destination of ours is filled, with the bytes
+    /// the staged way gives; a title address is staged.
+    #[test]
+    fn inflate_in_place_is_for_memory_of_ours_only() {
+        assert!(!in_place(), "no destination");
+        let plain = mixed(200_000, 3);
+        let packed = compress_zlib(&plain);
+        for dest in [Dest::Buffer, Dest::Pages, Dest::Plain] {
+            let ours = !matches!(dest, Dest::Plain);
+            let mut out = vec![0x5Au8; plain.len()];
+            let n = prof::writing_to(dest, || {
+                assert_eq!(in_place(), ours);
+                inflate_to_destination(&packed, &mut out)
+            });
+            assert_eq!(n, Ok(plain.len()));
+            assert!(out == plain);
+            let bad = prof::writing_to(dest, || inflate_to_destination(&packed[..99], &mut out));
+            assert_eq!(bad, Err(INVALID_DATA));
+        }
+        assert!(!in_place(), "over again");
+    }
+
+    /// A raw file read into pages mapped at a title address, and into pages of
+    /// two allocations: read straight into our view, or into the buffer.
+    #[test]
+    fn raw_reads_land_in_views_in_place() {
+        use crate::modules::xmem;
+        let (mut a, mut b, mut n, mut m) = ([0usize; 2], [0usize; 1], 2, 1);
+        assert_eq!(
+            xmem::XMemAllocatePhysicalPages(0, &mut n, a.as_mut_ptr()),
+            1
+        );
+        assert_eq!(
+            xmem::XMemAllocatePhysicalPages(0, &mut m, b.as_mut_ptr()),
+            1
+        );
+        let pages = [a[0], a[1], b[0]];
+        let mapped = xmem::XMemVirtualAlloc(
+            std::ptr::null_mut(),
+            3 * PAGE,
+            0x2000 | 0x2040_0000, // reserve, 64 KiB pages
+            0,
+            0x04,
+        );
+        assert_eq!(
+            xmem::XMemMapPhysicalPages(mapped, 3, pages.as_ptr()),
+            mapped
+        );
+        let bytes = pattern(3 * PAGE);
+        let (_dir, file) = file_with(&bytes);
+        let (queue, array) = (new_queue(0), status_array(1));
+        // One page and a bit of one allocation, then across the two.
+        for (at, len) in [(7, PAGE + 100), (PAGE + 200, 2 * PAGE - 300)] {
+            let to = mapped.wrapping_byte_add(at);
+            enqueue(queue, &request(0, to, len, file, at as u64, len));
+        }
+        enqueue_status(queue, array, 0);
+        void(queue, 0x30);
+        assert_eq!(wait(array, 0), S_OK);
+        // SAFETY: three pages mapped read-write.
+        let seen = unsafe { std::slice::from_raw_parts(mapped.cast::<u8>(), 3 * PAGE) };
+        for (k, (&got, &want)) in seen.iter().zip(&bytes).enumerate() {
+            let read = (7..PAGE + 107).contains(&k) || (PAGE + 200..3 * PAGE - 100).contains(&k);
+            assert_eq!(got, if read { want } else { 0 }, "byte {k}");
+        }
+        assert_eq!(
+            xmem::XMemMapPhysicalPages(mapped, 3, std::ptr::null()),
+            mapped
+        );
+        assert_eq!(xmem::XMemFreePhysicalPages(3, pages.as_ptr()), 1);
+    }
+
+    /// `serial_in_place_speed -- --ignored --nocapture`: inflate into cold
+    /// destinations beside first against in place, on 1 and 4 threads.
+    #[test]
+    #[ignore]
+    fn serial_in_place_speed() {
+        const TOTAL: usize = 64 << 20;
+        for chunk in [64 << 10, 256 << 10] {
+            let packs: Vec<Vec<u8>> = (0..64)
+                .map(|k| compress_zlib_level(&mixed(chunk, k), 6))
+                .collect();
+            for threads in [1usize, 4] {
+                let mut took = [Vec::new(), Vec::new()];
+                for round in 0..40 {
+                    let dest = [Dest::Plain, Dest::Pages][round % 2];
+                    let mut out = vec![1u8; TOTAL];
+                    let t = std::time::Instant::now();
+                    std::thread::scope(|s| {
+                        for part in out.chunks_mut(TOTAL / threads) {
+                            let packs = &packs;
+                            s.spawn(move || {
+                                for (k, to) in part.chunks_mut(chunk).enumerate() {
+                                    let p = &packs[k % packs.len()];
+                                    let n =
+                                        prof::writing_to(dest, || inflate_to_destination(p, to));
+                                    assert_eq!(n, Ok(chunk));
+                                }
+                            });
+                        }
+                    });
+                    let ms = t.elapsed().as_secs_f64() * 1e3 * threads as f64;
+                    took[round % 2].push(ms / (TOTAL as f64 / 1e6));
+                }
+                took.iter_mut().for_each(|t| t.sort_by(f64::total_cmp));
+                let best = [took[0][0], took[1][0]];
+                let mid = [took[0][10], took[1][10]];
+                eprintln!(
+                    "chunk {:>3} KiB, {threads} threads: thread-ms a MB, best and median: staged {:.3} {:.3}, in place {:.3} {:.3} (x{:.2} x{:.2})",
+                    chunk >> 10,
+                    best[0],
+                    mid[0],
+                    best[1],
+                    mid[1],
+                    best[0] / best[1],
+                    mid[0] / mid[1]
+                );
+            }
         }
     }
 
