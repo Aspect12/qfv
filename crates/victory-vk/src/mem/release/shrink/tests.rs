@@ -206,6 +206,7 @@ fn city_cutscene_city(shrink: bool, pack: bool, pins: Option<u64>) -> [u64; 4] {
                         blocks,
                         frame: f,
                         frames: r.frames,
+                        rest: 250,
                     });
                 }
             }
@@ -561,4 +562,70 @@ fn vk_gpu_shrink_gives_cold_blocks_back_to_the_driver() {
         "a page that came back",
     );
     rig.finish();
+}
+
+/// What a scan of 45,000 backed pages (2.8 GB) takes of a processor when none
+/// of them is cold, in one hold and in the pieces of `vk-reclaim-scan` (less
+/// their pauses): what `scan::rest_ms` saves each time. Prints; asserts nothing
+/// about time.
+#[test]
+#[ignore]
+fn vk_cpu_p99_bench_reclaim_scan() {
+    const A: u64 = 1 << 34;
+    const PAGES: u64 = 45_000;
+    let window = Range::new(A, 1 << 33);
+    let e = Engine::new(window);
+    e.edit_ranges(|t| {
+        t.insert(
+            window,
+            Home {
+                class: Class::Section,
+                kind: Kind::CardOnly,
+                arena: ArenaId(1),
+                offset: 0,
+            },
+        )
+        .unwrap()
+    });
+    for n in 0..PAGES {
+        let page = PhysPage {
+            section: SectionId(7),
+            page: n as u32,
+        };
+        e.map(A + n * PAGE, page);
+    }
+    let plan = e.begin_submission(1, &[Range::new(A, PAGES * PAGE)]);
+    let backed: Vec<_> = (plan.back.iter().zip(0u32..))
+        .map(|(&p, i)| {
+            let (block, page) = (i / 64, i % 64);
+            (p, Backing { block, page })
+        })
+        .collect();
+    assert_eq!(backed.len() as u64, PAGES);
+    e.backed_many(&backed);
+    e.take_binds();
+    // The time this thread ran, ns (0: not known here).
+    let ran = || -> u64 {
+        std::fs::read_to_string("/proc/thread-self/schedstat")
+            .ok()
+            .and_then(|s| s.split(' ').next()?.parse().ok())
+            .unwrap_or(0)
+    };
+    let rule = rule(920, 512 * MB, 200 * MB, 30, true).unwrap();
+    for walk in [victory_mem::Walk::Whole, victory_mem::Walk::Pieces] {
+        let mut us = [Vec::new(), Vec::new()];
+        for _ in 0..40 {
+            let t = ran();
+            assert!(e.cold_for_reclaim_walk(300, 600, 2048, walk).is_empty());
+            let half = ran();
+            assert!(e.shrink_scan(300, rule, walk).0.is_empty());
+            us[0].push((half - t) / 1000);
+            us[1].push((ran() - half) / 1000);
+        }
+        us.iter_mut().for_each(|v| v.sort_unstable());
+        eprintln!(
+            "{walk:?}: a cold scan {} us, a shrink scan {} us of a processor",
+            us[0][20], us[1][20]
+        );
+    }
 }

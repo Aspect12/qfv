@@ -14,6 +14,7 @@ use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
+mod cow;
 mod extent_snap;
 
 /// Where a title buffer ends (its start is the table key).
@@ -41,6 +42,11 @@ static EXTENT_STALE_ASKS: AtomicU64 = AtomicU64::new(0);
 pub(crate) fn register(resource: usize, start: u64, len: u64) {
     let mut map = BUFFERS.write().unwrap_or_else(|e| e.into_inner());
     map.insert((start, resource), Entry { end: start + len });
+    if cow::on() {
+        // Before the count: who reads the count finds this table or a newer.
+        let count = BUFFERS_GEN.load(Ordering::SeqCst) + 1;
+        cow::added(count, (start, resource), start + len);
+    }
     // With the lock held: a count read under the lock is of this table.
     BUFFERS_GEN.fetch_add(1, Ordering::SeqCst);
 }
@@ -49,6 +55,10 @@ pub(crate) fn register(resource: usize, start: u64, len: u64) {
 pub(crate) fn unregister(resource: usize, start: u64) {
     let mut map = BUFFERS.write().unwrap_or_else(|e| e.into_inner());
     if map.remove(&(start, resource)).is_some() {
+        if cow::on() {
+            let count = BUFFERS_GEN.load(Ordering::SeqCst) + 1;
+            cow::removed(count, (start, resource));
+        }
         BUFFERS_GEN.fetch_add(1, Ordering::SeqCst);
     }
 }
@@ -107,12 +117,48 @@ fn extent_snapshot(count: u64) -> Option<Arc<extent_snap::Snap>> {
 /// walk below was the top hotspot of the render workers): a thread keeps the
 /// snapshot while [`BUFFERS_GEN`] stays, and its last 8 answers with the
 /// address ranges each holds for (misses too). No lock, no B-tree.
+///
+/// The snapshot is [`cow::Table`], which each change of the buffers publishes;
+/// with `VICTORY_EXTENT_COW=0` a flat one that the asks rebuild.
 pub(crate) fn extent(address: u64) -> Option<(u64, u64)> {
     if !extent_snap_on() {
         return extent_tree(address);
     }
+    extent_by(address, cow::on())
+}
+
+/// [`extent`] from [`cow::Table`] or from [`extent_snap::Snap`].
+fn extent_by(address: u64, from_cow: bool) -> Option<(u64, u64)> {
+    if from_cow {
+        extent_cow(address)
+    } else {
+        extent_flat(address)
+    }
+}
+
+fn extent_cow(address: u64) -> Option<(u64, u64)> {
     thread_local! {
-        static LOCAL: std::cell::RefCell<extent_snap::Local> =
+        static LOCAL: std::cell::RefCell<extent_snap::Local<cow::Table>> =
+            const { std::cell::RefCell::new(extent_snap::Local::new()) };
+    }
+    let count = BUFFERS_GEN.load(Ordering::Acquire);
+    LOCAL.with(|cell| {
+        let mut local = cell.borrow_mut();
+        if local.snap.as_ref().is_none_or(|s| s.count != count) {
+            // (None: no buffer was ever registered.)
+            local.take(cow::current()?);
+        } else if let Some(kept) = local.kept(address) {
+            return kept;
+        }
+        let found = local.snap.as_ref()?.find(address);
+        local.keep(found);
+        found.extent
+    })
+}
+
+fn extent_flat(address: u64) -> Option<(u64, u64)> {
+    thread_local! {
+        static LOCAL: std::cell::RefCell<extent_snap::Local<extent_snap::Snap>> =
             const { std::cell::RefCell::new(extent_snap::Local::new()) };
     }
     let count = BUFFERS_GEN.load(Ordering::Acquire);

@@ -35,7 +35,7 @@ use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
-use ash::vk::{self, Handle};
+use ash::vk;
 
 use super::cache::Cache;
 use super::driver_cache::DriverCache;
@@ -49,12 +49,18 @@ use crate::error::{Error, Result};
 const MAX_PUSH: u32 = 256;
 
 mod age;
+pub(crate) mod fixed;
+pub use fixed::switch_on as dynamic_pso_on;
+#[cfg(test)]
+mod get_bench;
 #[cfg(test)]
 mod memory_probe;
 mod retire;
+mod slot;
 mod warm;
 pub use age::{EVICT_S_DEFAULT, EVICT_UNUSED_S_DEFAULT, WaitOnce};
 use age::{EvictAge, FrameClock, evict_times, frames_alone};
+use slot::{Apart, Chunk, Made, Slot};
 use warm::PrimeSeen;
 pub use warm::{PrimeReport, Primed, Warmed};
 
@@ -77,7 +83,8 @@ fn round_push(bytes: u32) -> u32 {
 /// primitiveTopologyListRestart, VUID-…-topology-06252: P4's finding,
 /// p4-sonnet 12-02). The recorder sets each before a draw. A key with vertex
 /// input adds `VERTEX_INPUT_BINDING_STRIDE` (strides come with
-/// `vkCmdBindVertexBuffers2`); nothing else is dynamic.
+/// `vkCmdBindVertexBuffers2`), and [`fixed`] adds the culling, depth bias,
+/// depth and stencil states; nothing else is dynamic.
 pub const DYNAMIC_STATES: [vk::DynamicState; 7] = [
     vk::DynamicState::VIEWPORT_WITH_COUNT,
     vk::DynamicState::SCISSOR_WITH_COUNT,
@@ -652,7 +659,8 @@ pub struct StagePush {
     /// view order) from `rooms_at`, then the sink address.
     pub rooms: u32,
     /// Wave 30: byte offset of the stage's first room word in the push
-    /// block (`push_base + RootLayout::rooms_at`; 0 without `rooms`).
+    /// block (`push_base + RootLayout::rooms_at`; 0 without `rooms`, but for
+    /// the number that [`Pipeline::fixed`] reads).
     pub rooms_at: u16,
 }
 
@@ -688,9 +696,29 @@ pub struct Pipeline {
     pub uav_writes: bool,
 }
 
-/// A request in the pool.
+/// A request in the pool: the slot of its pipeline, and above bit 32 the
+/// number of the state to set with it ([`fixed`]; 0: none).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct Ticket(pub u64);
+
+impl Ticket {
+    fn new(slot: u64, fixed: u16) -> Ticket {
+        Ticket(slot | u64::from(fixed) << 32)
+    }
+
+    /// The slot, which every ticket of one shared pipeline has.
+    fn slot(self) -> u64 {
+        if self.0 == NO_ROOM {
+            NO_ROOM
+        } else {
+            self.0 & 0xFFFF_FFFF
+        }
+    }
+
+    fn fixed(self) -> u16 {
+        (self.0 >> 32) as u16
+    }
+}
 
 /// Wave 33 (`VICTORY_VK_W33_ONE_LAYOUT`; on unless `=0`, the default since
 /// the full-precompile work of 12-13: GPL shader libraries then depend on no
@@ -901,49 +929,6 @@ const CHUNKS: usize = 4096;
 /// The ticket of a request the table had no room for (`get` says so).
 const NO_ROOM: u64 = u64::MAX;
 
-/// Immutable metadata for a ticket's live `VkPipeline` (stored once so
-/// `live_opt` can be evicted and recreated lock-free via `AtomicU64`).
-#[derive(Clone, Copy)]
-struct PipeMeta {
-    layout: vk::PipelineLayout,
-    bind_point: vk::PipelineBindPoint,
-    optimised: bool,
-    push: [StagePush; 6],
-    push_bytes: u32,
-    robust: bool,
-    strip_cut: bool,
-    uav_writes: bool,
-}
-
-impl PipeMeta {
-    fn from_pipeline(p: &Pipeline) -> Self {
-        Self {
-            layout: p.layout,
-            bind_point: p.bind_point,
-            optimised: p.optimised,
-            push: p.push,
-            push_bytes: p.push_bytes,
-            robust: p.robust,
-            strip_cut: p.strip_cut,
-            uav_writes: p.uav_writes,
-        }
-    }
-
-    fn with_handle(self, pipeline: vk::Pipeline) -> Pipeline {
-        Pipeline {
-            pipeline,
-            layout: self.layout,
-            bind_point: self.bind_point,
-            optimised: self.optimised,
-            push: self.push,
-            push_bytes: self.push_bytes,
-            robust: self.robust,
-            strip_cut: self.strip_cut,
-            uav_writes: self.uav_writes,
-        }
-    }
-}
-
 /// Spec retained for evictable pipelines (compute or monolithic graphics) so
 /// an evicted cold pipeline can be recreated from `VkPipelineCache` in <0.2 ms.
 ///
@@ -976,6 +961,7 @@ struct CsRest {
 struct GfxRest {
     ticket: u64,
     key: GraphicsKey,
+    dynamic: bool,
     push: [StagePush; 6],
     push_bytes: u32,
     layout: vk::PipelineLayout,
@@ -1004,6 +990,7 @@ impl RecreateSpec {
             rest: GfxRest {
                 ticket: j.ticket,
                 key: j.key,
+                dynamic: j.dynamic,
                 push: j.push,
                 push_bytes: j.push_bytes,
                 layout: j.layout,
@@ -1024,6 +1011,7 @@ impl RecreateSpec {
             RecreateSpec::MonolithicGfx { programs, rest } => Job::Graphics(GfxJob {
                 ticket: rest.ticket,
                 key: rest.key.clone(),
+                dynamic: rest.dynamic,
                 programs: programs
                     .iter()
                     .map(|(s, p)| Ok((*s, p.get()?)))
@@ -1034,38 +1022,6 @@ impl RecreateSpec {
             }),
         })
     }
-}
-
-/// One ticket's results. A graphics pipeline's fast-linked one (or a compile
-/// error) goes in `fast`; compute pipelines and optimised/monolithic graphics
-/// pipelines go in `live_opt` + `opt_meta`, which supports lock-free `get`
-/// and safe LRU eviction for compute and monolithic graphics pipelines.
-#[derive(Default)]
-struct Slot {
-    fast: OnceLock<Result<Pipeline>>,
-    opt_meta: OnceLock<PipeMeta>,
-    /// Raw `vk::Pipeline` handle of the live compute / opt / monolithic
-    /// pipeline (`0` if not yet built or currently evicted).
-    live_opt: AtomicU64,
-    /// Last presented frame that bound/retrieved this slot.
-    last_used: AtomicU64,
-    /// A recording asked for this slot's pipeline at least once
-    /// ([`evict_unused_frames_of`]).
-    asked: AtomicBool,
-    /// True for compute and monolithic graphics pipelines (no GPL library
-    /// dependency, safe to evict and recreate from `VkPipelineCache`).
-    evictable: AtomicBool,
-    /// True while `live_opt` is evicted (`0`) and awaiting on-demand recreate.
-    evicted: AtomicBool,
-    /// Prevents duplicate urgent recreate jobs when multiple threads call `get`.
-    recreating: AtomicBool,
-    /// Spec used to recreate an evicted pipeline from `VkPipelineCache`.
-    recreate: OnceLock<RecreateSpec>,
-    /// Set once `fast` was moved into `Shared::retire_fast`, so `teardown`
-    /// never destroys it a second time.
-    fast_retired: AtomicBool,
-    /// The draws' one wait for this pipeline ([`CompilePool::wait_left`]).
-    waited: WaitOnce,
 }
 
 /// A library made once and shared by every pipeline whose key it fits.
@@ -1106,6 +1062,8 @@ struct PreLib {
     /// Per stage: its program's hash and whether the stage is robust (D3).
     programs: Vec<(Stage, [u8; 32], bool)>,
     raster: Raster,
+    /// `raster`'s and the depth state's part that [`fixed`] sets is dynamic.
+    dynamic: bool,
     layout: vk::PipelineLayout,
 }
 
@@ -1118,6 +1076,8 @@ struct FragLib {
     samples: vk::SampleCountFlags,
     sample_mask: u32,
     alpha_to_coverage: bool,
+    /// As [`PreLib::dynamic`].
+    dynamic: bool,
     layout: vk::PipelineLayout,
 }
 
@@ -1156,7 +1116,7 @@ struct ShaderLibs<'a> {
 fn shader_lib_keys<'a>(
     push: &[StagePush; 6],
     layout: vk::PipelineLayout,
-    key: &GraphicsKey,
+    (key, dynamic): (&GraphicsKey, bool),
     programs: &'a [(Stage, Arc<Spirv>)],
 ) -> Result<ShaderLibs<'a>> {
     let in_pre = |s: Stage| {
@@ -1185,6 +1145,7 @@ fn shader_lib_keys<'a>(
             .map(|&(s, p, r)| (s, spirv_hash(p), r))
             .collect(),
         raster: key.raster,
+        dynamic,
         layout,
     };
     let frag = FragLib {
@@ -1194,6 +1155,7 @@ fn shader_lib_keys<'a>(
         samples: key.samples,
         sample_mask: key.sample_mask,
         alpha_to_coverage: key.alpha_to_coverage,
+        dynamic,
         layout,
     };
     Ok(ShaderLibs {
@@ -1317,7 +1279,11 @@ impl std::fmt::Display for Phases {
 /// The requests the pool has seen, for "one pipeline per key".
 #[derive(Default)]
 struct Seen {
-    graphics: HashMap<GraphicsKey, u64>,
+    /// Those with all their state baked, and those that [`fixed::split`] made
+    /// the key of.
+    graphics: [HashMap<GraphicsKey, u64>; 2],
+    /// The tickets given for them, one a key that was asked for.
+    asked: std::collections::HashSet<u64>,
     /// Compute: blake3 over the words, the wave size and the root layout.
     compute: HashMap<[u8; 32], u64>,
 }
@@ -1335,6 +1301,8 @@ struct CsJob {
 struct GfxJob {
     ticket: u64,
     key: GraphicsKey,
+    /// The key is one that [`fixed::split`] made.
+    dynamic: bool,
     programs: Vec<(Stage, Arc<Spirv>)>,
     push: [StagePush; 6],
     push_bytes: u32,
@@ -1413,14 +1381,18 @@ struct Shared {
     divisor: bool,
     conservative: bool,
     next: AtomicU64,
-    chunks: Box<[OnceLock<Box<[Slot]>>]>,
+    /// Apart from the queues and counters that the workers write: every `get`
+    /// reads these.
+    chunks: Apart<Box<[OnceLock<Chunk>]>>,
+    /// `VICTORY_VK_DYNAMIC_PSO` ([`fixed`]).
+    dynamic: bool,
     seen: Mutex<Seen>,
     libs: Libs,
     /// What a warm has made so far ([`warm`]).
     primed: Mutex<PrimeSeen>,
     queues: Mutex<Queues>,
     /// Latest presented frame number, updated by `CompilePool::on_frame`.
-    frame: AtomicU64,
+    frame: Apart<AtomicU64>,
     /// Superseded `slot.fast` pipelines awaiting deferred `vkDestroyPipeline`:
     /// `(published_at_frame, handle)`.
     retire_fast: Mutex<Vec<(u64, vk::Pipeline)>>,
@@ -1519,16 +1491,31 @@ impl Shared {
         Ok((push, round_push(total), layout))
     }
 
-    fn slot(&self, id: u64) -> Option<&Slot> {
+    /// [`fixed::split`], where the switch is on and the draw's own words
+    /// (`own`) leave the state's number its place.
+    fn split(&self, key: &GraphicsKey, own: Option<&RootLayout>) -> Option<(GraphicsKey, u16)> {
+        (self.dynamic && own.is_none_or(|r| r.room_views() == 0))
+            .then(|| fixed::split(key))
+            .flatten()
+    }
+
+    fn slot(&self, id: u64) -> Option<Slot<'_>> {
         let id = usize::try_from(id).ok()?;
-        self.chunks.get(id / CHUNK)?.get()?.get(id % CHUNK)
+        self.chunks.get(id / CHUNK)?.get()?.slot(id % CHUNK)
+    }
+
+    /// [`Self::slot`]'s live pipeline.
+    #[inline]
+    fn made(&self, id: u64) -> Option<&Made> {
+        let id = usize::try_from(id).ok()?;
+        self.chunks.get(id / CHUNK)?.get()?.made(id % CHUNK)
     }
 
     /// A new ticket (its chunk made if it is the first of it), or `None`.
     fn new_ticket(&self) -> Option<u64> {
         let id = self.next.fetch_add(1, Ordering::Relaxed);
         let chunk = self.chunks.get(usize::try_from(id).ok()? / CHUNK)?;
-        chunk.get_or_init(|| (0..CHUNK).map(|_| Slot::default()).collect());
+        chunk.get_or_init(|| Chunk::new(CHUNK));
         Some(id)
     }
 
@@ -1547,19 +1534,16 @@ impl Shared {
 
     fn publish_live(&self, id: u64, p: Pipeline, evictable: Option<RecreateSpec>) {
         if let Some(slot) = self.slot(id) {
-            let _ = slot.opt_meta.set(PipeMeta::from_pipeline(&p));
             if let Some(spec) = evictable {
                 let _ = slot.recreate.set(spec);
                 slot.evictable.store(true, Ordering::Release);
             }
             let f = self.frame.load(Ordering::Acquire);
-            slot.last_used.store(f, Ordering::Relaxed);
-            let prev = slot.live_opt.swap(p.pipeline.as_raw(), Ordering::AcqRel);
-            slot.evicted.store(false, Ordering::Release);
+            let prev = slot.made.publish(&p, f);
             slot.recreating.store(false, Ordering::Release);
             slot.waited.clear();
-            if prev != 0 {
-                lock(&self.retire_fast).push((f, vk::Pipeline::from_raw(prev)));
+            if let Some(prev) = prev {
+                lock(&self.retire_fast).push((f, prev));
             }
             if let Some(Ok(fast_p)) = slot.fast.get()
                 && !slot.fast_retired.swap(true, Ordering::AcqRel)
@@ -1803,6 +1787,17 @@ impl CompilePool {
         cache: Arc<Cache>,
         threads: usize,
     ) -> Result<CompilePool> {
+        CompilePool::new_with(dev, layouts, cache, threads, fixed::on())
+    }
+
+    /// [`CompilePool::new`], with `VICTORY_VK_DYNAMIC_PSO` as `dynamic` says.
+    pub(crate) fn new_with(
+        dev: &Device,
+        layouts: Arc<Layouts>,
+        cache: Arc<Cache>,
+        threads: usize,
+        dynamic: bool,
+    ) -> Result<CompilePool> {
         let mut sub = vk::PhysicalDeviceVulkan13Properties::default();
         let mut p2 = vk::PhysicalDeviceProperties2::default().push_next(&mut sub);
         // SAFETY: a plain query; `sub` outlives it.
@@ -1854,12 +1849,13 @@ impl CompilePool {
             divisor: enabled("VK_EXT_vertex_attribute_divisor"),
             conservative: enabled("VK_EXT_conservative_rasterization"),
             next: AtomicU64::new(0),
-            chunks: (0..CHUNKS).map(|_| OnceLock::new()).collect(),
+            chunks: Apart((0..CHUNKS).map(|_| OnceLock::new()).collect()),
+            dynamic,
             seen: Mutex::new(Seen::default()),
             libs: Libs::default(),
             primed: Mutex::new(PrimeSeen::default()),
             queues: Mutex::new(Queues::default()),
-            frame: AtomicU64::new(0),
+            frame: Apart(AtomicU64::new(0)),
             retire_fast: Mutex::new(Vec::new()),
             clock: Mutex::default(),
             in_world: AtomicBool::new(false),
@@ -1965,15 +1961,25 @@ impl CompilePool {
         own: Option<&RootLayout>,
     ) -> Ticket {
         let sh = &self.shared;
+        let split = sh.split(key, own);
+        let dynamic = split.is_some();
+        let (key, state) = split.unwrap_or_else(|| (key.clone(), 0));
         let id = {
             let mut seen = lock(&sh.seen);
-            if let Some(&id) = seen.graphics.get(key) {
-                return Ticket(id);
+            let Seen {
+                graphics, asked, ..
+            } = &mut *seen;
+            let seen = &mut graphics[usize::from(dynamic)];
+            if let Some(&id) = seen.get(&key) {
+                let t = Ticket::new(id, state);
+                asked.insert(t.0);
+                return t;
             }
             let Some(id) = sh.new_ticket() else {
                 return Ticket(NO_ROOM);
             };
-            seen.graphics.insert(key.clone(), id);
+            seen.insert(key.clone(), id);
+            asked.insert(Ticket::new(id, state).0);
             id
         };
         let roots = roots_with(&programs, own);
@@ -1985,7 +1991,8 @@ impl CompilePool {
         match planned {
             Ok((push, push_bytes, layout)) => sh.enqueue(Job::Graphics(GfxJob {
                 ticket: id,
-                key: key.clone(),
+                key,
+                dynamic,
                 programs: programs.into_iter().map(|(s, p, _)| (s, p)).collect(),
                 push,
                 push_bytes,
@@ -1993,32 +2000,28 @@ impl CompilePool {
             })),
             Err(e) => sh.publish(id, Err(e)),
         }
-        Ticket(id)
+        Ticket::new(id, state)
     }
 
     /// The pipeline, if made (the best one so far).
+    #[inline]
     pub fn get(&self, t: Ticket) -> Option<Result<Pipeline>> {
+        if let Some(made) = self.shared.made(t.slot())
+            && let Some(p) = made.get(self.shared.frame.load(Ordering::Relaxed), t.fixed())
+        {
+            return Some(Ok(p));
+        }
+        self.get_other(t)
+    }
+
+    /// [`Self::get`] of a pipeline that has no live optimised form.
+    #[cold]
+    fn get_other(&self, t: Ticket) -> Option<Result<Pipeline>> {
         if t.0 == NO_ROOM {
             return Some(Err(Error::Exhausted("pipeline tickets")));
         }
-        let slot = self.shared.slot(t.0)?;
-        let raw = slot.live_opt.load(Ordering::Acquire);
-        if raw != 0 {
-            let f = self.shared.frame.load(Ordering::Relaxed);
-            // H23: stored only when it changes. Every recording thread asks
-            // for the same hot pipelines all frame; a store each time moved
-            // the slot's cache line between their cores for the same value.
-            if slot.last_used.load(Ordering::Relaxed) != f {
-                slot.last_used.store(f, Ordering::Relaxed);
-                if !slot.asked.load(Ordering::Relaxed) {
-                    slot.asked.store(true, Ordering::Relaxed);
-                }
-            }
-            if let Some(&meta) = slot.opt_meta.get() {
-                return Some(Ok(meta.with_handle(vk::Pipeline::from_raw(raw))));
-            }
-        }
-        if slot.evicted.load(Ordering::Acquire) {
+        let slot = self.shared.slot(t.slot())?;
+        if slot.made.evicted.load(Ordering::Acquire) {
             if !slot.recreating.swap(true, Ordering::AcqRel)
                 && let Some(spec) = slot.recreate.get()
             {
@@ -2032,7 +2035,8 @@ impl CompilePool {
             }
             return None;
         }
-        slot.fast.get().cloned()
+        let r = slot.fast.get()?.clone();
+        Some(r.map(|p| p.with_fixed(t.fixed())))
     }
 
     /// What is left of the one wait of `limit` a recording gives `t`'s
@@ -2040,7 +2044,7 @@ impl CompilePool {
     /// first call and starts over when the pipeline is made or evicted.
     /// `None`: it is over (the draw is skipped at once).
     pub fn wait_left(&self, t: Ticket, limit: Duration) -> Option<Duration> {
-        let Some(slot) = self.shared.slot(t.0) else {
+        let Some(slot) = self.shared.slot(t.slot()) else {
             return Some(limit);
         };
         slot.waited.left(crate::pace::now_ns(), limit)
@@ -2053,8 +2057,8 @@ impl CompilePool {
     pub fn hurry(&self, t: Ticket) -> Option<usize> {
         let sh = &self.shared;
         let mut q = lock(&sh.queues);
-        let at = q.fast.iter().position(|j| j.ticket() == t.0)?;
-        let job = take_ticket(&mut q.fast, t.0, Job::ticket)?;
+        let at = q.fast.iter().position(|j| j.ticket() == t.slot())?;
+        let job = take_ticket(&mut q.fast, t.slot(), Job::ticket)?;
         q.urgent.push_back(job);
         drop(q);
         // The urgent worker, and idle general ones if there are any
@@ -2146,6 +2150,14 @@ impl CompilePool {
         });
         let sh = &self.shared;
         sh.frame.store(frame, Ordering::Release);
+        if frame > 0 && frame % 600 == 0 {
+            let (asked, made) = {
+                let seen = lock(&sh.seen);
+                let made = seen.graphics.iter().map(HashMap::len).sum();
+                (seen.asked.len(), made)
+            };
+            fixed::report(sh.dynamic, asked, made);
+        }
         if !trim_on {
             return;
         }
@@ -2256,27 +2268,26 @@ impl CompilePool {
                     break;
                 };
                 let lim = (count - chunk_idx * CHUNK).min(CHUNK);
-                for slot in &chunk[..lim] {
+                for slot in chunk.slots().take(lim) {
                     if !slot.evictable.load(Ordering::Relaxed) {
                         continue;
                     }
-                    if slot.live_opt.load(Ordering::Relaxed) == 0 {
+                    if !slot.made.is_live() {
                         continue;
                     }
-                    let last = slot.last_used.load(Ordering::Relaxed);
-                    let before = if slot.asked.load(Ordering::Relaxed) {
+                    let (last, asked) = slot.made.used();
+                    let before = if asked {
                         used += u64::from(last > since);
                         used_before
                     } else {
                         unused_before
                     };
-                    if before.is_some_and(|b| last < b) {
-                        let old_raw = slot.live_opt.swap(0, Ordering::AcqRel);
-                        if old_raw != 0 {
-                            slot.waited.clear();
-                            slot.evicted.store(true, Ordering::Release);
-                            to_retire.push((frame, vk::Pipeline::from_raw(old_raw)));
-                        }
+                    if before.is_some_and(|b| last < b)
+                        && let Some(old) = slot.made.take()
+                    {
+                        slot.waited.clear();
+                        slot.made.evicted.store(true, Ordering::Release);
+                        to_retire.push((frame, old));
                     }
                 }
             }
@@ -2347,7 +2358,7 @@ impl CompilePool {
             if let Some(r) = self.get(t) {
                 return r;
             }
-            if sh.slot(t.0).is_none() {
+            if sh.slot(t.slot()).is_none() {
                 return Err(Error::Other(format!("no ticket {}", t.0)));
             }
             g = sh.done_cv.wait(g).unwrap_or_else(|p| p.into_inner());
@@ -2397,16 +2408,14 @@ impl Shared {
                 self.device.destroy_pipeline(pipe, None);
             }
             for chunk in self.chunks.iter().filter_map(OnceLock::get) {
-                for slot in chunk.iter() {
+                for slot in chunk.slots() {
                     if !slot.fast_retired.load(Ordering::Relaxed)
                         && let Some(Ok(p)) = slot.fast.get()
                     {
                         self.device.destroy_pipeline(p.pipeline, None);
                     }
-                    let raw = slot.live_opt.swap(0, Ordering::Relaxed);
-                    if raw != 0 {
-                        self.device
-                            .destroy_pipeline(vk::Pipeline::from_raw(raw), None);
+                    if let Some(p) = slot.made.take() {
+                        self.device.destroy_pipeline(p, None);
                     }
                 }
             }
@@ -3483,7 +3492,7 @@ fn build_graphics_monolithic(
         .attachments(&attachments);
 
     let viewport = vk::PipelineViewportStateCreateInfo::default();
-    let states = dynamic_states(strides);
+    let states = dynamic_states(strides && !mesh, fixed::states(j.dynamic, mesh));
     let dynamic = vk::PipelineDynamicStateCreateInfo::default().dynamic_states(&states);
     let mut rendering = rendering_info(&formats);
     let mut vi_rob = robustness(false);
@@ -3564,7 +3573,7 @@ fn build_graphics(
         depth: key.depth_format,
         stencil: key.stencil_format,
     };
-    let shader = shader_lib_keys(&j.push, j.layout, key, &j.programs)?;
+    let shader = shader_lib_keys(&j.push, j.layout, (key, j.dynamic), &j.programs)?;
     let mesh = shader
         .pre_programs
         .iter()
@@ -3647,8 +3656,8 @@ fn lib_of<K: Hash + Eq + Clone>(
     cell.get_or_init(|| make(&k)).clone()
 }
 
-fn dynamic_states(strides: bool) -> Vec<vk::DynamicState> {
-    let mut v = DYNAMIC_STATES.to_vec();
+/// `v`, with the vertex strides' if there are any.
+fn dynamic_states(strides: bool, mut v: Vec<vk::DynamicState>) -> Vec<vk::DynamicState> {
     if strides {
         v.push(vk::DynamicState::VERTEX_INPUT_BINDING_STRIDE);
     }
@@ -3747,7 +3756,7 @@ fn vertex_lib(sh: &Shared, k: &VertexLib, how: How<'_>) -> Result<(vk::Pipeline,
         .topology(k.topology)
         // Dynamic (`DYNAMIC_STATES`): set per draw by the recorder.
         .primitive_restart_enable(false);
-    let states = dynamic_states(!k.attrs.is_empty());
+    let states = dynamic_states(!k.attrs.is_empty(), DYNAMIC_STATES.to_vec());
     let dynamic = vk::PipelineDynamicStateCreateInfo::default().dynamic_states(&states);
     let mut lib = vk::GraphicsPipelineLibraryCreateInfoEXT::default()
         .flags(vk::GraphicsPipelineLibraryFlagsEXT::VERTEX_INPUT_INTERFACE);
@@ -3847,7 +3856,9 @@ fn pre_lib(
     let mut rendering = shader_rendering_info(how);
     // The shader libraries' dynamic states: never the vertex stride
     // (vertex input interface state, [`PreLib`]).
-    let dynamic = vk::PipelineDynamicStateCreateInfo::default().dynamic_states(&DYNAMIC_STATES);
+    let mesh = programs.iter().any(|p| p.0 == Stage::Mesh);
+    let states = fixed::states(k.dynamic, mesh);
+    let dynamic = vk::PipelineDynamicStateCreateInfo::default().dynamic_states(&states);
     let mut lib = vk::GraphicsPipelineLibraryCreateInfoEXT::default()
         .flags(vk::GraphicsPipelineLibraryFlagsEXT::PRE_RASTERIZATION_SHADERS);
     let mut fb = vk::PipelineCreationFeedback::default();
@@ -3968,7 +3979,8 @@ fn frag_lib(
         .alpha_to_coverage_enable(k.alpha_to_coverage);
     let mut rendering = shader_rendering_info(how);
     // As the pre library's: never the vertex stride.
-    let dynamic = vk::PipelineDynamicStateCreateInfo::default().dynamic_states(&DYNAMIC_STATES);
+    let states = fixed::states(k.dynamic, false);
+    let dynamic = vk::PipelineDynamicStateCreateInfo::default().dynamic_states(&states);
     let mut lib = vk::GraphicsPipelineLibraryCreateInfoEXT::default()
         .flags(vk::GraphicsPipelineLibraryFlagsEXT::FRAGMENT_SHADER);
     let mut fb = vk::PipelineCreationFeedback::default();
@@ -4021,7 +4033,7 @@ fn out_lib(sh: &Shared, k: &OutLib, how: How<'_>) -> Result<(vk::Pipeline, Feedb
         )
         .alpha_to_coverage_enable(k.alpha_to_coverage);
     let mut rendering = rendering_info(&k.formats);
-    let states = dynamic_states(k.strides);
+    let states = dynamic_states(k.strides, DYNAMIC_STATES.to_vec());
     let dynamic = vk::PipelineDynamicStateCreateInfo::default().dynamic_states(&states);
     let mut lib = vk::GraphicsPipelineLibraryCreateInfoEXT::default()
         .flags(vk::GraphicsPipelineLibraryFlagsEXT::FRAGMENT_OUTPUT_INTERFACE);
@@ -4682,6 +4694,7 @@ mod tests {
                 d.cmd_set_stencil_reference(cb, vk::StencilFaceFlags::FRONT_AND_BACK, 0);
                 d.cmd_set_depth_bounds(cb, 0.0, 1.0);
                 d.cmd_set_primitive_restart_enable(cb, false);
+                crate::list::fixed::Held::default().set(d, cb, p.fixed());
                 d.cmd_push_constants(cb, p.layout, vk::ShaderStageFlags::ALL, 0, &push);
                 d.cmd_draw(cb, 3, 1, 0, 0);
                 d.cmd_end_rendering(cb);
@@ -4721,7 +4734,7 @@ mod tests {
         out
     }
 
-    fn key(blend_on_integer: bool) -> GraphicsKey {
+    pub(super) fn key(blend_on_integer: bool) -> GraphicsKey {
         let blend0 = Blend {
             enable: true,
             color: (
@@ -4812,9 +4825,12 @@ mod tests {
         assert!(lock(&sh.libs.frag).is_empty(), "no library was made");
         if sh.cache_control {
             let (push, push_bytes, layout) = sh.plan(&roots_with(&programs(), Some(&own))).unwrap();
+            let split = sh.split(&key(true), Some(&own));
+            let dynamic = split.is_some();
             let job = GfxJob {
                 ticket: NO_ROOM,
-                key: key(true),
+                key: split.map_or_else(|| key(true), |s| s.0),
+                dynamic,
                 programs: programs().into_iter().map(|(s, p, _)| (s, p)).collect(),
                 push,
                 push_bytes,
@@ -4944,9 +4960,9 @@ mod tests {
         b.stencil_format = vk::Format::D32_SFLOAT_S8_UINT;
         let c = key_into(vk::Format::B10G11R11_UFLOAT_PACK32, vk::Format::D32_SFLOAT);
         assert_ne!(a, b);
-        let ka = shader_lib_keys(&push, layout, &a, &spirv).unwrap();
+        let ka = shader_lib_keys(&push, layout, (&a, false), &spirv).unwrap();
         for other in [&b, &c] {
-            let ko = shader_lib_keys(&push, layout, other, &spirv).unwrap();
+            let ko = shader_lib_keys(&push, layout, (other, false), &spirv).unwrap();
             assert_eq!(ka.pre, ko.pre, "pre library keyed by formats");
             assert_eq!(ka.frag, ko.frag, "fragment library keyed by formats");
         }
@@ -4956,13 +4972,13 @@ mod tests {
         // fragment library's.
         let mut r = a.clone();
         r.raster.cull = vk::CullModeFlags::BACK;
-        let kr = shader_lib_keys(&push, layout, &r, &spirv).unwrap();
+        let kr = shader_lib_keys(&push, layout, (&r, false), &spirv).unwrap();
         assert_ne!(ka.pre, kr.pre);
         assert_eq!(ka.frag, kr.frag);
         let mut d = a.clone();
         d.depth_stencil.depth_test = true;
         d.samples = vk::SampleCountFlags::TYPE_4;
-        let kd = shader_lib_keys(&push, layout, &d, &spirv).unwrap();
+        let kd = shader_lib_keys(&push, layout, (&d, false), &spirv).unwrap();
         assert_eq!(ka.pre, kd.pre);
         assert_ne!(ka.frag, kd.frag);
         // Vertex input is not theirs either (the vertex input library's).
@@ -4975,11 +4991,11 @@ mod tests {
             per_instance: false,
             divisor: 1,
         }];
-        let kv = shader_lib_keys(&push, layout, &v, &spirv).unwrap();
+        let kv = shader_lib_keys(&push, layout, (&v, false), &spirv).unwrap();
         assert_eq!((&ka.pre, &ka.frag), (&kv.pre, &kv.frag));
         // No pre-rasterization stage: refused.
         let ps_only = vec![spirv[1].clone()];
-        assert!(shader_lib_keys(&push, layout, &a, &ps_only).is_err());
+        assert!(shader_lib_keys(&push, layout, (&a, false), &ps_only).is_err());
     }
 
     #[test]
@@ -5190,6 +5206,7 @@ mod tests {
                 d.cmd_set_stencil_reference(cb, vk::StencilFaceFlags::FRONT_AND_BACK, 0);
                 d.cmd_set_depth_bounds(cb, 0.0, 1.0);
                 d.cmd_set_primitive_restart_enable(cb, false);
+                crate::list::fixed::Held::default().set(d, cb, p.fixed());
                 d.cmd_push_constants(cb, p.layout, vk::ShaderStageFlags::ALL, 0, &push);
                 d.cmd_draw(cb, 3, 1, 0, 0);
                 d.cmd_end_rendering(cb);
@@ -5301,7 +5318,8 @@ mod tests {
         let d32 = vk::Format::D32_SFLOAT;
         let key_a = key_into(rgba8, vk::Format::UNDEFINED);
         let key_b = key_into(rgba16f, d32);
-        let libs_of = |key: &GraphicsKey| shader_lib_keys(&push, layout, key, &spirv).unwrap();
+        let libs_of =
+            |key: &GraphicsKey| shader_lib_keys(&push, layout, (key, false), &spirv).unwrap();
         let ka = libs_of(&key_a);
         let kb = libs_of(&key_b);
         assert_eq!((&ka.pre, &ka.frag), (&kb.pre, &kb.frag));
@@ -5485,6 +5503,7 @@ mod tests {
         let job = GfxJob {
             ticket: 0,
             key: key_a.clone(),
+            dynamic: false,
             programs: spirv.clone(),
             push,
             push_bytes: round_push(total),

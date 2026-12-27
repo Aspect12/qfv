@@ -110,7 +110,7 @@ fn vk_cpu_t27_stage_roots_are_the_slots_a_stage_reads() {
     assert_eq!(stage_roots(&high), Some(1 << 63));
     let mut b = BindMemo::default();
     b.set(64);
-    assert_eq!(b.dirty, 1 << 63, "a high slot set marks the shared bit");
+    assert_eq!(b.dirty(), 1 << 63, "a high slot set marks the shared bit");
     // Nothing read: an empty mask (kept whatever roots change).
     assert_eq!(
         stage_roots(&stage_host(Vec::new(), Vec::new(), Vec::new())),
@@ -163,7 +163,7 @@ fn vk_cpu_t27_memo_keeps_only_untouched_stages_of_the_same_bind() {
     stages[1] = Some(0b0100);
     stages[2] = None;
     m.done(p, h, stages, Some(0b1000));
-    assert_eq!(m.dirty, 0);
+    assert_eq!(m.dirty(), 0);
     // Slot 2 set: stage 1 rebinds, stage 0 keeps, stage 2 (no mask) always rebinds.
     m.set(2);
     let mut probe = m;
@@ -199,7 +199,7 @@ fn vk_cpu_t27_memo_keeps_only_untouched_stages_of_the_same_bind() {
     next[0] = Some(1);
     d.done(q, h, next, None);
     assert_eq!(
-        (d.dirty, d.base, d.stages()[0], d.uavs()),
+        (d.dirty(), d.base, d.stages()[0], d.uavs()),
         (0, Some((q, h)), Some(1), None)
     );
     assert!(d.start(true, q, h, 1));
@@ -227,29 +227,33 @@ fn vk_cpu_t27_root_calls_mark_only_real_changes_per_bind_point() {
     }
     put_root(at!(0), 3, Root::Table(0x40), true);
     assert_eq!(
-        (generation, memo[0].dirty, memo[1].dirty),
+        (generation, memo[0].dirty(), memo[1].dirty()),
         ([1, 0], 1 << 3, 0)
     );
     memo[0].done(1, 0, [None; MEMO_STAGES], None);
     put_root(at!(0), 3, Root::Table(0x40), true);
     assert_eq!(
-        (generation[0], memo[0].dirty),
+        (generation[0], memo[0].dirty()),
         (1, 0),
         "the same table again"
     );
     put_root(at!(0), 3, Root::Table(0x80), true);
-    assert_eq!((generation[0], memo[0].dirty), (2, 1 << 3));
+    assert_eq!((generation[0], memo[0].dirty()), (2, 1 << 3));
     put_root(at!(0), 3, Root::View(0x80), true);
     assert_eq!(generation[0], 3, "a view where a table was is a change");
     // Compute: its own generation and memo.
     put_constants(at!(1), 1, &[5, 6], 0, true);
-    assert_eq!((generation, memo[1].dirty), ([3, 1], 1 << 1));
+    assert_eq!((generation, memo[1].dirty()), ([3, 1], 1 << 1));
     memo[1].done(2, 0, [None; MEMO_STAGES], None);
     put_constants(at!(1), 1, &[5, 6], 0, true);
     put_constants(at!(1), 1, &[6], 1, true);
-    assert_eq!((generation[1], memo[1].dirty), (1, 0), "the words it holds");
+    assert_eq!(
+        (generation[1], memo[1].dirty()),
+        (1, 0),
+        "the words it holds"
+    );
     put_constants(at!(1), 1, &[7], 1, true);
-    assert_eq!((generation[1], memo[1].dirty), (2, 1 << 1));
+    assert_eq!((generation[1], memo[1].dirty()), (2, 1 << 1));
     assert_eq!(roots[1][1], Root::Constants(vec![5, 7]));
     // Past the words it holds: a change (the slot grows).
     put_constants(at!(1), 1, &[], 4, true);
@@ -257,7 +261,7 @@ fn vk_cpu_t27_root_calls_mark_only_real_changes_per_bind_point() {
         (generation[1], &roots[1][1]),
         (3, &Root::Constants(vec![5, 7, 0, 0]))
     );
-    assert_eq!(memo[0].dirty, 1 << 3, "graphics untouched by compute");
+    assert_eq!(memo[0].dirty(), 1 << 3, "graphics untouched by compute");
     // Switch off: equal values still count.
     put_root(at!(0), 3, Root::View(0x80), false);
     put_constants(at!(1), 1, &[5], 0, false);

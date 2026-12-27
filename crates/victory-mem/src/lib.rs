@@ -70,6 +70,7 @@ mod pin_tree_tests;
 pub mod platform;
 pub mod presence;
 pub mod resid;
+pub mod safe_copy;
 pub(crate) mod sync;
 // Loom models written ahead of their packages (main 12-02; t3, --cfg loom).
 #[cfg(test)]

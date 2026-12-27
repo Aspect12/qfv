@@ -191,13 +191,29 @@ pub(super) fn sync_pages_from<'a>(next: &mut dyn FnMut() -> Option<&'a SyncPage>
     let [mut again_bytes, mut now] = LOOK_BUFS
         .try_with(std::cell::Cell::take)
         .unwrap_or_default();
-    let (mut done, mut longest) = (0u64, 0u64);
+    let batch = sync_slow::Batch::begin();
+    let (mut done, mut longest, mut piece) = (
+        0u64,
+        sync_slow::Piece::default(),
+        sync_slow::Piece::default(),
+    );
     let mut began = std::time::Instant::now();
+    // The counts when the piece under way began: changed records, views made.
+    let views_made =
+        || victory_vk::desc::cache::VIEWS_MADE.load(std::sync::atomic::Ordering::Relaxed);
+    let mut counts = (0u64, views_made());
     let mut first = Some(first);
     while let Some(p) = first.take().or_else(&mut *next) {
         if done != 0 {
             let t = std::time::Instant::now();
-            longest = longest.max((t - began).as_nanos() as u64);
+            piece.write = (t - began).as_nanos() as u64;
+            let now = (chg_n, views_made());
+            (piece.changed, piece.views) = (now.0 - counts.0, now.1.wrapping_sub(counts.1));
+            counts = now;
+            if longest.ns() < piece.ns() {
+                longest = piece;
+            }
+            piece = sync_slow::Piece::default();
             began = t;
         }
         done += 1;
@@ -223,6 +239,9 @@ pub(super) fn sync_pages_from<'a>(next: &mut dyn FnMut() -> Option<&'a SyncPage>
         if let Some(t) = t0 {
             read_ns += t.elapsed().as_nanos() as u64;
         }
+        let t = std::time::Instant::now();
+        piece.read = (t - began).as_nanos() as u64;
+        began = t;
         if !ok {
             // B1: the watch's dirty bits were taken already; dropping
             // the range here lost its records for good (a no-access,
@@ -335,6 +354,9 @@ pub(super) fn sync_pages_from<'a>(next: &mut dyn FnMut() -> Option<&'a SyncPage>
         // The copy is write-combined: drained before the submit reads it.
         victory_vk::desc::view_table::HeapCopy::fence();
     }
+    let t = std::time::Instant::now();
+    piece.write = (t - began).as_nanos() as u64;
+    (piece.changed, piece.views) = (chg_n - counts.0, views_made().wrapping_sub(counts.1));
     use std::sync::atomic::Ordering::Relaxed;
     SYNC_PAGE_SPLIT[0].fetch_add(read_ns, Relaxed);
     SYNC_PAGE_SPLIT[1].fetch_add(unch_ns, Relaxed);
@@ -355,8 +377,11 @@ pub(super) fn sync_pages_from<'a>(next: &mut dyn FnMut() -> Option<&'a SyncPage>
         let _ = LOOK_BUFS.try_with(|c| c.set([again_bytes, now]));
     }
     // (With the settling of the stores and the second looks.)
-    longest = longest.max(began.elapsed().as_nanos() as u64);
-    sync_slow::pieces_done(done, unch_n + chg_n, chg_n, longest);
+    piece.settle = t.elapsed().as_nanos() as u64;
+    if longest.ns() < piece.ns() {
+        longest = piece;
+    }
+    sync_slow::pieces_done(&batch, done, unch_n + chg_n, chg_n, longest);
     done
 }
 

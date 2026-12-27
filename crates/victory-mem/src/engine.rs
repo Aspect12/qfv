@@ -112,6 +112,8 @@ pub mod p99;
 mod p99_tests;
 pub mod prearm;
 mod tex_bypass;
+#[cfg(test)]
+mod watch_bench;
 
 pub use census::BackedCensus;
 pub use ds_overwrite::{
@@ -1431,16 +1433,11 @@ impl Engine {
                 })
                 .collect();
         }
-        let mut taken = Vec::with_capacity(maps.len());
-        let mut moves = Vec::with_capacity(maps.len());
-        for &(va, phys) in maps {
-            self.pages.map(va, phys);
-            let took = self.pages.phys_at(va) == Some(phys);
-            if took {
-                moves.push((va, Some(phys)));
-            }
-            taken.push(took);
-        }
+        let taken = self.pages.map_many(maps);
+        let moves: Vec<_> = (maps.iter().zip(&taken))
+            .filter(|&(_, &took)| took)
+            .map(|(&(va, phys), _)| (va, Some(phys)))
+            .collect();
         self.follow_cpu_watches_many(&moves);
         taken
     }
@@ -1454,12 +1451,8 @@ impl Engine {
             }
             return;
         }
-        let mut moves = Vec::with_capacity(vas.len());
-        for &va in vas {
-            if self.pages.unmap(va).is_some() {
-                moves.push((va, None));
-            }
-        }
+        let gone = self.pages.unmap_many(vas);
+        let moves: Vec<_> = gone.into_iter().map(|va| (va, None)).collect();
         self.follow_cpu_watches_many(&moves);
     }
 
@@ -3504,7 +3497,10 @@ impl Engine {
         let hashes = self.hash_units_par(&hot.units);
         let hashed = hashes.iter().filter(|h| h.1.is_some()).count() as u64;
         let t1 = std::time::Instant::now();
-        // 2: decide and re-arm, a chunk at a time.
+        // 2: decide and re-arm, a chunk at a time. One raise from here to the
+        // end of the look below (nothing but locks and protects, no byte is
+        // read), not two a chunk.
+        let up = crate::ceiling::raise_for_mem();
         let Some(mut take) = self.guards.watch_take_begin(w.0, hot.epoch, hashes, hashed) else {
             return;
         };
@@ -3563,6 +3559,7 @@ impl Engine {
         let Some(late_units) = self.guards.watch_resolve(&mut take) else {
             return;
         };
+        drop(up);
         let late = self.hash_units_par(&late_units);
         self.guards.watch_take_finish(take, &late, out);
         let t4 = std::time::Instant::now();
@@ -3663,6 +3660,8 @@ impl Engine {
             self.gpu_read.class_c.refused(class);
             return false;
         }
+        // One raise for the looks and the locks below, not one each.
+        let _up = crate::ceiling::raise_for_mem();
         // Only the shards of the pages it changes (T1.8): those of the old
         // guard and of `ranges`, checked again under the table; a page that
         // moved in between, or more than half the shards, takes them all.
@@ -3798,6 +3797,8 @@ impl Engine {
         if open.is_empty() {
             return;
         }
+        // One raise for the looks and the locks below, not one each.
+        let _up = crate::ceiling::raise_for_mem();
         rb_add(Rb::Calls, 1);
         rb_add(Rb::Ids, open.len() as u64);
         let mut pages = self.guards.tex_due_pages(&open);
@@ -3933,8 +3934,16 @@ impl Engine {
             held = self.hold_for_kernel(protector.as_ref(), range);
             let runs = self.class_b_runs(&[range]);
             if !runs.is_empty() {
-                for r in &runs {
-                    // W41-2: the run's units the card owns (all of a no-access
+                // One look for every page first: hardly ever is one the card's.
+                let pages: Vec<PhysPage> = runs.iter().map(|r| r.page).collect();
+                let units = self.guards.no_access_units_many(&pages);
+                for (r, _) in runs
+                    .iter()
+                    .zip(units)
+                    .filter(|(r, na)| na & crate::guard::unit_mask(r.offset, r.len) != 0)
+                {
+                    // (Asked again: the fetch of one page takes its neighbours
+                    // along.) W41-2: the run's units the card owns (all of a no-access
                     // page's): a touch of the first one fetches them.
                     let na = self.guards.no_access_units(r.page)
                         & crate::guard::unit_mask(r.offset, r.len);
@@ -3942,7 +3951,6 @@ impl Engine {
                         let _ = self.on_touch(r.page, na.trailing_zeros() * UNIT, true);
                     }
                 }
-                let pages: Vec<PhysPage> = runs.iter().map(|r| r.page).collect();
                 let (ops, held) = if let Some((_p, _mask)) = self.lock_protect_some(&pages) {
                     let (ops, held) = self.guards.kernel_open(&runs);
                     if !ops.is_empty() {
@@ -4233,16 +4241,7 @@ impl Engine {
         // (`guard::RemapModes::defer`): queued in this hold of `protect`, as
         // the fault path queues its own, so a re-arm comes after them.
         let mut marks = Vec::new();
-        let ops = match moves {
-            [(va, new)] => self.guards.watch_remap(*va, *new, &mut marks),
-            _ => {
-                let mut ops = Vec::new();
-                for &(va, new) in moves {
-                    ops.extend(self.guards.watch_remap(va, new, &mut marks));
-                }
-                ops
-            }
-        };
+        let ops = self.guards.watch_remap_many(moves, &mut marks);
         protector.protect_as(Vp::Remap, &ops);
         if !marks.is_empty() {
             locked(&self.carry).marked.extend(marks);

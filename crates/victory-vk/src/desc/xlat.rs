@@ -65,6 +65,11 @@ pub const RUN_BYTES: usize = RUN_HDR + GROUP_SLOTS as usize * 32;
 pub const STAGE_RUNS: usize = 32768;
 /// The smallest region of runs a batch opens with.
 const MIN_XREGION: usize = 256;
+/// The least and the most runs that a batch wants in one piece before it takes
+/// the ring's end ([`pick_region`]); between them, twice the largest recent
+/// batch.
+const WANT_LEAST: usize = STAGE_RUNS / 8;
+const WANT_MOST: usize = STAGE_RUNS / 2;
 /// Entries of one arena table version.
 pub const ARENA_CAP: usize = 1 << 16;
 /// Arena table versions (a version is rewritten only after the last batch
@@ -428,6 +433,43 @@ const G_SERIAL_MASK: u64 = (1 << 31) - 1;
 struct XRing {
     head: usize,
     inflight: VecDeque<(u64, usize, usize)>,
+    /// The largest recent batch: the runs it asked for, those that found no
+    /// room too. It falls by a 64th a batch.
+    peak: usize,
+    /// [`wrap_early_env`].
+    wrap_early: bool,
+}
+
+/// `VICTORY_VK_XLAT_WRAP_EARLY` (on; `=0` off): a batch does not open on what is
+/// left at the ring's end when that is less than it may need and there is more
+/// at the front.
+///
+/// Before, any 256 runs were enough. A batch's region is fixed when it opens,
+/// so the one at the end of each lap had 256 to some thousands, and what it
+/// staged past them went the CPU's way with the whole ring free: 568 pages in
+/// 10 s of run 2944 (`x_no_room`, `fallback=72704`), about 0.7 ms each.
+fn wrap_early_env() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| switch_on(std::env::var("VICTORY_VK_XLAT_WRAP_EARLY").ok().as_deref()))
+}
+
+/// The free region `[start, limit)` that a batch opens with, of the ring's `n`
+/// runs. `head`: behind the newest batch in flight; `tail`: the first run of the
+/// oldest. The end of the ring if it has `want` runs, else the larger of the
+/// end and the front; an empty one when neither has [`MIN_XREGION`].
+fn pick_region(n: usize, head: usize, tail: usize, want: usize) -> (usize, usize) {
+    let (end, front) = if head > tail {
+        (n - head, tail)
+    } else {
+        (tail - head, 0)
+    };
+    if end >= MIN_XREGION && (end >= want || end >= front) {
+        (head, head + end)
+    } else if front >= MIN_XREGION {
+        (0, front)
+    } else {
+        (head, head)
+    }
 }
 
 /// True Architecture A's batch state beside B4's [`super::gpu::Core`].
@@ -545,6 +587,8 @@ impl XCore {
             ring: Mutex::new(XRing {
                 head: 0,
                 inflight: VecDeque::new(),
+                peak: 0,
+                wrap_early: wrap_early_env(),
             }),
             deferred: Mutex::new(Vec::new()),
             deferred_n: AtomicU64::new(0),
@@ -901,21 +945,14 @@ impl XCore {
             r.head = 0;
             return (0, n);
         };
-        let head = r.head;
-        if head > tail {
-            if n - head >= MIN_XREGION {
-                return (head, n);
-            }
-            if tail >= MIN_XREGION {
-                r.head = 0;
-                return (0, tail);
-            }
-            (head, head)
-        } else if head < tail && tail - head >= MIN_XREGION {
-            (head, tail)
+        let want = if r.wrap_early {
+            (r.peak * 2).clamp(WANT_LEAST, WANT_MOST)
         } else {
-            (head, head)
-        }
+            MIN_XREGION
+        };
+        let (start, limit) = pick_region(n, r.head, tail, want);
+        r.head = start;
+        (start, limit)
     }
 
     /// Read only after the batch's timeline has passed. The GPU reports
@@ -955,6 +992,7 @@ impl XCore {
         let count = reserved.min(o.limit.saturating_sub(o.start));
         let start = o.start;
         let mut r = self.ring.lock().unwrap_or_else(|e| e.into_inner());
+        r.peak = (r.peak - r.peak.div_ceil(64)).max(reserved);
         if count > 0 {
             if self.shadow.is_some() {
                 // The card reads a run's header and its live lanes
@@ -2660,6 +2698,68 @@ mod tests {
         let got = x.take_deferred();
         assert_eq!(got.len(), 1);
         assert_eq!(got[0] % 128, 64 + 4);
+    }
+
+    #[test]
+    fn vk_cpu_xlat_a_batch_takes_the_larger_part_of_the_ring_unless_the_end_will_do() {
+        let n = STAGE_RUNS;
+        // The end has what it wants.
+        assert_eq!(pick_region(n, 1000, 500, 4096), (1000, n));
+        // Not enough there, and more at the front.
+        assert_eq!(pick_region(n, n - 300, 9000, 4096), (0, 9000));
+        // Not enough anywhere: the larger.
+        assert_eq!(pick_region(n, n - 3000, 2000, 4096), (n - 3000, n));
+        assert_eq!(pick_region(n, n - 300, 200, 4096), (n - 300, n));
+        assert_eq!(pick_region(n, n - 200, 300, 4096), (0, 300));
+        assert_eq!(pick_region(n, n - 200, 200, 4096), (n - 200, n - 200));
+        // Behind the oldest batch: what there is.
+        assert_eq!(pick_region(n, 100, 700, 4096), (100, 700));
+        assert_eq!(pick_region(n, 100, 300, 4096), (100, 100));
+        // Full.
+        assert_eq!(pick_region(n, 500, 500, 4096), (500, 500));
+        // As before the switch: any `MIN_XREGION`.
+        assert_eq!(pick_region(n, n - 256, 9000, MIN_XREGION), (n - 256, n));
+        assert_eq!(pick_region(n, n - 255, 9000, MIN_XREGION), (0, 9000));
+    }
+
+    /// Laps of uneven batches with the card three behind: no page is refused,
+    /// and no region holds a run of a batch in flight. Before, each lap refused
+    /// what its last batch had past the end.
+    #[test]
+    fn vk_cpu_xlat_no_page_is_refused_at_the_rings_end() {
+        for early in [false, true] {
+            let (_m, x) = core(1 << 20);
+            x.ring.lock().unwrap().wrap_early = early;
+            let mut o = XOpen::default();
+            x.reopen(&mut o, &|_| true);
+            let mut inflight: VecDeque<(u64, usize, usize)> = VecDeque::new();
+            let (mut refused, mut staged, mut seed) = (0u64, 0u64, 9u64);
+            for serial in 1..400u64 {
+                seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
+                // Mostly small ones, now and then a scene's worth.
+                let runs = match seed >> 60 {
+                    0..3 => 3000 + (seed >> 40) as u32 % 1400,
+                    _ => (seed >> 40) as u32 % 700,
+                };
+                for g in 0..runs {
+                    match x.stage(&o, serial, g, 0, 1) {
+                        Some(_) => staged += 1,
+                        None => refused += 1,
+                    }
+                }
+                let done = serial.saturating_sub(3);
+                inflight.retain(|b| b.0 > done);
+                let s = x.seal(&mut o, serial, &|s| s <= done);
+                for &(_, start, count) in &inflight {
+                    assert!(s.start + s.count <= start || start + count <= s.start);
+                }
+                if s.count > 0 {
+                    inflight.push_back((serial, s.start, s.count));
+                }
+            }
+            eprintln!("wrap_early={early}: {staged} pages staged, {refused} refused");
+            assert_eq!(refused == 0, early, "{refused} of {staged}");
+        }
     }
 
     #[test]

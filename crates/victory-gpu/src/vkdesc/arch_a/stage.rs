@@ -284,6 +284,15 @@ pub(super) fn lane_mask(lane0: u32, take: u32) -> [u64; 2] {
     ]
 }
 
+/// The first lane of `lanes`, taken out.
+#[inline]
+fn next_lane(lanes: &mut [u64; 2]) -> Option<u32> {
+    let half = usize::from(lanes[0] == 0);
+    let bits = lanes[half];
+    lanes[half] = bits & bits.wrapping_sub(1);
+    (bits != 0).then(|| half as u32 * 64 + bits.trailing_zeros())
+}
+
 /// The lanes whose record the card takes whatever its slot held before and
 /// with nothing to note here ([`classify()`]'s [`Class::PLAIN`] without the
 /// dictionary): one that is not ours, a constant buffer view, a placed buffer
@@ -313,6 +322,115 @@ pub(super) fn plain_lanes(
     out
 }
 
+/// `VICTORY_VK_ARCH_A_LEAN` (on; `=0`: as before): a page's records are sorted
+/// four at a time where they lie ([`plain_run`]), only those with something to do
+/// are decoded, and the class of one that the card has already is told in place
+/// ([`known`]).
+///
+/// Why (run 2922: `pf=[... loop=688.1]` of 940 ms, 1.7 us a page): most of a
+/// page is the card's with nothing to do, and finding that out took each record
+/// a decode, a store and some twenty instructions. A page of constant views
+/// takes 0.9 us for 1.8, one of texture views 5.0 for 6.7 (one thread on t3,
+/// under wine). Fetching ahead what [`classify()`] reads made it 1.4 to 2 us more.
+#[inline]
+pub(super) fn lean_on() -> bool {
+    crate::toggled!("VICTORY_VK_ARCH_A_LEAN", on)
+}
+
+/// [`plain_lanes`] of `src`, the bytes of whole records for the lanes from
+/// `lane0` on.
+pub(super) fn plain_run(x: &XCore, src: &[u8], lane0: u32) -> [u64; 2] {
+    let (recs, _) = src.as_chunks::<32>();
+    // By place in `recs`: plain by its words alone, placed buffer views.
+    let (mut plain, mut placed) = ([0u64; 2], [0u64; 2]);
+    let (fours, rest) = recs.as_chunks::<4>();
+    for (i, four) in fours.iter().enumerate() {
+        let (p, b) = sort_four(four);
+        plain[i >> 4] |= u64::from(p) << ((i * 4) & 63);
+        placed[i >> 4] |= u64::from(b) << ((i * 4) & 63);
+    }
+    for (k, r) in (fours.len() * 4..).zip(rest) {
+        let (p, b) = sort_one(words32(r));
+        plain[k >> 6] |= u64::from(p) << (k & 63);
+        placed[k >> 6] |= u64::from(b) << (k & 63);
+    }
+    while let Some(k) = next_lane(&mut placed) {
+        let (base, n) = crate::descriptor::placed_parts(words32(&recs[k as usize]));
+        let known = base != 0
+            && (x.shape_state.get(n as usize))
+                .is_some_and(|s| s.load(std::sync::atomic::Ordering::Acquire) == 1);
+        plain[k as usize >> 6] |= u64::from(known) << (k & 63);
+    }
+    let all = (u128::from(plain[1]) << 64 | u128::from(plain[0])) << lane0;
+    [all as u64, (all >> 64) as u64]
+}
+
+/// Whether a record is plain by its words alone (not ours, or a constant
+/// buffer view), and whether it is a placed buffer view.
+#[inline]
+fn sort_one(w: [u32; 3]) -> (bool, bool) {
+    let ours = w[0] == crate::descriptor::VIEW_TAG;
+    let kind = w[2] >> 30;
+    // (All ones: a record past the page's end.)
+    let plain = (!ours && w != [u32::MAX; 3]) || (ours && kind == 1);
+    (plain, ours && kind == 2)
+}
+
+/// [`sort_one`] of four records, a bit each.
+#[cfg(target_arch = "x86_64")]
+#[inline]
+fn sort_four(r: &[[u8; 32]; 4]) -> (u8, u8) {
+    use std::arch::x86_64::*;
+    // SAFETY: SSE2 is part of x86-64; each load reads the first 16 of a
+    // record's 32 bytes.
+    unsafe {
+        let [a, b, c, d] = [0, 1, 2, 3].map(|i: usize| _mm_loadu_si128(r[i].as_ptr().cast()));
+        let (ab, cd) = (_mm_unpacklo_epi32(a, b), _mm_unpacklo_epi32(c, d));
+        let w0 = _mm_unpacklo_epi64(ab, cd);
+        let w1 = _mm_unpackhi_epi64(ab, cd);
+        let w2 = _mm_unpacklo_epi64(_mm_unpackhi_epi32(a, b), _mm_unpackhi_epi32(c, d));
+        let ours = _mm_cmpeq_epi32(w0, _mm_set1_epi32(crate::descriptor::VIEW_TAG as i32));
+        let kind = _mm_srli_epi32::<30>(w2);
+        let ones = _mm_set1_epi32(-1);
+        let past = _mm_cmpeq_epi32(_mm_and_si128(_mm_and_si128(w0, w1), w2), ones);
+        let constant = _mm_and_si128(ours, _mm_cmpeq_epi32(kind, _mm_set1_epi32(1)));
+        let placed = _mm_and_si128(ours, _mm_cmpeq_epi32(kind, _mm_set1_epi32(2)));
+        let plain = _mm_or_si128(constant, _mm_andnot_si128(_mm_or_si128(ours, past), ones));
+        let bits = |m| _mm_movemask_ps(_mm_castsi128_ps(m)) as u8;
+        (bits(plain), bits(placed))
+    }
+}
+
+#[cfg(not(target_arch = "x86_64"))]
+#[inline]
+fn sort_four(r: &[[u8; 32]; 4]) -> (u8, u8) {
+    let mut out = (0, 0);
+    for (i, r) in r.iter().enumerate() {
+        let (p, b) = sort_one(words32(r));
+        out.0 |= u8::from(p) << i;
+        out.1 |= u8::from(b) << i;
+    }
+    out
+}
+
+/// The first three words of a group's records, by lane.
+enum Words<'a> {
+    /// Decoded, all of them.
+    All(&'a [[u32; 3]; GROUP_SLOTS as usize]),
+    /// Read when asked for, of the lanes from the second on.
+    Run(&'a [[u8; 32]], u32),
+}
+
+impl Words<'_> {
+    #[inline(always)]
+    fn at(&self, lane: u32) -> [u32; 3] {
+        match self {
+            Words::All(w) => w[lane as usize],
+            Words::Run(r, lane0) => words32(&r[(lane - lane0) as usize]),
+        }
+    }
+}
+
 /// Stages slots `first..first + n` (`rec(i)`: slot `first + i`'s 32 record
 /// bytes), group by group; `hand`: CPU slots may be handed to the card;
 /// `top`: the CPU path's top is done here for CPU slots (a page's sync: the
@@ -338,11 +456,13 @@ pub(super) fn stage(
     let t = table(false);
     let slots = x.slots.min(t.slots.len() as u32);
     let tag = crate::descriptor::VIEW_TAG;
+    let lean = lean_on();
     let cx = Cx {
         b,
         snap,
         v5: img::v5_on(xg),
         frame: crate::frame::current() as u32,
+        lean,
     };
     let texel_ok = xg.has_texel();
     let mut i = 0u32;
@@ -431,7 +551,7 @@ pub(super) fn stage(
                 continue;
             };
             let tc = timed.now();
-            let mut words = [[0u32; 3]; GROUP_SLOTS as usize];
+            let mut decoded;
             // Lanes carrying the CPU's writes from an earlier run of the
             // batch: their bytes stay unless the slot is handed over.
             let lit: [u32; 4] = std::array::from_fn(|w| run.lit_word(w));
@@ -441,18 +561,25 @@ pub(super) fn stage(
             let src = bulk
                 .filter(|_| lit == [0; 4])
                 .and_then(|b| b.get(i as usize * 32..(i + take) as usize * 32));
-            if let Some(src) = src {
+            let words = if let Some(src) = src.filter(|_| lean) {
+                let r = run.records();
+                r[lane0 as usize * 32..(lane0 + take) as usize * 32].copy_from_slice(src);
+                Words::Run(src.as_chunks().0, lane0)
+            } else if let Some(src) = src {
+                decoded = [[0u32; 3]; GROUP_SLOTS as usize];
                 let r = run.records();
                 r[lane0 as usize * 32..(lane0 + take) as usize * 32].copy_from_slice(src);
                 for k in 0..take as usize {
                     let at = k * 32;
-                    words[lane0 as usize + k] = [
+                    decoded[lane0 as usize + k] = [
                         u32::from_le_bytes(src[at..at + 4].try_into().unwrap()),
                         u32::from_le_bytes(src[at + 4..at + 8].try_into().unwrap()),
                         u32::from_le_bytes(src[at + 8..at + 12].try_into().unwrap()),
                     ];
                 }
+                Words::All(&decoded)
             } else {
+                decoded = [[0u32; 3]; GROUP_SLOTS as usize];
                 let r = run.records();
                 for k in 0..take {
                     let lane = lane0 + k;
@@ -462,7 +589,7 @@ pub(super) fn stage(
                             if !is_lit(lane) {
                                 r[at..at + 32].copy_from_slice(&bytes);
                             }
-                            words[lane as usize] = [
+                            decoded[lane as usize] = [
                                 u32::from_le_bytes(bytes[0..4].try_into().unwrap()),
                                 u32::from_le_bytes(bytes[4..8].try_into().unwrap()),
                                 u32::from_le_bytes(bytes[8..12].try_into().unwrap()),
@@ -472,11 +599,12 @@ pub(super) fn stage(
                             if !is_lit(lane) {
                                 r[at..at + 32].fill(0);
                             }
-                            words[lane as usize] = [u32::MAX; 3];
+                            decoded[lane as usize] = [u32::MAX; 3];
                         }
                     }
                 }
-            }
+                Words::All(&decoded)
+            };
             copy_ns += timed.since(tc);
             let mut gpu_word = 0u64;
             let mut gpu_word_at = u32::MAX;
@@ -514,20 +642,20 @@ pub(super) fn stage(
             // The card's slots whose record it takes as it is: nothing to do
             // (about five in six of a page).
             let group = grp * GROUP_SLOTS;
-            let plain = plain_lanes(x, &words, lane0, take);
+            let plain = match &words {
+                Words::All(w) => plain_lanes(x, w, lane0, take),
+                Words::Run(..) => plain_run(x, src.unwrap_or_default(), lane0),
+            };
             let mut todo = lane_mask(lane0, take);
             for (half, todo) in todo.iter_mut().enumerate() {
                 let done = *todo & plain[half] & x.gpu.word(group + half as u32 * 64);
                 tally.gpu += u64::from(done.count_ones());
                 *todo &= !done;
             }
-            while todo != [0, 0] {
-                let half = usize::from(todo[0] == 0);
-                let lane = half as u32 * 64 + todo[half].trailing_zeros();
-                todo[half] &= todo[half] - 1;
+            while let Some(lane) = next_lane(&mut todo) {
                 let k = lane - lane0;
                 let s = slot + k;
-                let wd = words[lane as usize];
+                let wd = words.at(lane);
                 // The pre-pass's slot here, if any (one it listed but that is
                 // not met here is the CPU path's, written whole).
                 let mut torn_words = None;

@@ -72,6 +72,10 @@
 //!   the descriptor feed (`VICTORY_VK_DESC_FEED*`) is off. Only after a VERIFY
 //!   run shows `missed_changed=0`.
 //!
+//! **Builder 1 is ours** ([`native`], `VICTORY_DESC_RING_NATIVE`, on unless
+//! `=0`): with its hook in, one walk of the record fills the table, uploads its
+//! constants and marks the pages, and the title's own code does not run.
+//!
 //! **The VRAM copy is not touched.** The ring's write watch is one kernel
 //! bitmap shared by two consumers through `vram_home::RingDirtyHub`: the
 //! descriptor sync (`query_vk_ring_desc_dirty`) and the ring's VRAM shadow
@@ -87,6 +91,8 @@ use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering::*};
 
 use crate::sharded::Sharded;
+
+mod native;
 
 const VERIFY: &str = "VICTORY_VK_DESC_RING_HOOK_VERIFY";
 const NO_WW: &str = "VICTORY_VK_DESC_RING_NO_WW";
@@ -282,6 +288,10 @@ pub fn install(
         }
     }
     INSTALLED.store(done, Release);
+    if ORIGINAL[0].load(Acquire) != 0 {
+        // SAFETY: the caller's image, mapped for the process's life.
+        unsafe { native::install(base, size) };
+    }
     tracing::info!(
         verify = verify_on(),
         no_ww = flag_on(NO_WW),
@@ -312,10 +322,17 @@ pub fn install(
 /// A builder's signature (Win64).
 type Build = unsafe extern "system" fn(usize, *const u8, usize);
 
-/// Builder 1 as hooked: pre-mark its pages before the original runs (so a
-/// builder stalled inside a fresh-block `Sleep(1)` never leaves write-watch
-/// visible stores unmarked across a take), then post-mark after it returns.
+/// Builder 1 as hooked: ours ([`native`]), or, with that off, the original
+/// between two marks: its pages before it runs (so a builder stalled inside a
+/// fresh-block `Sleep(1)` never leaves write-watch visible stores unmarked across
+/// a take), and again after it returns.
 unsafe extern "system" fn builder1_hook(ctx: usize, record: *const u8, table: usize) {
+    if let Some((title, mode)) = native::now() {
+        // SAFETY: the title's arguments to its builder, whose hook is in; it
+        // uses AVX itself, and `native::install` asked for it.
+        unsafe { builder1_native(title, mode, ctx, record, table) };
+        return;
+    }
     // SAFETY: the detour stored the original before the hook could be
     // reached; it has this signature. The record is what it reads.
     unsafe {
@@ -323,6 +340,36 @@ unsafe extern "system" fn builder1_hook(ctx: usize, record: *const u8, table: us
         let original = std::mem::transmute::<usize, Build>(ORIGINAL[0].load(Acquire));
         original(ctx, record, table);
         post_build(0, record, table, span);
+    }
+}
+
+/// Builder 1, ours.
+///
+/// # Safety
+/// The title's arguments to its builder.
+#[inline]
+#[target_feature(enable = "avx")]
+unsafe fn builder1_native(
+    title: &native::Title,
+    mode: native::Mode,
+    ctx: usize,
+    record: *const u8,
+    table: usize,
+) {
+    // SAFETY: the caller's.
+    unsafe {
+        // (The comparison with the kernel needs the mark before the stores too.)
+        let span = verify_on().then(|| pre_build(record, table));
+        let built = if mode == native::Mode::Verify {
+            title.build_verified(native::original(), ctx, record, table)
+        } else {
+            title.build::<false>(ctx, record, table)
+        };
+        mark_built(table, built.pages);
+        if let Some(span) = span {
+            count_entries(record, span);
+        }
+        native::count(built);
     }
 }
 
@@ -394,23 +441,38 @@ unsafe fn pre_build(record: *const u8, table: usize) -> Span {
 /// # Safety
 /// `record` is the record the builder just read (its header and entries).
 unsafe fn post_build(which: usize, record: *const u8, table: usize, span: Span) {
+    mark_built(table, span.pages);
+    crate::hot_count::add(&BUILDS[which], 1);
+    if verify_on() {
+        // SAFETY: the caller's.
+        unsafe { count_entries(record, span) };
+    }
+}
+
+/// Marks the pages of a table that is filled.
+#[inline]
+fn mark_built(table: usize, pages: u16) {
     match REGION.get() {
         Some(r) => {
-            if !r.mark_pages(table & !(PAGE - 1), span.pages) {
+            if !r.mark_pages(table & !(PAGE - 1), pages) {
                 OUTSIDE.add(1);
             }
         }
         None => EARLY.add(1),
     }
-    BUILDS[which].add(1);
-    if verify_on() {
-        ENTRIES.add(u64::from(span.entries));
-        // SAFETY: the builder just read this header.
-        let header = unsafe { &*record.cast::<[u8; 0x18]>() };
-        let alloc = u32::from(u16::from_le_bytes([header[8], header[9]]));
-        if span.entries != 0 && span.max_slot >= alloc {
-            OVER_ALLOC.add(1);
-        }
+}
+
+/// `VERIFY`'s counts of a table's entries.
+///
+/// # Safety
+/// As for [`post_build`].
+unsafe fn count_entries(record: *const u8, span: Span) {
+    ENTRIES.add(u64::from(span.entries));
+    // SAFETY: the builder just read this header.
+    let header = unsafe { &*record.cast::<[u8; 0x18]>() };
+    let alloc = u32::from(u16::from_le_bytes([header[8], header[9]]));
+    if span.entries != 0 && span.max_slot >= alloc {
+        OVER_ALLOC.add(1);
     }
 }
 
@@ -418,7 +480,7 @@ unsafe fn post_build(which: usize, record: *const u8, table: usize, span: Span) 
 #[inline]
 pub(crate) fn api_will_write(at: u64, len: u64) {
     if let Some(r) = REGION.get() {
-        let _ = r.mark_range(at as usize, len as usize);
+        r.mark_early(at as usize, len as usize);
     }
 }
 
@@ -429,7 +491,7 @@ pub(crate) fn api_wrote(at: u64, len: u64) {
     if let Some(r) = REGION.get()
         && r.mark_range(at as usize, len as usize)
     {
-        API_WRITES.add(1);
+        crate::hot_count::add(&API_WRITES, 1);
     }
 }
 
@@ -442,7 +504,14 @@ pub(crate) struct Region {
     base: usize,
     start: usize,
     pages: usize,
+    /// Whether a mark that is there already is left alone ([`Region::set`]).
+    lazy: bool,
     words: Box<[AtomicU64]>,
+}
+
+/// `VICTORY_DESC_MARK_LAZY` (on; `=0`: every mark is a locked add, as before).
+fn lazy_marks() -> bool {
+    crate::toggled!("VICTORY_DESC_MARK_LAZY", on)
 }
 
 /// The pieces of the page range `[p0, p1)`: each word index with the mask
@@ -467,12 +536,17 @@ fn word_masks(p0: usize, p1: usize) -> impl Iterator<Item = (usize, u64)> {
 impl Region {
     /// The pages of `[start, start + len)`.
     pub(crate) fn new(start: usize, len: usize) -> Self {
+        Self::with(start, len, lazy_marks())
+    }
+
+    fn with(start: usize, len: usize, lazy: bool) -> Self {
         let base = start & !(PAGE - 1);
         let pages = (start + len - base).div_ceil(PAGE);
         Region {
             base,
             start,
             pages,
+            lazy,
             words: (0..pages.div_ceil(64)).map(|_| AtomicU64::new(0)).collect(),
         }
     }
@@ -497,6 +571,27 @@ impl Region {
         self.base + p * PAGE
     }
 
+    /// Sets `bits` of word `w`, after the bytes they stand for were stored.
+    ///
+    /// A page holds a dozen tables, and a line of these words the marks of 2 MiB:
+    /// nearly every mark is there already, and yet each took the line from the
+    /// other recording threads. So it is looked at first.
+    ///
+    /// No mark is lost: the bytes' stores, a full fence, then the look, against a
+    /// drain's clearing of the bit, a full fence, then its reads of the bytes. If
+    /// the look finds a bit that a drain then clears, that drain reads the bytes.
+    #[inline]
+    fn set(&self, w: usize, bits: u64) {
+        let word = &self.words[w];
+        if self.lazy {
+            std::sync::atomic::fence(SeqCst);
+            if word.load(Relaxed) & bits == bits {
+                return;
+            }
+        }
+        word.fetch_or(bits, Release);
+    }
+
     /// Marks the pages `first + i * 4096` of `mask`'s bits; false if none
     /// of them is in the region.
     pub(crate) fn mark_pages(&self, first: usize, mask: u16) -> bool {
@@ -512,7 +607,7 @@ impl Region {
             let p = (va - self.base) / PAGE;
             if p >> 6 != word {
                 if bits != 0 {
-                    self.words[word].fetch_or(bits, Release);
+                    self.set(word, bits);
                 }
                 (word, bits) = (p >> 6, 0);
             }
@@ -520,7 +615,7 @@ impl Region {
             any = true;
         }
         if bits != 0 {
-            self.words[word].fetch_or(bits, Release);
+            self.set(word, bits);
         }
         any
     }
@@ -531,9 +626,22 @@ impl Region {
             return false;
         };
         for (w, m) in word_masks(p0, p1) {
-            self.words[w].fetch_or(m, Release);
+            self.set(w, m);
         }
         true
+    }
+
+    /// [`Region::mark_range`] ahead of the stores. No fence: a drain that takes a
+    /// mark seen here meets the one after the stores, or that one is made anew.
+    fn mark_early(&self, at: usize, len: usize) {
+        let Some((p0, p1)) = self.page_range(at, at.saturating_add(len)) else {
+            return;
+        };
+        for (w, m) in word_masks(p0, p1) {
+            if !self.lazy || self.words[w].load(Relaxed) & m != m {
+                self.words[w].fetch_or(m, Release);
+            }
+        }
     }
 
     /// Drains the marks of `[from, to)`'s pages, calling `f` with each
@@ -549,6 +657,8 @@ impl Region {
                 continue;
             }
             let mut bits = self.words[w].fetch_and(!m, AcqRel) & m;
+            // (Before the marked bytes are read: [`Region::set`].)
+            std::sync::atomic::fence(SeqCst);
             while bits != 0 {
                 let b = bits.trailing_zeros() as usize;
                 bits &= bits - 1;
@@ -1083,8 +1193,10 @@ pub(crate) fn verify_static(start: usize, end: usize, ranges: &mut Vec<(usize, u
 
 // ---- counters and the line ---------------------------------------------------
 
-static BUILDS: [Sharded; 2] = [const { Sharded::new() }; 2];
-static API_WRITES: Sharded = Sharded::new();
+/// (These two at every table and every record: kept by the thread, not a locked
+/// add each, so the line is up to 255 a thread short.)
+static BUILDS: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+static API_WRITES: AtomicU64 = AtomicU64::new(0);
 static ENTRIES: Sharded = Sharded::new();
 static OVER_ALLOC: Sharded = Sharded::new();
 /// Marks before the heap was placed, and tables outside it.
@@ -1116,15 +1228,17 @@ pub fn line() -> String {
                 (std::mem::take(&mut s.ring), std::mem::take(&mut s.stat))
             })
     };
-    let b1 = BUILDS[0].take();
-    let b2 = BUILDS[1].take();
-    let api = API_WRITES.take();
+    let [b1, b2] = BUILDS.each_ref().map(|n| n.swap(0, Relaxed));
+    let (native, native_line) = native::line();
+    let b1 = b1 + native;
+    let api = API_WRITES.swap(0, Relaxed);
     let common = format!(
-        "builder1={b1} builder2={b2} api_writes={api} entries={} over_alloc={} early={} outside={}",
+        "builder1={b1} builder2={b2} api_writes={api} entries={} over_alloc={} early={} outside={} {}",
         ENTRIES.take(),
         OVER_ALLOC.take(),
         EARLY.take(),
         OUTSIDE.take(),
+        native_line,
     );
     if verify_on() {
         format!(

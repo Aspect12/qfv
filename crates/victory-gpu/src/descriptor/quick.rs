@@ -151,8 +151,7 @@ pub(super) fn entry_quick(i: u32, generation: u32) -> Option<View> {
         count_view_at(At::EntryKept);
         return Some(view);
     }
-    count_view_at(At::Locked);
-    let view = view_at_locked(i, generation)?;
+    let view = entry_shared(i, generation)?;
     // Kept only where `LIVE` can tell it went (the entry is kept there and
     // holds this generation: a free entry has moved on, `forget` sets 0).
     if live.is_some() {
@@ -166,6 +165,17 @@ pub(super) fn entry_quick(i: u32, generation: u32) -> Option<View> {
         });
     }
     Some(view)
+}
+
+/// The view of an entry that this thread has not looked up lately: from the
+/// words all threads read ([`entry_read`]), else under the lock.
+fn entry_shared(i: u32, generation: u32) -> Option<View> {
+    if let Some(found) = entry_read(i, generation) {
+        count_view_at(At::EntryKept);
+        return found;
+    }
+    count_view_at(At::Locked);
+    view_at_locked(i, generation)
 }
 
 /// [`entry_quick`] with [`view_tags`].
@@ -182,8 +192,7 @@ pub(super) fn entry_tagged(i: u32, generation: u32) -> Option<View> {
         count_view_at(At::EntryKept);
         return Some(view);
     }
-    count_view_at(At::Locked);
-    let view = view_at_locked(i, generation)?;
+    let view = entry_shared(i, generation)?;
     if live.is_some() {
         let _ = QUICK.try_with(|q| {
             if let Ok(mut q) = q.try_borrow_mut() {

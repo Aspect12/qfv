@@ -34,7 +34,10 @@
 //! (`join_wait_ms`), the prepares' commit query / detile / hash / ring
 //! steps (`*_cpu_ms`, summed over threads), the card halves (`emit_ms`), the
 //! taking of items (`collect_ms`), uploads and MB staged, the budget's
-//! mid-batch stops and what they deferred, and the pool's own counts.
+//! mid-batch stops and what they deferred, how class C subresources were
+//! uploaded (`class_c`: detiled on the card, LINEAR ones copied on the card,
+//! or read by the CPU across the bus, which is slow), and the pool's own
+//! counts.
 
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
@@ -143,6 +146,8 @@ struct Snap {
     qc: [u64; 7],
     /// H33: `victory_mem::committed::live_block_totals`.
     lb: [u64; 3],
+    /// `victory_vk::tex::class_c_totals`.
+    cc: [u64; 6],
 }
 
 impl Snap {
@@ -154,6 +159,7 @@ impl Snap {
             rb: victory_mem::engine::rearm_batch_totals(),
             qc: victory_mem::committed::cache_totals(),
             lb: victory_mem::committed::live_block_totals(),
+            cc: victory_vk::tex::class_c_totals(),
         }
     }
 
@@ -166,6 +172,7 @@ impl Snap {
             rb: std::array::from_fn(|i| self.rb[i].wrapping_sub(before.rb[i])),
             qc: std::array::from_fn(|i| self.qc[i].wrapping_sub(before.qc[i])),
             lb: std::array::from_fn(|i| self.lb[i].wrapping_sub(before.lb[i])),
+            cc: std::array::from_fn(|i| self.cc[i].wrapping_sub(before.cc[i])),
         }
     }
 
@@ -224,6 +231,20 @@ fn ms(ns: u64) -> f64 {
     ns as f64 / 1e6
 }
 
+/// `victory_vk::tex::class_c_totals` as the line has it: `n/MB` each way.
+fn class_c(c: &[u64; 6]) -> String {
+    let mb = |b: u64| b as f64 / (1u64 << 20) as f64;
+    format!(
+        "gpu_detile={}/{:.1}MB card_copy={}/{:.1}MB cpu_read={}/{:.1}MB",
+        c[0],
+        mb(c[1]),
+        c[2],
+        mb(c[3]),
+        c[4],
+        mb(c[5]),
+    )
+}
+
 /// The 10 s line (module docs).
 fn maybe_report() {
     static START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
@@ -264,7 +285,7 @@ fn maybe_report() {
     let rearm_max = REARM_MAX.swap(0, Relaxed);
     let max = match max_d {
         Some(m) => format!(
-            "[items={} mb={:.1} batches={} turns={} rearms={} rearm_ms={:.2} prep_ms={:.2} join_wait_ms={:.2} emit_ms={:.2} collect_ms={:.2} lock_wait_ms={:.2} commit_cpu_ms={:.2} detile_cpu_ms={:.2} hash_cpu_ms={:.2} ring_cpu_ms={:.2} mid_stop={} mid_deferred={} pool_inline={}]",
+            "[items={} mb={:.1} batches={} turns={} rearms={} rearm_ms={:.2} prep_ms={:.2} join_wait_ms={:.2} emit_ms={:.2} collect_ms={:.2} lock_wait_ms={:.2} commit_cpu_ms={:.2} detile_cpu_ms={:.2} hash_cpu_ms={:.2} ring_cpu_ms={:.2} mid_stop={} mid_deferred={} pool_inline={} class_c=({})]",
             m.get(C::Uploads),
             m.get(C::Bytes) as f64 / (1u64 << 20) as f64,
             m.get(C::Batches),
@@ -283,6 +304,7 @@ fn maybe_report() {
             m.get(C::MidStops),
             m.get(C::MidDeferred),
             m.pool[3],
+            class_c(&m.cc),
         ),
         None => "-".to_string(),
     };
@@ -307,6 +329,7 @@ fn maybe_report() {
         collect_ms = %format_args!("{:.1}", ms(d.get(C::CollectNs))),
         n_uploads = d.get(C::Uploads),
         mb = d.get(C::Bytes) >> 20,
+        class_c = %class_c(&d.cc),
         mid_stops = d.get(C::MidStops),
         mid_deferred = d.get(C::MidDeferred),
         pool = %format_args!(

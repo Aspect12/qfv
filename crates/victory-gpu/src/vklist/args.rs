@@ -52,12 +52,50 @@ pub(super) struct Args<'a> {
     pub(super) unknown: std::cell::Cell<Unknown>,
     /// Room for the stage's user-data words.
     pub(super) words: &'a std::cell::RefCell<Words>,
+    /// The recording's [`Side::tagged`].
+    pub(super) tagged: bool,
     /// Wave 12B: the recording's [`record_opt_on`] (the shader's
     /// [`StageFacts`] are read, not its translation walked).
     pub(super) opt: bool,
     /// Wave 28A: the recording's [`w28a_rec_opt`] (root views from
     /// [`StageFacts::views`]).
     pub(super) w28a: bool,
+    /// Binds that took a stage's plan ([`W28A_PLAN_BINDS`]).
+    pub(super) planned: std::cell::Cell<u64>,
+    /// The recording's [`Side::arg_counts`].
+    pub(super) counts: &'a ArgCounts,
+}
+
+/// What the binds of a recording found not as the title should have set it, by
+/// place in [`ARG_C`]: added to the shared counters once a recording
+/// ([`Side::flush_counts`]). (Each was a shared add a stage or view, from every
+/// recording thread.)
+pub(super) type ArgCounts = std::cell::Cell<[u32; ARG_C.len()]>;
+
+pub(super) const ARG_C: [C; 6] = [
+    C::UnsetArgs,
+    C::OutsideHeaps,
+    C::NoAddress,
+    C::UnknownHost,
+    C::UnsetViews,
+    C::ViewMisses,
+];
+const UNSET_VIEWS: usize = 4;
+const VIEW_MISSES: usize = 5;
+
+/// Adds `n` to place `at` of `counts`.
+fn add_arg(counts: &ArgCounts, at: usize, n: u32) {
+    let mut c = counts.get();
+    c[at] = c[at].saturating_add(n);
+    counts.set(c);
+}
+
+/// Wave 39: `note_unwritten_tables` is diagnostic-only (allocated a Vec +
+/// `kind_at` per stage per draw, 73M+ hits). Off by default; set
+/// `VICTORY_VK_LATE_TABLES=1` to enable.
+pub(super) fn late_tables_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("VICTORY_VK_LATE_TABLES").as_deref() == Ok("1"))
 }
 
 impl Args<'_> {
@@ -92,10 +130,7 @@ impl Args<'_> {
     /// of those slots hold a record in the title's own heap now (read through
     /// the memory engine, never a fault). Nothing is mirrored or skipped here.
     fn note_unwritten_tables(&self, host: &HostShader) {
-        // Wave 39: diagnostic-only (allocated a Vec + `kind_at` per stage per
-        // draw, 73M+ hits). Off by default; set `VICTORY_VK_LATE_TABLES=1` to enable.
-        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-        if !*ON.get_or_init(|| std::env::var("VICTORY_VK_LATE_TABLES").as_deref() == Ok("1")) {
+        if !late_tables_on() {
             return;
         }
         let mut seen: Vec<u8> = Vec::new();
@@ -130,6 +165,22 @@ impl Args<'_> {
                     "vk: at Draw, a bound descriptor table the mirror has not written (r1q; the first 32; the sync at Execute may still)"
                 );
             }
+        }
+    }
+
+    /// Counts what `words` did not find as the title should have set it.
+    #[inline]
+    pub(super) fn note_missing(&self, words: &Words) {
+        if words.unset | words.outside | words.no_address | words.unknown == 0 {
+            return;
+        }
+        let found = [words.unset, words.outside, words.no_address, words.unknown];
+        for (at, n) in found.into_iter().enumerate() {
+            add_arg(self.counts, at, n);
+        }
+        // (Unset arguments follow from the roots: not a miss.)
+        if words.outside != 0 || words.no_address != 0 || words.unknown != 0 {
+            self.missed.set(true);
         }
     }
 
@@ -170,7 +221,7 @@ impl Args<'_> {
             host_views(host, memory.is_some())?;
         }
         self.note_unwritten_tables(host);
-        if rec.crumbs_on() || victory_vk::list::card_time::on() {
+        if self.tagged {
             // Run 1117: a fault report names the call's shader (for a draw,
             // its last bound stage's). Card time (12-04) charges by it too.
             let tag = u64::from_str_radix(&shader.hash, 16).unwrap_or(0);
@@ -180,40 +231,23 @@ impl Args<'_> {
             }
         }
         let mut words = self.words.borrow_mut();
-        user_words_into(
+        user_words_by(
             &mut words,
             &host.user_data,
+            facts.map(|f| &f.runs[..]),
             layout.user_data_words as usize,
             self.roots,
             |h| self.heap_start(h),
             Self::buffer_address,
             memory.map(|m| m.base),
         )?;
-        // Each `count` is an atomic add on counters every recording thread
-        // shares: the usual all-zero stage touches none of them.
-        for (which, n) in [
-            (C::UnsetArgs, words.unset),
-            (C::OutsideHeaps, words.outside),
-            (C::NoAddress, words.no_address),
-            (C::UnknownHost, words.unknown),
-        ] {
-            if n != 0 {
-                count(which, u64::from(n));
-            }
-        }
-        // (Unset arguments follow from the roots: not a miss.)
-        if words.outside != 0 || words.no_address != 0 || words.unknown != 0 {
-            self.missed.set(true);
-        }
+        self.note_missing(&words);
         rec.set_user_data(self.bind, stage, 0, &words.words);
         if let Some(f) = plan {
             // Wave 28A: the shader's root views as found once: a title root
             // view goes straight to `bind_view` with its bias; the others
             // take the same tests as below.
-            std::thread_local! {
-                static PLANNED: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
-            }
-            add_batched(&W28A_PLAN_BINDS, &PLANNED, 64);
+            self.planned.set(self.planned.get() + 1);
             for v in f.views.iter() {
                 let Some(index) = view_index(layout, v.slot, v.kind) else {
                     continue;
@@ -221,16 +255,9 @@ impl Args<'_> {
                 if v.special && self.bind_special(rec, stage, shader, index, v.slot, memory) {
                     continue;
                 }
-                self.bind_view(
-                    snap,
-                    rec,
-                    stage,
-                    index,
-                    v.slot,
-                    v.kind,
-                    v.biased,
-                    &shader.hash,
-                );
+                self.bind_view(snap, rec, stage, index, v.slot, v.kind, v.biased, &|| {
+                    shader.hash.as_str()
+                });
             }
         } else {
             for (kind, slots) in view_slots(host) {
@@ -248,7 +275,8 @@ impl Args<'_> {
                             .iter()
                             .any(|u| u.slot == slot && u.root == RootType::Other(USER_VIEW_BIAS)),
                     };
-                    self.bind_view(snap, rec, stage, index, slot, kind, biased, &shader.hash);
+                    let hash = || shader.hash.as_str();
+                    self.bind_view(snap, rec, stage, index, slot, kind, biased, &hash);
                 }
             }
         }
@@ -376,7 +404,8 @@ impl Args<'_> {
     /// Root view `index` of `stage` (the title's slot `slot`) from the root
     /// array: resolved to the card, named (and written, for a UAV), or a
     /// null.
-    fn bind_view(
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn bind_view<'s>(
         &self,
         snap: &mut Arc<AddrTable>,
         rec: &mut Recorder,
@@ -385,19 +414,19 @@ impl Args<'_> {
         slot: u8,
         kind: RootViewKind,
         biased: bool,
-        hash: &str,
+        hash: &impl Fn() -> &'s str,
     ) {
         let null = |rec: &mut Recorder| match kind {
             RootViewKind::Cbv => rec.set_root_view(self.bind, stage, index, 0),
             _ => rec.set_root_view_range(self.bind, stage, index, 0, 0),
         };
         let Some(&Root::View(address)) = self.roots.get(usize::from(slot)) else {
-            count(C::UnsetViews, 1);
+            add_arg(self.counts, UNSET_VIEWS, 1);
             null(rec);
             return;
         };
         let Ok(r) = homes::resolve(self.b, snap, address, None) else {
-            count(C::ViewMisses, 1);
+            add_arg(self.counts, VIEW_MISSES, 1);
             self.missed.set(true);
             null(rec);
             return;
@@ -414,7 +443,8 @@ impl Args<'_> {
         // GiBs of the title's CPU data, claimed as GPU writes for a UAV and
         // copied back stale (Neon review 12-03, runs 1172-1175).
         // `VICTORY_VK_ROOT_BY_BUFFER=0`: to the home's end, as before.
-        let left = if root_by_buffer() {
+        let on = view_switches();
+        let left = if on.by_buffer {
             extent.map_or(r.room, |(s, len)| r.room.min(s + len - address))
         } else {
             r.room
@@ -436,7 +466,7 @@ impl Args<'_> {
         }
         let left = match kind {
             RootViewKind::Cbv => left.min(1 << 16),
-            _ => left.min(root_view_cap()),
+            _ => left.min(on.cap),
         };
         if matches!(kind, RootViewKind::Cbv) {
             // Fix 2's survey: alignment and size of the title's root CBVs.
@@ -452,7 +482,7 @@ impl Args<'_> {
             (RootViewKind::Uav, false) => "root-uav-unknown",
         };
         let srv_unknown = matches!((kind, known), (RootViewKind::Srv, false));
-        if srv_unknown && root_srv_weak() {
+        if srv_unknown && on.srv_weak {
             // Past the D3D12 host's 4 MiB window, the pages under live
             // textures are left unbacked (`unknown_srv_split`).
             let (strong, weak) = unknown_srv_split(named);
@@ -464,13 +494,13 @@ impl Args<'_> {
             rec.note_named_as(named, site);
         }
         if srv_unknown {
-            crate::vk_tex::sparse_dup::note_root_unknown(address, left, hash);
+            crate::vk_tex::sparse_dup::note_root_unknown(address, left, hash());
         }
         // H19 (`VICTORY_VK_ROOT_CBV_A16`): the shader reads root CBV rows
         // `Aligned 16` with no branch, so a root CBV is always bound on 16
         // bytes (`root_cbv_at`).
         let at = if matches!(kind, RootViewKind::Cbv) {
-            root_cbv_at(at, victory_vk::desc::root_cbv_a16())
+            root_cbv_at(at, on.cbv_a16)
         } else {
             at
         };
@@ -516,8 +546,14 @@ impl Args<'_> {
                     }
                     add_batched(&N[1], &KNOWN, 64);
                 } else {
-                    let n = N[0].fetch_add(1, Relaxed) + 1;
-                    if n.is_power_of_two() {
+                    // The first 64 one by one, for their lines.
+                    std::thread_local! {
+                        static UNKNOWN: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+                    }
+                    let every = if N[0].load(Relaxed) < 64 { 1 } else { 64 };
+                    if let Some((before, n)) = add_batched(&N[0], &UNKNOWN, every)
+                        && (before == 0 || before.ilog2() != n.ilog2())
+                    {
                         tracing::info!(
                             count = n,
                             known = N[1].load(Relaxed),
@@ -526,7 +562,7 @@ impl Args<'_> {
                         );
                     }
                 }
-                match (known, root_uav_unknown()) {
+                match (known, on.uav_unknown) {
                     (false, 2) => null(rec),
                     (false, 1) => {
                         // Written, not claimed: later clamps stay inline.
@@ -535,7 +571,7 @@ impl Args<'_> {
                     }
                     _ => {
                         rec.note_gpu_write_as(
-                            Range::new(address, left.min(root_uav_cap())),
+                            Range::new(address, left.min(on.uav_cap)),
                             "root-uav",
                         );
                         rec.set_root_view_range(self.bind, stage, index, at, room);

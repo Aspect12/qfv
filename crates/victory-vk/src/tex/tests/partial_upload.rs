@@ -352,7 +352,10 @@ fn vk_gpu_partial_uploads_read_back_as_whole_uploads_class_b() {
             // `VICTORY_VK_CLASS_B_GPU_DETILE` (on): a tiled class B upload's
             // rectangles (or whole subresource) were detiled on the card,
             // and in part only their bytes.
-            if gpu_detile_ready(&dev.device) && gpu_detile::can_gpu_detile(&s.layout) {
+            if gpu_detile_ready(&dev.device)
+                && class_b_gpu_detile_on()
+                && gpu_detile::can_gpu_detile(&s.layout)
+            {
                 let (subs, bytes) = gpu_detile_counts();
                 assert!(subs > gpu_subs0, "{ctx}: detiled on the card");
                 let m = s.layout.mips[0];

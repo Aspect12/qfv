@@ -95,13 +95,13 @@ impl Spans {
 
     /// Whether one span holds all of `[start, end)` (empty: true).
     pub fn covers(&self, start: u64, end: u64) -> bool {
-        if start >= end {
-            return true;
-        }
-        self.map
-            .range(..=start)
-            .next_back()
-            .is_some_and(|(_, &e)| e >= end)
+        start >= end || self.holding(start, end).is_some()
+    }
+
+    /// The span that holds all of `[start, end)` (not empty).
+    fn holding(&self, start: u64, end: u64) -> Option<(u64, u64)> {
+        let (&s, &e) = self.map.range(..=start).next_back()?;
+        (e >= end).then_some((s, e))
     }
 
     /// Whether some span shares a byte with `[start, end)`.
@@ -170,6 +170,18 @@ struct Known {
     verified: Spans,
 }
 
+/// How often bytes were taken out of [`Known::runtime`]: changed under the
+/// table's write lock, before they go ([`known_committed`]'s memo).
+static SHRUNK: AtomicU64 = AtomicU64::new(0);
+
+impl Known {
+    /// Takes `[s, e)` out of the runtime's spans.
+    fn runtime_remove(&mut self, s: u64, e: u64) {
+        SHRUNK.fetch_add(1, SeqCst);
+        self.runtime.remove(s, e);
+    }
+}
+
 static KNOWN: RwLock<Known> = RwLock::new(Known {
     runtime: Spans::new(),
     title: Spans::new(),
@@ -201,7 +213,7 @@ pub fn note_committed(at: u64, len: u64, protect: u32) {
         // Made unreadable at once by the call that just returned: the
         // verified cache forgets it too (it saw it before the call).
         GEN.fetch_add(1, SeqCst);
-        k.runtime.remove(s, e);
+        k.runtime_remove(s, e);
         k.verified.remove(s, e);
     }
     drop(k);
@@ -223,11 +235,40 @@ pub fn on_title_protection(f: fn(u64, u64)) {
 
 /// Whether all of `[at, at + len)` is known committed and readable (empty:
 /// true). False means "not known", not "not committed".
+///
+/// The span that answered this thread's last question answers the next one
+/// without the table's lock, for as long as nothing left the table since
+/// ([`SHRUNK`]): spans only grow otherwise. A yes from it is the table's own at
+/// the load of `SHRUNK`: whoever takes bytes out changes that first, and only
+/// then makes the memory go.
 pub fn known_committed(at: u64, len: u64) -> bool {
     let Some(end) = at.checked_add(len) else {
         return false;
     };
-    known_read().runtime.covers(at, end)
+    if at == end {
+        return true;
+    }
+    thread_local! {
+        /// `(SHRUNK, the span)`; an empty span holds nothing.
+        static LAST: std::cell::Cell<(u64, u64, u64)> = const { std::cell::Cell::new((0, 0, 0)) };
+    }
+    let (n, s, e) = LAST.get();
+    if memo_on() && s <= at && end <= e && n == SHRUNK.load(SeqCst) {
+        return true;
+    }
+    let k = known_read();
+    let Some((s, e)) = k.runtime.holding(at, end) else {
+        return false;
+    };
+    // (Under the read lock: nobody is taking anything out.)
+    LAST.set((SHRUNK.load(SeqCst), s, e));
+    true
+}
+
+/// `VICTORY_MEM_COMMIT_MEMO` (default on; `=0`: the table is asked every time).
+fn memo_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("VICTORY_MEM_COMMIT_MEMO").map_or(true, |v| v.trim() != "0"))
 }
 
 /// Spans in the table (diagnostics).
@@ -365,7 +406,7 @@ fn going_inner(at: u64, len: u64, release: bool) -> Going {
     INFLIGHT.fetch_add(1, SeqCst);
     GEN.fetch_add(1, SeqCst);
     if let Some((s, e)) = pages_of(at, len) {
-        k.runtime.remove(s, e);
+        k.runtime_remove(s, e);
         if k.verified.overlaps(s, e) {
             k.verified.remove(s, e);
             cache_add(CacheC::Invalidations);
@@ -602,7 +643,7 @@ pub fn forget_live_block(at: u64, len: u64) {
     let Some((s, e)) = pages_of(at, len) else {
         return;
     };
-    known_write().runtime.remove(s, e);
+    known_write().runtime_remove(s, e);
     LIVE[2].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
 }
 
@@ -746,6 +787,85 @@ mod tests {
         drop(going_release(at, 0x10_0000));
         assert!(!known_committed(at + 0x2000, 0x10));
         assert!(!known_committed(u64::MAX, 2));
+    }
+
+    /// The memo's yes ends with the bytes it was for, on every thread, however
+    /// they go; a part that stays is known again.
+    #[test]
+    fn the_memo_never_outlives_its_span() {
+        if !enabled() {
+            return;
+        }
+        let _s = serial();
+        let at = 0x7e10_0000_0000u64;
+        let ways: [&dyn Fn(); 3] = [
+            &|| drop(going(at + 0x3000, 0x1000)),
+            &|| forget_live_block(at + 0x3000, 0x1000),
+            &|| note_committed(at + 0x3000, 0x1000, 0x01),
+        ];
+        for (i, gone) in ways.iter().enumerate() {
+            if i == 1 && !live_blocks_enabled() {
+                continue;
+            }
+            note_committed(at, 0x1_0000, 0x04);
+            assert!(known_committed(at + 0x3000, 0x1000));
+            std::thread::scope(|s| {
+                let (go, gate) = std::sync::mpsc::channel::<()>();
+                let (ready, is_ready) = std::sync::mpsc::channel::<()>();
+                s.spawn(move || {
+                    assert!(known_committed(at, 0x1_0000));
+                    ready.send(()).unwrap();
+                    gate.recv().unwrap();
+                    assert!(!known_committed(at + 0x3000, 1));
+                    assert!(known_committed(at, 0x3000));
+                    assert!(!known_committed(at, 0x1_0000));
+                });
+                is_ready.recv().unwrap();
+                gone();
+                go.send(()).unwrap();
+            });
+            assert!(!known_committed(at + 0x3000, 0x1000), "way {i}");
+            assert!(known_committed(at + 0x4000, 0xc000));
+        }
+        drop(going_release(at, 0x1_0000));
+        assert!(!known_committed(at, 1));
+    }
+
+    /// Six threads that ask of one big pool while a seventh commits: with the
+    /// memo (the second question of a thread on) and by the table.
+    #[test]
+    #[ignore]
+    fn bench_known_committed() {
+        let at = 0x7e20_0000_0000u64;
+        for i in 0..4000u64 {
+            note_committed(at + i * 0x100_0000, 0x80_0000, 0x04);
+        }
+        for memo in [false, true, false, true] {
+            let ns: Vec<f64> = std::thread::scope(|s| {
+                let one = |k: u64| {
+                    move || {
+                        let t = std::time::Instant::now();
+                        for i in 0..300_000u64 {
+                            let a = at + (k * 600) * 0x100_0000 + i % 0x1000 * 0x100;
+                            let yes = if memo {
+                                known_committed(a, 0x100)
+                            } else {
+                                known_read().runtime.covers(a, a + 0x100)
+                            };
+                            assert!(yes);
+                        }
+                        t.elapsed().as_nanos() as f64 / 300_000.0
+                    }
+                };
+                let threads: Vec<_> = (0..6).map(|k| s.spawn(one(k))).collect();
+                threads.into_iter().map(|t| t.join().unwrap()).collect()
+            });
+            println!(
+                "memo {memo}: {:.0} ns a question",
+                ns.iter().sum::<f64>() / 6.0
+            );
+        }
+        drop(going_release(at, 4000 * 0x100_0000));
     }
 
     // ---- H32: the verified cache ---------------------------------------------

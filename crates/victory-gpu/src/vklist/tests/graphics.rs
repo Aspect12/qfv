@@ -113,12 +113,17 @@ pub(super) fn triangle_pso_into(tag: &str, count: u32) -> This {
             &[(1, 0), (1, 1), (1, 2), (1, 3)],
         ),
     );
+    stream_pso(&vs, &ps, count)
+}
+
+/// The same of the containers `vs` and `ps`, whose translations are there.
+pub(super) fn stream_pso(vs: &[u8], ps: &[u8], count: u32) -> This {
     let raster = words(&[3, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0]);
     let mut targets = words(&[28, 0, 0, 0, 0, 0, 0, 0]);
     targets.extend(count.to_le_bytes());
     let stream = stream_of(&[
-        (1, 8, bytecode(&vs)),
-        (2, 8, bytecode(&ps)),
+        (1, 8, bytecode(vs)),
+        (2, 8, bytecode(ps)),
         (8, 4, blend_default()),
         (9, 4, u32::MAX.to_le_bytes().to_vec()),
         (10, 4, raster),
@@ -213,7 +218,7 @@ pub(super) fn set_viewport(l: This, v: [f32; 6]) {
 pub(super) fn set_scissor(l: This, r: [i32; 4]) {
     slot::<extern "system" fn(This, u32, *const [i32; 4])>(l, 0xb0)(l, 1, &r);
 }
-fn graphics_constants(l: This, root: u32, values: &[u32]) {
+pub(super) fn graphics_constants(l: This, root: u32, values: &[u32]) {
     slot::<extern "system" fn(This, u32, u32, *const u32, u32)>(l, 0x140)(
         l,
         root,
@@ -222,7 +227,10 @@ fn graphics_constants(l: This, root: u32, values: &[u32]) {
         0,
     );
 }
-fn draw(l: This, vertices: u32) {
+pub(super) fn graphics_table(l: This, root: u32, handle: u64) {
+    slot::<extern "system" fn(This, u32, u64)>(l, 0x120)(l, root, handle);
+}
+pub(super) fn draw_plain(l: This, vertices: u32) {
     slot::<extern "system" fn(This, u32, u32, u32, u32)>(l, 0x60)(l, vertices, 1, 0, 0);
 }
 
@@ -237,7 +245,7 @@ pub(super) fn two_triangles(l: This, under: [u32; 4], over: [u32; 4]) {
     for (variant, colour) in [(0, under), (1, over)] {
         graphics_constants(l, 0, &[variant]);
         graphics_constants(l, 1, &colour);
-        draw(l, 3);
+        draw_plain(l, 3);
     }
 }
 
@@ -245,7 +253,7 @@ pub(super) fn two_triangles(l: This, under: [u32; 4], over: [u32; 4]) {
 pub(super) fn full_triangle(l: This, colour: [u32; 4]) {
     graphics_constants(l, 0, &[0]);
     graphics_constants(l, 1, &colour);
-    draw(l, 3);
+    draw_plain(l, 3);
 }
 
 /// The 64 x 64 texels of `resource`'s vk texture, read back by a copy once the card is
@@ -424,7 +432,7 @@ pub(super) fn check_rect_draw(name: &str, topology_type: u32) {
     set_topology(l, RECTANGLES);
     set_vertex_buffer(l, 0, at as u64, 72, 24);
     set_pipeline(l, pso);
-    draw(l, 3);
+    draw_plain(l, 3);
     assert_eq!(close(l), S_OK);
     run(&[l]);
     let image = read_back(b, rt);

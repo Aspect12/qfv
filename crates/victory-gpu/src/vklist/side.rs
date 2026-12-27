@@ -109,6 +109,9 @@ pub(crate) struct Side {
     /// ([`BindMemo`]): a bind of the same pipeline under the same heaps
     /// gives the recorder again only the stages whose roots changed.
     pub(super) memo: [BindMemo; 2],
+    /// `memo` and `vertex` are as a reset leaves them while these generations
+    /// (roots, vertex buffers) stand ([`Side::note_binds`]).
+    pub(super) unbound_at: Option<([u64; 2], u64)>,
     /// T2.7: the vertex slots the input layout of pipeline `.0` reads
     /// (computed when the pipeline changes, not at every draw).
     pub(super) last_used: Option<(usize, u32)>,
@@ -134,6 +137,8 @@ pub(crate) struct Side {
     /// five render workers): two shared adds a draw bounced their lines
     /// between the render workers.
     pub(super) pend: Pending,
+    /// With `pend`: what the binds found missing ([`ArgCounts`]).
+    pub(super) arg_counts: ArgCounts,
     /// Draws and dispatches since the last timed one ([`rec_time_every`]).
     pub(super) time_tick: u32,
     /// Wave 12B: [`record_opt_on`] for this recording (read at its begin).
@@ -149,6 +154,16 @@ pub(crate) struct Side {
     /// `(pipeline, targets_gen, ia_rects)` without constructing/hashing `GfxKey`.
     pub(super) targets_gen: u64,
     pub(super) last_gfx_fast: Option<(usize, u64, bool, Pipeline)>,
+    /// [`draw_facts_on`] for this recording, and the facts of the pipelines it
+    /// drew with.
+    pub(super) draw_facts: bool,
+    pub(super) facts: FactsCache,
+    /// [`bind_memo_on`] for this recording (it was asked at every root call).
+    pub(super) bind_memo: bool,
+    /// The calls of this recording are named one by one: breadcrumbs
+    /// (`Recorder::crumbs_on`) or `victory_vk::list::card_time`. (Both are of the
+    /// process; they were asked at every bind.)
+    pub(super) tagged: bool,
     pub(super) cmp_pipes: PipeCache<usize>,
     /// Wave 12B: per stage of pipeline `.0` (its `VkPso::stages` order), the
     /// index of its shader among `shaders_of` (`u8::MAX`: none), found when
@@ -228,6 +243,8 @@ pub(super) struct Pending {
     /// kept (their roots had not changed).
     pub(super) binds: u64,
     pub(super) kept: u64,
+    /// Those that took a stage's plan ([`W28A_PLAN_BINDS`]).
+    pub(super) planned: u64,
     /// The quad mask's counts ([`C::QuadMasks`] and those after it).
     pub(super) quads: [u64; QUAD_COUNTS],
     /// H23: the split's sums and counts ([`REC_SPLIT`], indices `SP_*`),
@@ -273,18 +290,24 @@ pub(crate) fn new_side(pipeline: This, kind: u32) -> Option<Side> {
         last_vb_bound: None,
         last_ib_bound: None,
         memo: Default::default(),
+        unbound_at: None,
         last_used: None,
         spare_constants: Vec::new(),
         rt: None,
         res_viewport: (0, 0),
         res_draws: 0,
         pend: Pending::default(),
+        arg_counts: Default::default(),
         time_tick: 0,
         opt: false,
         gfx_pipes: PipeCache::new(),
         fade_pipes: PipeCache::new(),
         targets_gen: 0,
         last_gfx_fast: None,
+        draw_facts: false,
+        facts: FactsCache::new(),
+        bind_memo: false,
+        tagged: false,
         cmp_pipes: PipeCache::new(),
         stage_shaders: None,
         bake_pipe: None,

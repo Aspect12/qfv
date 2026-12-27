@@ -104,6 +104,8 @@ use crate::submit_pump::{self as pump_mem, MemMode};
 use crate::submit_scratch::{Scratch, ScratchPools};
 use crate::sync::Prelude;
 
+pub mod fold;
+
 /// Which queue (index into [`GpuEpoch`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum QueueKind {
@@ -464,7 +466,9 @@ pub type TitleRead = Box<dyn Fn(u64, &mut [u8]) -> bool + Send + Sync>;
 /// The glue's part of a release's prelude command buffer: the texture
 /// re-uploads of `Prepared::dirty_textures` (recorded after the memory
 /// half's copies, before the creation prelude; their staging tickets go
-/// into `Prepared::uploads`, committed by `MemRelease::after`).
+/// into `Prepared::uploads`, committed by `MemRelease::after`). A hook that
+/// records anything else sets `Prepared::wrote`: a prelude that nothing was
+/// recorded into is not submitted ([`fold`]).
 pub type ReleaseHook = Box<dyn Fn(&ash::Device, vk::CommandBuffer, &mut Prepared) + Send + Sync>;
 
 /// What the submitter works with (the backend's shared pieces). The memory
@@ -1117,7 +1121,7 @@ pub fn card_far_ahead() -> bool {
 }
 
 /// Nanoseconds since the first call, plus one (never 0).
-fn clock_ns() -> u64 {
+pub(crate) fn clock_ns() -> u64 {
     static EPOCH: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
     EPOCH
         .get_or_init(std::time::Instant::now)
@@ -1398,6 +1402,15 @@ fn maybe_log_submit_sub() {
                         crate::tex::take_gpu_detile_ways()
                     )
                 },
+                // How class C jobs went (`VICTORY_VK_CLASS_C_GPU_DETILE`):
+                // `card` detiled from the BAR arena, `linear` copied from
+                // it, the rest read by the CPU across the bus, by reason.
+                // Their bytes: `class_c` on `vk h31 tex_hook`.
+                class_c_detile = %format_args!(
+                    "on={} ways={}",
+                    crate::tex::class_c_gpu_detile_on(),
+                    crate::tex::take_class_c_detile_ways()
+                ),
                 // vk-submit-pace: the cap (items, 0 off), the waits, and per
                 // queue g/c/t the items in flight after a title batch's
                 // submit (peak/mean), and graphics' at each present.
@@ -1414,6 +1427,7 @@ fn maybe_log_submit_sub() {
                 pres_ahead = %format_args!("peak={} mean={:.0}", pa.0, pa.1),
                 pump_hold = %crate::submit_hold::report(),
                 busy_stamps = %crate::submit_busy::report(),
+                signal_fold = %fold::report(),
                 "vk submit split outside release_before (10 s totals)"
             );
         }
@@ -1657,9 +1671,9 @@ static FORCE_STAMPS_AFTER: AtomicU8 = AtomicU8::new(0);
 
 #[cfg(test)]
 thread_local! {
-    /// Each batch stamped on this thread: its queue, its value and what was
-    /// handed out by then.
-    static PAID: std::cell::RefCell<Vec<(usize, u64, [u64; 2])>> =
+    /// Each batch stamped on this thread: its queue, its value, what was
+    /// handed out by then, and how many lists it was stamped for.
+    static PAID: std::cell::RefCell<Vec<(usize, u64, [u64; 2], usize)>> =
         const { std::cell::RefCell::new(Vec::new()) };
 }
 
@@ -2042,6 +2056,40 @@ impl QsubJob {
             _ => false,
         }
     }
+
+    /// `VICTORY_VK_QSUB_REGROUP`: whether `next`, queued behind `over`, may
+    /// go to Vulkan ahead of it: submissions to two queues, of which `over`
+    /// signals nothing that `next` waits for or signals. (A binary semaphore,
+    /// value 0, that `over` waits for is not signalled again before it, either.)
+    fn passes(next: &QsubJob, over: &QsubJob) -> bool {
+        let (
+            QsubJob::Submit {
+                lane: a, infos: n, ..
+            },
+            QsubJob::Submit {
+                lane: b, infos: o, ..
+            },
+        ) = (next, over)
+        else {
+            return false;
+        };
+        let signalled = |s: &vk::SemaphoreSubmitInfo<'_>| {
+            o.iter()
+                .flat_map(|i| &i.signals)
+                .any(|x| x.semaphore == s.semaphore)
+        };
+        let binary_waited = |s: &vk::SemaphoreSubmitInfo<'_>| {
+            s.value == 0
+                && o.iter()
+                    .flat_map(|i| &i.waits)
+                    .any(|x| x.semaphore == s.semaphore)
+        };
+        a.queue != b.queue
+            && !n.iter().any(|i| {
+                i.waits.iter().any(signalled)
+                    || i.signals.iter().any(|s| signalled(s) || binary_waited(s))
+            })
+    }
 }
 
 impl QsubInfo {
@@ -2337,7 +2385,7 @@ impl Shared {
         }
     }
 
-    /// H29 (`submit_qsub::run_coalesced`): the `vk-qsub` thread's step for
+    /// H29 (`submit_qsub::run_regrouped`): the `vk-qsub` thread's step for
     /// a run of jobs. One job is [`qsub_job`](Self::qsub_job); several are
     /// submissions to one lane ([`QsubJob::joins`]), made in one
     /// `vkQueueSubmit2` with their infos in FIFO order.
@@ -3543,13 +3591,30 @@ impl Shared {
 
     /// Stamps what the batches handed out may touch ([`stamps_after_on`]).
     fn pay_stamps(&self, st: &mut State, mem: &MemRelease) {
+        use crate::mem::release::stamps::{last_on, stamped_later};
         let sent = [st.sent[0], st.sent[1]];
-        for mut o in st.owed.drain(..) {
+        let mut owed = std::mem::take(&mut st.owed);
+        let last = last_on();
+        for i in 0..owed.len() {
+            let own = &mut std::mem::take(&mut owed[i].own);
+            let (o, after) = (&owed[i], &owed[i + 1..]);
+            debug_assert!(after.iter().all(|a| a.q != o.q || a.v > o.v));
+            let has =
+                |l: &Executable, of: &OwedStamps| of.lists.iter().any(|m| Arc::ptr_eq(&m.0, &l.0));
+            // (A list whose segments wait for another queue is in several.)
+            let later =
+                |l: &Executable| last && stamped_later(o.q, after.iter().map(|a| (a.q, has(l, a))));
+            let lists: Vec<&Recorded> = (o.lists.iter())
+                .filter(|l| !later(l))
+                .map(Executable::rec)
+                .collect();
             #[cfg(test)]
-            PAID.with_borrow_mut(|p| p.push((o.q, o.v, sent)));
-            let lists: Vec<&Recorded> = o.lists.iter().map(Executable::rec).collect();
-            mem.stamp_batch(o.q, o.v, &mut o.own, &lists, sent);
+            PAID.with_borrow_mut(|p| p.push((o.q, o.v, sent, lists.len())));
+            mem.stamp_batch(o.q, o.v, own, &lists, sent);
         }
+        // Its memory for the next pump's.
+        owed.clear();
+        st.owed = owed;
     }
 
     /// Stores each queue's "holds title work" for `SubmitHandle::held`.
@@ -3670,6 +3735,9 @@ impl Shared {
         let mut binds_at = None;
         let mut prepared = None;
         let mut prep_wrote = false;
+        // Whether the prelude has a command in it (the steps dump's stamps
+        // count).
+        let mut recorded = dump;
         // H18a: the copy lane's scratch pool and the transfer value of this
         // release's ring DMA, if it made one.
         // (Two: one before the memory half, and the hook's, for a ring made
@@ -3855,6 +3923,7 @@ impl Shared {
                 part("pre:mem", p.pushed());
             }
             prep_wrote |= mem.writes_anything(&p);
+            recorded |= prep_wrote || p.reads_card();
             // WP-M20b: the creation prelude (each new image's UNDEFINED ->
             // GENERAL transition and zero fill) goes before the hook's
             // uploads. A texture is marked whole at its create, so the hook
@@ -3864,7 +3933,9 @@ impl Shared {
             // this release was created before the plan drained its mark, so
             // its prelude item is in what this records.
             let made = if dump { self.prelude.pending() } else { 0 };
-            prep_wrote |= self.prelude.record_any_on(d, pre, compute_only);
+            let made_any = self.prelude.record_any_on(d, pre, compute_only);
+            recorded |= made_any;
+            prep_wrote |= made_any;
             part("pre:create", [made, 0, 0]);
             laps.lap("record");
             let t_hook = std::time::Instant::now();
@@ -3878,7 +3949,9 @@ impl Shared {
                 h(d, pre, &mut p);
                 crate::tex::set_compute_prelude(false);
                 crate::pipe::phase(crate::pipe::Phase::HookEnd);
-                prep_wrote |= p.wrote || p.uploads.len() != before || !p.dirty_textures.is_empty();
+                let wrote = p.wrote || p.uploads.len() != before;
+                recorded |= wrote;
+                prep_wrote |= wrote || !p.dirty_textures.is_empty();
                 part(
                     "pre:hook",
                     [p.uploads.len() - before, p.dirty_textures.len(), 0],
@@ -3951,13 +4024,17 @@ impl Shared {
         // half ran, or by the hook itself), so those wait no further batch.
         // With nothing new it returns at once.
         let made = if dump { self.prelude.pending() } else { 0 };
-        prep_wrote |= self.prelude.record_any_on(d, pre, compute_only);
+        let made_any = self.prelude.record_any_on(d, pre, compute_only);
+        recorded |= made_any;
+        prep_wrote |= made_any;
         part("pre:create2", [made, 0, 0]);
         // B4: the view heap's card writes pushed so far (every list of this
         // batch was synced before it was executed), before the lists; other
         // queues' next batches wait on this prelude (`prep_wrote`).
         if let Some(g) = self.gpu_desc.get() {
-            prep_wrote |= g.record(pre, qi as u32, b.items[0].item.value);
+            let heap = g.record(pre, qi as u32, b.items[0].item.value);
+            recorded |= heap;
+            prep_wrote |= heap;
             part("pre:heap", [0; 3]);
         }
         // T2.5: texture uploads the hook served from the BCPack decoder's
@@ -3977,14 +4054,35 @@ impl Shared {
             let made = crate::desc::cache::VIEWS_MADE.load(Ordering::SeqCst);
             if self.carrier_seen[qi].swap(made, Ordering::Relaxed) != made {
                 crate::desc::tic_flush::record_carrier(dbuf, d, pre, &addrs, layout, noop);
+                recorded = true;
             } else {
                 crate::desc::tic_flush::note_carrier_skipped();
             }
         }
         part("pre:carrier", [0; 3]);
+        let timed = pre_span.is_some();
         cg::end(d, pre, pre_span);
         end(d, pre)?;
+        // An empty prelude is left out, and no queue waits for it. (One that the
+        // card timeline times has its stamps in it.)
+        let no_prelude = !recorded && !timed && fold::skip_empty_on();
+        fold::note_prelude(no_prelude);
+        if no_prelude {
+            prep_wrote = false;
+        }
         laps.lap("record2");
+        // vk-submit-merge: whether items share infos, and the barrier ahead
+        // of a merged one.
+        let bar_mode = merge_barrier();
+        let bar_cb = if merge_infos() && bar_mode != MergeBar::Off {
+            self.merge_bar(lane_family)
+        } else {
+            None
+        };
+        let merge = merge_infos() && (bar_mode == MergeBar::Off || bar_cb.is_some());
+        // Signals in a row share a command buffer ([`fold`]).
+        let folding = merge && fold::fold_on();
+        let sig_runs = fold::runs(&b.items, folding);
         // Per item: its hoisted clamps (a list's first segment) and a title
         // fence's store.
         let mut extra = vec![vk::CommandBuffer::null(); b.items.len()];
@@ -4009,25 +4107,18 @@ impl Shared {
                         extra[i] = cb;
                     }
                 }
-                Work::Signal { slot, value } => {
+                Work::Signal { .. } if sig_runs[i] > 0 => {
                     let cb = sc.next(d)?;
                     let span = cg::begin(d, cb, lane_family, cg::Kind::Signal, qi, ahead);
-                    barrier(
-                        d,
-                        cb,
-                        (S::ALL_COMMANDS, A::MEMORY_WRITE),
-                        (S::COMPUTE_SHADER, A::SHADER_READ | A::SHADER_WRITE),
-                    );
-                    self.writer.record(d, cb, slot.gpu, value, true);
-                    barrier(
-                        d,
-                        cb,
-                        (S::COMPUTE_SHADER, A::SHADER_WRITE),
-                        (
-                            S::ALL_COMMANDS | S::HOST,
-                            A::MEMORY_READ | A::MEMORY_WRITE | A::HOST_READ,
-                        ),
-                    );
+                    let stores =
+                        b.items[i..i + sig_runs[i]]
+                            .iter()
+                            .filter_map(|p| match p.item.work {
+                                Work::Signal { slot, value } => Some((slot.gpu, value)),
+                                _ => None,
+                            });
+                    fold::record_signals(d, cb, &self.writer, folding, stores);
+                    fold::note_signals(sig_runs[i]);
                     cg::end(d, cb, span);
                     end(d, cb)?;
                     extra[i] = cb;
@@ -4036,6 +4127,9 @@ impl Shared {
                     let cb = sc.next(d)?;
                     let span = cg::begin(d, cb, lane_family, cg::Kind::Flip, qi, ahead);
                     crate::device::present::record_flip(d, cb, &st.presents[&id]);
+                    if let Some(b) = &self.busy {
+                        b.frame();
+                    }
                     cg::end(d, cb, span);
                     end(d, cb)?;
                     extra[i] = cb;
@@ -4195,7 +4289,7 @@ impl Shared {
                 );
             }
             let mut c = Vec::new();
-            if i == 0 && pre_v.is_none() {
+            if i == 0 && pre_v.is_none() && !no_prelude {
                 c.push(vk::CommandBufferSubmitInfo::default().command_buffer(pre));
             }
             if extra[i] != vk::CommandBuffer::null() {
@@ -4213,7 +4307,8 @@ impl Shared {
             cbs.push(c);
             signals.push(s);
         }
-        self.note_batch_waits(pre, &tags);
+        // By its first command buffer with a span of its own.
+        self.note_batch_waits(if no_prelude { extra[0] } else { pre }, &tags);
         if let Some(v) = pre_v {
             cg::note_signal(pre, L::Prelude(qi as u8), v);
         }
@@ -4247,13 +4342,6 @@ impl Shared {
         // (`merge_barrier`, default before every merged item): the drain and
         // cache flush its own signal gave, without the driver submission.
         let sim = crate::list::simultaneous_use();
-        let bar_mode = merge_barrier();
-        let bar_cb = if merge_infos() && bar_mode != MergeBar::Off {
-            self.merge_bar(lane_family)
-        } else {
-            None
-        };
-        let merge = merge_infos() && (bar_mode == MergeBar::Off || bar_cb.is_some());
         // Per item: the barrier goes before its command buffers.
         let mut bar = vec![false; b.items.len()];
         let mut prev_work: Option<Work> = None;
@@ -4287,9 +4375,14 @@ impl Shared {
                 chunk_at.push(groups.len());
                 SIM_DIAG[2].fetch_add(1, Ordering::Relaxed);
             }
+            // A signal ends the info ahead of it, whose own value may then
+            // come a store later; not behind a flip.
+            let folds = folding
+                && matches!(p.item.work, Work::Signal { .. })
+                && !matches!(prev_work, Some(Work::Present { .. }));
             let starts = !merge
                 || groups.is_empty()
-                || closes_prev
+                || (closes_prev && !folds)
                 || dup
                 || present
                 || !waits[i].is_empty();
@@ -4318,6 +4411,8 @@ impl Shared {
                         _ => false,
                     };
                     bar[i] = match bar_mode {
+                        // Its own barriers do for it.
+                        _ if folds => false,
                         MergeBar::Off => false,
                         MergeBar::All => true,
                         MergeBar::List => !continues,
@@ -4645,10 +4740,6 @@ fn watch(sh: Arc<Shared>) {
         let done = match sh.completed() {
             Ok(done) => {
                 sh.retire.reached(done);
-                if let Some(ring) = sh.staging.get() {
-                    ring.recycle(done);
-                    spare.turn(ring);
-                }
                 done
             }
             Err(e) => {
@@ -4667,14 +4758,18 @@ fn watch(sh: Arc<Shared>) {
         // The binds' landing times.
         let _ = sh.binds_done();
         sh.fire_waiters();
-        if let Some(b) = &sh.busy {
-            b.harvest(&done.0);
-        }
         if done.0 != was_done {
             was_done = done.0;
             if let Some(hook) = COMPLETED_HOOK.get() {
                 hook();
             }
+        }
+        if let Some(ring) = sh.staging.get() {
+            ring.recycle(done);
+            spare.turn(ring);
+        }
+        if let Some(b) = &sh.busy {
+            b.harvest(&done.0);
         }
         let (busy, handed, blocked, flips, failed) = {
             let mut st = lock(&sh.st);
@@ -4968,10 +5063,12 @@ impl Submitter {
                     crate::raise_gating_thread();
                     // H29: adjacent submissions to one queue in one call.
                     crate::feed_prio::apply(crate::submit_thread_priority());
-                    crate::submit_qsub::run_coalesced(
+                    let regroup = crate::submit_qsub::regroup_on();
+                    crate::submit_qsub::run_regrouped(
                         &q,
                         crate::submit_qsub::qsub_coalesce_max(),
                         QsubJob::joins,
+                        |next, over| regroup && QsubJob::passes(next, over),
                         |jobs| {
                             let r = w.qsub_jobs(jobs);
                             if let Err(ref e) = r {
@@ -5133,7 +5230,8 @@ impl Submitter {
     /// order, on `queue`), as [`signal_title_fence`](Self::signal_title_fence)
     /// each, behind everything `queue` holds, in one pump: one `vkQueueSubmit2`
     /// for all of them where the queue holds nothing ahead (each still its
-    /// own submit info, signalling its own value: `closes_prev`). Returns
+    /// own submit info, signalling its own value: `closes_prev`; or folded,
+    /// [`fold`]). Returns
     /// each signal's epoch.
     pub fn signal_title_fences(
         &self,
@@ -6150,6 +6248,10 @@ impl SubmitHandle {
 }
 
 #[cfg(test)]
+#[path = "submit_regroup_tests.rs"]
+mod regroup_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use crate::list::ValueWrite;
@@ -7005,7 +7107,11 @@ mod tests {
                 1,
                 "one vkQueueSubmit2 for the list and its signals"
             );
-            assert!(q1[1] - q0[1] >= 3, "each signal closes its own info");
+            if merge_infos() && fold::fold_on() {
+                assert_eq!(q1[1] - q0[1], 1, "the signals end the list's info");
+            } else {
+                assert!(q1[1] - q0[1] >= 3, "each signal closes its own info");
+            }
             assert_eq!(QSUB_SIG_ONLY[0].load(Ordering::Relaxed), sig0);
         }
         // The compute wait named g's own value: released, h stored.
@@ -7084,7 +7190,10 @@ mod tests {
             return;
         }
         let dev = &k.dev;
+        use crate::submit_busy::tests::FORCE_SAMPLE;
+        FORCE_SAMPLE.store(1, Ordering::Relaxed);
         let r = rig(k);
+        FORCE_SAMPLE.store(u64::MAX, Ordering::Relaxed);
         assert!(r.s.sh.busy.is_some(), "stamps made on this card");
         let before = crate::submit_busy::card_exec_ns();
         let fill: &dyn Fn(vk::CommandBuffer) = &|_| {};
@@ -7663,6 +7772,8 @@ mod tests {
         r.end(dev);
         k.vvl_check().unwrap();
     }
+
+    mod fold_tests;
 
     /// Forces [`merge_infos`] on for the merged-run test (card tests run one
     /// at a time, `--test-threads=1`).
@@ -8695,6 +8806,105 @@ mod tests {
         }
         FORCE_STAMPS_AFTER.store(0, Ordering::Relaxed);
         k.vvl_check().unwrap();
+    }
+
+    /// `VICTORY_VK_STAMP_LAST`: a graphics list whose second segment waits for
+    /// compute, which waits for its first one, `rounds` times: each pump hands
+    /// out graphics, compute, graphics, and every page has its last value. Runs
+    /// `each(last, us of the pump)`, the switch off and on by turns.
+    fn split_lists(slot: u64, pages: u64, rounds: u32, mut each: impl FnMut(bool, f64)) {
+        use crate::mem::release::stamps::FORCE_LAST;
+        use crate::mem::release::tests as rt;
+        use crate::mem::sparse::POOL_BASE;
+        let Some(k) = crate::testkit::Kit::for_test() else {
+            return;
+        };
+        if !crate::mem::sparse::sparse_narrow_wait_on() {
+            return;
+        }
+        let dev = &k.dev;
+        let none = &|_: vk::CommandBuffer| {};
+        let mr = rt::Rig::new(k, slot, rt::RING, false);
+        let mem = MemRelease::new(mr.engine.clone(), mr.staging.clone(), mr.pool.clone());
+        let r = rig_with(k, Some(mem), None);
+        for i in 0..=pages {
+            mr.page_at(i * 90, i as u32, i as u8);
+        }
+        let name = |i: u64| victory_mem::Range::new(mr.va(i * 90), 64);
+        let (x, y) = (r.at(4), r.at(8));
+        for round in 1..=rounds {
+            let last = round % 2 == 0;
+            FORCE_LAST.store(1 + u8::from(last), Ordering::Relaxed);
+            let write = |(address, gpu): (u64, u64)| ValueWrite {
+                address,
+                gpu,
+                value: u64::from(round),
+                wide: false,
+            };
+            let wait = |(address, _): (u64, u64)| {
+                Some(ValueWait {
+                    address,
+                    comparison: 3,
+                    reference: u64::from(round),
+                    wide: false,
+                })
+            };
+            let segments = vec![(wait(x), vec![write(y)], none as &dyn Fn(_))];
+            let mut c = r.list_on(dev, QueueKind::Compute, segments);
+            c.named = vec![name(pages)];
+            let ec = r.s.submit(dev, QueueKind::Compute, vec![c], 0).unwrap();
+            assert!(r.s.held(QueueKind::Compute) > 0);
+            let segments = vec![
+                (None, vec![write(x)], none as &dyn Fn(_)),
+                (wait(y), vec![], none),
+            ];
+            let mut g = r.list(dev, segments);
+            g.named = (0..pages).map(name).collect();
+            PAID.take();
+            let t = std::time::Instant::now();
+            let eg = r.s.submit(dev, QueueKind::Graphics, vec![g], 0).unwrap();
+            let us = t.elapsed().as_secs_f64() * 1e6;
+            let paid: Vec<(usize, usize)> = PAID.take().iter().map(|p| (p.0, p.3)).collect();
+            let first = usize::from(!last);
+            assert_eq!(paid, [(0, first), (1, 1), (0, 1)], "one pump");
+            let stamp = |i: u64| {
+                let pool = mr.pool.lock().unwrap_or_else(|e| e.into_inner());
+                pool.stamp_at(mr.va(i * 90) - POOL_BASE)
+            };
+            assert_eq!(stamp(pages)[1], ec.0[1], "compute's own");
+            let all: Vec<u64> = (0..pages).map(|i| stamp(i)[0]).collect();
+            assert!(all.iter().all(|&v| v == eg.0[0]), "round {round}");
+            each(last, us);
+            assert!(r.h.wait_epoch(ec, 5 * SECOND).unwrap());
+            assert!(r.h.wait_epoch(eg, 5 * SECOND).unwrap());
+        }
+        FORCE_LAST.store(0, Ordering::Relaxed);
+        r.end(dev);
+        mr.finish();
+        k.vvl_check().unwrap();
+    }
+
+    #[test]
+    fn vk_gpu_a_list_split_over_a_pump_is_stamped_for_its_last_batch() {
+        split_lists(80, 20, 6, |_, _| {});
+    }
+
+    /// Release build, `vk_gpu_p99_bench_stamp_last --ignored --nocapture`.
+    #[test]
+    #[ignore]
+    fn vk_gpu_p99_bench_stamp_last() {
+        for (slot, pages) in [(81, 100), (82, 500)] {
+            let mut us = [Vec::new(), Vec::new()];
+            split_lists(slot, pages, 600, |last, t| us[usize::from(last)].push(t));
+            let [a, b] = us.map(|mut us| {
+                us.sort_by(f64::total_cmp);
+                (us[us.len() / 2], us[us.len() * 95 / 100])
+            });
+            println!(
+                "bench a pump whose list of {pages} ranges is in two batches: p50 {:.0} us -> {:.0}, p95 {:.0} -> {:.0}",
+                a.0, b.0, a.1, b.1
+            );
+        }
     }
 
     /// A pump of a graphics and a compute batch that name 250 pages each, all

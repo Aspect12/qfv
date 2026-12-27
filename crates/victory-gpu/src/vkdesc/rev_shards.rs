@@ -3,6 +3,8 @@
 
 use super::*;
 
+mod lend;
+
 /// Wave 11 + Wave 26 + Wave 52: 64-way page-aligned sharded reverse map
 /// (`(slot >> 7) & 63`, 128 slots = 1 full 4 KiB OS page per shard) with
 /// 64-byte cache-line alignment so parallel `sync_pages` threads stay on one
@@ -60,24 +62,18 @@ pub(super) fn rev() -> RevAll {
 /// covers) takes it for writing, as it took the mutex before; only a copy's
 /// shards that hold source slots and no destination slot are taken for
 /// reading ([`copy_views`], `VICTORY_VK_REV_RW`), so copies out of the same
-/// title table run beside each other instead of in turn.
-#[repr(align(64))]
-pub(super) struct PaddedRev(pub(super) RwLock<Rev>);
-
-impl std::ops::Deref for PaddedRev {
-    type Target = RwLock<Rev>;
-    #[inline]
-    fn deref(&self) -> &Self::Target {
-        &self.0
-    }
-}
+/// title table run beside each other instead of in turn. Whoever holds one is
+/// raised for a time-critical thread that waits for it ([`lend`]).
+pub(super) type RevLock = lend::Lock<Rev>;
+type RevRead = lend::ReadGuard<'static, Rev>;
+type RevWrite = lend::WriteGuard<'static, Rev>;
 
 /// A held reverse-map shard: written ([`RevGuard::W`], every taker but a
 /// copy's source-only shards) or read ([`RevGuard::R`]). A read shard is only
 /// read: [`std::ops::DerefMut`] on one is a bug (it panics).
 pub(super) enum RevGuard {
-    R(RwLockReadGuard<'static, Rev>),
-    W(RwLockWriteGuard<'static, Rev>),
+    R(RevRead),
+    W(RevWrite),
 }
 
 impl std::ops::Deref for RevGuard {
@@ -101,25 +97,25 @@ impl std::ops::DerefMut for RevGuard {
     }
 }
 
-pub(super) fn rev_shards() -> &'static [PaddedRev; REV_SHARDS] {
-    static REV: OnceLock<[PaddedRev; REV_SHARDS]> = OnceLock::new();
-    REV.get_or_init(|| std::array::from_fn(|i| PaddedRev(RwLock::new(Rev::of_shard(i)))))
+pub(super) fn rev_shards() -> &'static [RevLock; REV_SHARDS] {
+    static REV: OnceLock<[RevLock; REV_SHARDS]> = OnceLock::new();
+    REV.get_or_init(|| std::array::from_fn(|i| RevLock::new(Rev::of_shard(i))))
 }
 
 /// Shard `i` held for writing.
 #[inline]
-fn rev_write(i: usize) -> RwLockWriteGuard<'static, Rev> {
+fn rev_write(i: usize) -> RevWrite {
     rev_shards()[i].write().unwrap_or_else(|e| e.into_inner())
 }
 
 /// Shard `i` held for reading (only to read it; tests).
 #[cfg(test)]
-pub(super) fn rev_read(i: usize) -> RwLockReadGuard<'static, Rev> {
+pub(super) fn rev_read(i: usize) -> RevRead {
     rev_shards()[i].read().unwrap_or_else(|e| e.into_inner())
 }
 
 #[inline]
-pub(super) fn rev_slot(slot: u32) -> RwLockWriteGuard<'static, Rev> {
+pub(super) fn rev_slot(slot: u32) -> RevWrite {
     let m = &rev_shards()[rev_shard_of(slot)];
     // vk-xlat2-1200cyc: with the path meter, the takes that waited and how
     // long (a `try_write` first: the same one RMW when the lock is free).

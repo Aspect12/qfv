@@ -190,13 +190,28 @@ fn vk_gpu_flips_go_through_the_submitter_held_paced_and_after_a_remake() {
     // never skipped, every one presented once, the title never holding
     // more flips un-presented than allowed, VVL (and sync VVL) clean: the
     // `done` semaphores (one per image) and the `acquired` ones (two, paced
-    // to frame N-2, and the spare image's) are each free again when reused.
+    // to frame N-2, and the spare images') are each free again when reused.
+    use crate::device::present::next;
+    let sems = || {
+        let g = b.flip.lock().unwrap();
+        g.as_ref().unwrap().acquire_semaphores()
+    };
+    // As many as the present mode it got takes (`Immediate`, or its fallback).
+    let spares = sems() - 2;
+    let fifo = next::spares_for(vk::PresentModeKHR::FIFO, 0) as usize;
+    let most = next::spares_for(vk::PresentModeKHR::IMMEDIATE, 0) as usize;
+    assert!([fifo, most].contains(&spares), "{spares} spare images");
     let ahead = b.flip.lock().unwrap().as_ref().unwrap().present_ahead();
     let mut frame = 100;
     let mut flips_n = flips0 + 6;
     for (on, n) in [(true, 24u64), (false, 6)] {
         crate::submit::set_present_wait_before_khr(on);
-        let allowed = if on { ahead } else { 0 };
+        // A flip whose image is there runs ahead with it on or off.
+        let allowed = if on || next::spare_on() {
+            spares as u64
+        } else {
+            0
+        };
         let mut most = 0;
         for _ in 0..n {
             match b.present(frame, src()).unwrap() {
@@ -218,9 +233,9 @@ fn vk_gpu_flips_go_through_the_submitter_held_paced_and_after_a_remake() {
         f.vvl_check()
             .unwrap_or_else(|e| panic!("after the back-to-back flips (on {on}): {e}"));
     }
-    let spares = crate::pace::total(crate::pace::P::FlipSpares);
-    if crate::device::present::next::spare_on() && ahead > 0 {
-        assert!(spares > 0, "no flip found its image acquired already");
+    let used = crate::pace::total(crate::pace::P::FlipSpares);
+    if next::spare_on() && ahead > 0 {
+        assert!(used > 0, "no flip found its image acquired already");
     }
     crate::submit::set_present_wait_before_khr(true);
     let flips0 = flips_n - 6;
@@ -263,11 +278,7 @@ fn vk_gpu_flips_go_through_the_submitter_held_paced_and_after_a_remake() {
     // `1 + generated`), also when a title frame brings generated flips before
     // the re-make was asked for (`asked` false). Reused too soon, one is
     // acquired into while its wait is pending: VVL says so.
-    let sems = || {
-        let g = b.flip.lock().unwrap();
-        g.as_ref().unwrap().acquire_semaphores()
-    };
-    assert_eq!(sems(), 3);
+    assert_eq!(sems(), 2 + spares);
     let mut n = flips0 + 8;
     let mut frame = 200;
     for (asked, gens) in [(true, 3u32), (true, 1), (true, 0), (false, 3), (true, 0)] {
@@ -297,7 +308,8 @@ fn vk_gpu_flips_go_through_the_submitter_held_paced_and_after_a_remake() {
             frame += 1;
             n += u64::from(gens) + 1;
         }
-        assert_eq!(sems(), 2 * (1 + gens as usize) + 1, "{gens} generated");
+        let kept = if gens == 0 { spares } else { fifo };
+        assert_eq!(sems(), 2 * (1 + gens as usize) + kept, "{gens} generated");
         assert!(flipped(last));
         assert_eq!(presented(n), n, "{gens} generated: every flip presented");
         f.vvl_check()

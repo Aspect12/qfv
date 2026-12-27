@@ -2,6 +2,12 @@
 
 use super::*;
 
+mod buffers;
+#[cfg(windows)]
+mod fixed;
+#[cfg(windows)]
+pub(crate) use fixed::FixedSrv;
+
 /// A description of `N` words, if the title passes one.
 pub(super) fn words<const N: usize>(desc: *const [u32; N]) -> Option<[u32; N]> {
     // SAFETY: the title passes a description or null.
@@ -29,6 +35,14 @@ pub(crate) extern "system" fn create_cbv(_: This, desc: *const [u32; 4], handle:
         let address = u64::from(lo) | u64::from(hi) << 32;
         let view = View::Constant(address, size);
         create_pinned(handle, &view);
+        if handle != 0
+            && quick()
+            && let Some(words) = constant_words(address, size)
+        {
+            named_whole(0);
+            made(handle, words, view);
+            return;
+        }
         record(handle, view);
     }
 }
@@ -127,6 +141,119 @@ fn placed_inline_fast() -> bool {
     *FAST.get_or_init(|| inline() && !bindless::on())
 }
 
+/// Whether a view that its record names whole is made with what its call knows
+/// (`VICTORY_PLACED_QUICK`, on; `=0`: as before): a placed buffer's shape number
+/// from [`buffers`], and the host's descriptor from the view itself, not read
+/// back from the record just stored.
+#[inline(always)]
+fn quick() -> bool {
+    static AS_USUAL: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    crate::toggled!("VICTORY_PLACED_QUICK", on)
+        && *AS_USUAL.get_or_init(|| placed_normalize() && placed_inline_fast())
+}
+
+/// Stores the record that names `view` whole, and makes its host descriptor if
+/// `handle` is in a shader-visible heap.
+#[inline]
+fn made(handle: u64, [i, generation]: [u32; 2], view: View) {
+    let words = [VIEW_TAG, i, generation];
+    // SAFETY: the handle is a descriptor slot, at least 16 bytes.
+    unsafe { store_record(handle, words) };
+    #[cfg(windows)]
+    if let Some((heap, index)) = shader_slot(handle)
+        && crate::vkdesc::selected()
+    {
+        heap.mirror_made(index, words, view);
+    }
+    #[cfg(not(windows))]
+    let _ = view;
+}
+
+/// The number of `shape`, a new one if it is not there yet (`None`: there is no
+/// room).
+fn numbered(shape: Shape) -> Option<u32> {
+    shape_find(&shape, crate::front_cache::shape_hash(&shape)).or_else(|| {
+        let known = views_read().shape_index.get(&shape).copied();
+        known.or_else(|| views_write().shape(shape))
+    })
+}
+
+/// `crate::create_pin::created_placed` of a buffer. Only class B memory is
+/// pinned, and nearly all of these views are of other memory: they let go of
+/// what the handle held, as a texture's do, without a whole view being planned.
+#[cfg(windows)]
+#[inline]
+fn pin_buffer(handle: u64, unordered: bool, resource: &[u32; 14], desc: &[u32; 16]) {
+    let view = desc.first_chunk().and_then(|words| {
+        let v = if unordered {
+            victory_decode::view::uav_buffer(words)
+        } else {
+            victory_decode::view::srv_buffer(words)
+        };
+        // (A typed view's plan has more to say.)
+        (v.stride > 0 || v.raw).then_some(v)
+    });
+    let base = u64::from(desc[10]) | u64::from(desc[11]) << 32;
+    let elsewhere = view.and_then(|v| v.range(base)).is_some_and(|(at, _)| {
+        crate::backend::vk_if_made()
+            .is_some_and(|b| b.engine.home_class(at) != Some(victory_mem::Class::Section))
+    });
+    if elsewhere {
+        crate::create_pin::created_placed(handle, unordered, &[0; 14], desc);
+    } else {
+        crate::create_pin::created_placed(handle, unordered, resource, desc);
+    }
+}
+
+/// A view of a placed buffer below 1 TiB, made without its whole shape. False:
+/// it is no such view, nothing done.
+#[inline]
+fn placed_buffer(handle: u64, unordered: bool, resource: &[u32; 14], desc: &[u32; 16]) -> bool {
+    let address = u64::from(desc[10]) | u64::from(desc[11]) << 32;
+    if address >> PLACED_ADDRESS_BITS != 0 {
+        return false;
+    }
+    let Some(key) = buffers::key(unordered, resource, desc) else {
+        return false;
+    };
+    // The words that the title may leave unwritten, zero.
+    let whole = || {
+        (
+            victory_decode::view::placed_resource_words(*resource, true),
+            victory_decode::view::placed_view_words(*desc, unordered, true),
+        )
+    };
+    // The number's line is seldom in this core's caches: it comes while the
+    // memory is pinned. (Pinned for nothing if there is no number, and then once
+    // more: a handle's pin is of what it was last given.)
+    let at = buffers::Place::of(&key);
+    at.prefetch();
+    #[cfg(windows)]
+    if crate::create_pin::on() {
+        pin_buffer(handle, unordered, resource, desc);
+    }
+    let number = at.find(&key).or_else(|| {
+        let (resource, desc) = whole();
+        let n = numbered(shape_of(unordered, &resource, &desc).0)?;
+        at.keep(&key, n);
+        Some(n)
+    });
+    let Some(number) = number else {
+        return false;
+    };
+    named_whole(1);
+    let words = placed_words(number, address, false);
+    #[cfg(windows)]
+    if shader_slot(handle).is_some() {
+        let (resource, desc) = whole();
+        made(handle, words, View::Placed(unordered, resource, desc));
+        return true;
+    }
+    // SAFETY: the handle is a descriptor slot, at least 16 bytes.
+    unsafe { store_record(handle, [VIEW_TAG, words[0], words[1]]) };
+    true
+}
+
 /// Wave H6d + Wave H14e: fast path for `create_placed_srv` / `create_placed_uav`
 /// taking references to avoid redundant 120-byte struct copies and checking
 /// one combined `OnceLock` gate.
@@ -140,7 +267,17 @@ fn record_placed(handle: u64, unordered: bool, resource: &[u32; 14], desc: &[u32
     if crate::create_pin::on() {
         crate::create_pin::created_placed(handle, unordered, resource, desc);
     }
-    if placed_inline_fast() {
+    let far = desc[11] >> (PLACED_ADDRESS_BITS - 32) != 0;
+    if far && quick() {
+        // At a texture handle: a table entry.
+        if let Some([i, generation]) = entry_found(unordered, resource, desc) {
+            // SAFETY: the handle is a descriptor slot, at least 16 bytes.
+            unsafe { store_record(handle, [VIEW_TAG, i, generation]) };
+            #[cfg(windows)]
+            mirror(handle);
+            return;
+        }
+    } else if placed_inline_fast() {
         let (shape, address) = shape_of(unordered, resource, desc);
         if address >> PLACED_ADDRESS_BITS == 0 {
             let table = shape_table();
@@ -189,6 +326,17 @@ pub(crate) extern "system" fn create_placed_srv(
     desc: *const [u32; 16],
     handle: u64,
 ) {
+    if handle != 0 && quick() {
+        // SAFETY: the title passes descriptions or null, of words.
+        let given = unsafe { (resource.as_ref(), desc.as_ref()) };
+        #[cfg(windows)]
+        let _up = lock_ceiling();
+        if let (Some(resource), Some(desc)) = given
+            && placed_buffer(handle, false, resource, desc)
+        {
+            return;
+        }
+    }
     if let (Some(resource), Some(desc)) = (
         placed_resource_words(resource),
         placed_view_words(desc, false),
@@ -205,6 +353,17 @@ pub(crate) extern "system" fn create_placed_uav(
     desc: *const [u32; 16],
     handle: u64,
 ) {
+    if handle != 0 && quick() {
+        // SAFETY: the title passes descriptions or null, of words.
+        let given = unsafe { (resource.as_ref(), desc.as_ref()) };
+        #[cfg(windows)]
+        let _up = lock_ceiling();
+        if let (Some(resource), Some(desc)) = given
+            && placed_buffer(handle, true, resource, desc)
+        {
+            return;
+        }
+    }
     if let (Some(resource), Some(desc)) = (
         placed_resource_words(resource),
         placed_view_words(desc, true),
@@ -232,3 +391,6 @@ pub(crate) extern "system" fn create_sampler_x(_: This, desc: *const [u32; 27], 
         record(handle, View::ConsoleSampler(desc));
     }
 }
+
+#[cfg(test)]
+mod tests;

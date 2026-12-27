@@ -115,3 +115,32 @@ pub(super) fn root_uav_cap() -> u64 {
             .map_or(u64::MAX, |mb| mb << 20)
     })
 }
+
+/// What [`Args::bind_view`] asks at every root view, read together once (each
+/// is of the environment).
+pub(super) struct ViewSwitches {
+    /// [`root_by_buffer`].
+    pub(super) by_buffer: bool,
+    /// [`root_view_cap`].
+    pub(super) cap: u64,
+    /// [`root_srv_weak`].
+    pub(super) srv_weak: bool,
+    /// [`root_uav_unknown`].
+    pub(super) uav_unknown: u8,
+    /// [`root_uav_cap`].
+    pub(super) uav_cap: u64,
+    /// `victory_vk::desc::root_cbv_a16`.
+    pub(super) cbv_a16: bool,
+}
+
+pub(super) fn view_switches() -> &'static ViewSwitches {
+    static ALL: std::sync::OnceLock<ViewSwitches> = std::sync::OnceLock::new();
+    ALL.get_or_init(|| ViewSwitches {
+        by_buffer: root_by_buffer(),
+        cap: root_view_cap(),
+        srv_weak: root_srv_weak(),
+        uav_unknown: root_uav_unknown(),
+        uav_cap: root_uav_cap(),
+        cbv_a16: victory_vk::desc::root_cbv_a16(),
+    })
+}

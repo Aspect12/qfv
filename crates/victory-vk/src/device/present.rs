@@ -706,13 +706,16 @@ pub struct Swapchain {
     pub extent: vk::Extent2D,
     /// Frame counter: which `acquired` semaphore the next acquire takes.
     next: usize,
-    /// The next flip's image and the semaphore it was acquired with, when it
-    /// could be had early ([`next`]). Gone with the swapchain when that is
-    /// re-made.
-    spare: Option<(u32, vk::Semaphore)>,
+    /// The next flips' images and the semaphores they were acquired with, when
+    /// they could be had early ([`next`]), the first acquired first. Gone with
+    /// the swapchain when that is re-made.
+    spare: std::collections::VecDeque<(u32, vk::Semaphore)>,
     /// The surface's `minImageCount` when the swapchain was made (H26:
     /// how many images the title may hold acquired, [`Swapchain::present_ahead`]).
     min_images: u32,
+    /// How many images are acquired ahead of their flips at most
+    /// ([`next::spares_for`], as of the last make).
+    spares: u32,
     /// The present mode asked for (kept so a re-made swapchain matches).
     mode: Mode,
     /// Wave B: the swapchain is HDR10 (ST.2084 PQ over BT.2020, a 10-bit
@@ -808,14 +811,27 @@ impl Swapchain {
     /// submitter, `vkQueuePresentKHR` not yet called) when it acquires the
     /// next image, beyond the one flip that may still be held behind title
     /// work: [`present_ahead_for`] of this swapchain.
+    ///
+    /// More than two only for a flip whose image is there already: one that
+    /// has yet to acquire its own needs the lock of the presents before it, and
+    /// a longer line would only be shown later.
     pub fn present_ahead(&self) -> u64 {
-        present_ahead_for(self.images.len() as u32, self.min_images)
+        let most = if self.spare.is_empty() {
+            next::FEW
+        } else {
+            self.spares
+        };
+        self.present_ahead_to(most)
+    }
+
+    fn present_ahead_to(&self, most: u32) -> u64 {
+        present_ahead_for(self.images.len() as u32, self.min_images, most)
     }
 
     /// Whether `acquires` images may be acquired for one title frame
     /// ([`acquire_sems`]).
     pub fn has_sems_for(&self, acquires: u32) -> bool {
-        self.acquired.len() >= acquire_sems(acquires.saturating_sub(1))
+        self.acquired.len() >= acquire_sems(acquires.saturating_sub(1), self.spares)
     }
 
     /// DLSS Frame Generation: [`Swapchain::present_ahead`] without its cap
@@ -972,7 +988,7 @@ impl Swapchain {
             None,
         )?;
         let render_done = sems(dev, made.images.len())?;
-        let acquired = sems(dev, acquire_sems(crate::fg::extra_presents()))?;
+        let acquired = sems(dev, acquire_sems(crate::fg::extra_presents(), made.spares))?;
         Ok(Swapchain {
             render_done,
             acquired,
@@ -982,8 +998,9 @@ impl Swapchain {
             format: made.format,
             extent: made.extent,
             next: 0,
-            spare: None,
+            spare: Default::default(),
             min_images: made.min_images,
+            spares: made.spares,
             mode,
             hdr10: made.hdr10,
             want_hdr10: false,
@@ -1010,9 +1027,9 @@ impl Swapchain {
         // SAFETY: the new swapchain replaces `old`, and the caller idled
         // everything that could use it, so `old` is freed once, here.
         unsafe { swapchain::Device::new(&dev.instance, &dev.device).destroy_swapchain(old, None) };
-        // Its spare image went with it. No flip waits for that acquire's
-        // semaphore any more, so it stays signalled: all are made again.
-        if self.spare.take().is_some() {
+        // Its spare images went with it. No flip waits for those acquires'
+        // semaphores any more, so they stay signalled: all are made again.
+        if !std::mem::take(&mut self.spare).is_empty() {
             let new = sems(dev, self.acquired.len())?;
             free_sems(dev, &self.acquired);
             self.acquired = new;
@@ -1023,8 +1040,9 @@ impl Swapchain {
             self.render_done = new;
         }
         // Frame generation went on, off or to another multiple: as many
-        // acquires per title frame as that takes.
-        let n = acquire_sems(crate::fg::extra_presents());
+        // acquires per title frame as that takes. So does another present mode
+        // (its spare images).
+        let n = acquire_sems(crate::fg::extra_presents(), made.spares);
         if n != self.acquired.len() {
             let new = sems(dev, n)?;
             free_sems(dev, &self.acquired);
@@ -1036,6 +1054,7 @@ impl Swapchain {
         self.format = made.format;
         self.extent = made.extent;
         self.min_images = made.min_images;
+        self.spares = made.spares;
         self.hdr10 = made.hdr10;
         self.hdr10_capable = made.hdr10_capable;
         Ok(())
@@ -1066,10 +1085,11 @@ impl Swapchain {
 /// flip's pacing (frame N-2) has seen pass; with fewer, an acquire would name
 /// one whose signal or wait is still pending.
 ///
-/// And one for the image acquired a flip early ([`Swapchain::fill_spare`]):
-/// flip N acquires flip N+1's, when only N-2 is known to have passed.
-fn acquire_sems(extra: u32) -> usize {
-    FRAMES * (1 + extra as usize) + 1
+/// And one for each of the `spares` images acquired early
+/// ([`Swapchain::fill_spare`]): flip N acquires those of flips N+1 on, when
+/// only N-2 is known to have passed.
+fn acquire_sems(extra: u32, spares: u32) -> usize {
+    FRAMES * (1 + extra as usize) + spares as usize
 }
 
 /// One swapchain and what it was made with.
@@ -1079,6 +1099,8 @@ struct Made {
     format: vk::Format,
     extent: vk::Extent2D,
     min_images: u32,
+    /// [`next::spares_for`] what it presents as.
+    spares: u32,
     /// HDR10 (ST.2084) colour space.
     hdr10: bool,
     /// The surface has an HDR10 format.
@@ -1087,7 +1109,7 @@ struct Made {
 
 /// H26: the run-ahead `Backend::present` allows before its acquire (flips
 /// announced and not yet presented), for a swapchain of `images` on a
-/// surface whose `minImageCount` is `min`, at most 2.
+/// surface whose `minImageCount` is `min`, at most `most`.
 ///
 /// The spec lets the title hold at most `images - min` images acquired and
 /// not yet presented and still be sure an acquire returns. At an acquire the
@@ -1095,20 +1117,21 @@ struct Made {
 /// waited down to it), plus at most one flip not yet announced (held behind
 /// title work in the submitter: the pacing waited for frame N-2, so only
 /// N-1 can be), plus the one it acquires: `ahead + 2 <= images - min`. With
-/// the usual `min` of 2: 3 images give 0 (the old run-ahead of one), 5 give 1.
-pub fn present_ahead_for(images: u32, min: u32) -> u64 {
-    u64::from(images.saturating_sub(min).saturating_sub(2).min(2))
+/// the usual `min` of 2: 3 images give 0 (the old run-ahead of one), 5 give 1,
+/// 8 give 4.
+pub fn present_ahead_for(images: u32, min: u32, most: u32) -> u64 {
+    u64::from(images.saturating_sub(min).saturating_sub(2).min(most))
 }
 
 /// The swapchain images asked for (`VICTORY_VK_SWAPCHAIN_IMAGES`, at least
 /// 2; default 5, and at least `min + 3` so [`present_ahead_for`] gives the
-/// flip a run-ahead of one (H26), was 3), then at least `min + 1` and at
-/// most `max` (0: no limit).
-fn image_count(env: Option<&str>, min: u32, max: u32) -> u32 {
+/// flip a run-ahead of one (H26), was 3; and one more for each of the `spares`
+/// after the first), then at least `min + 1` and at most `max` (0: no limit).
+fn image_count(env: Option<&str>, min: u32, max: u32, spares: u32) -> u32 {
     let want = env
         .and_then(|v| v.trim().parse::<u32>().ok())
         .filter(|&n| n >= 2)
-        .unwrap_or_else(|| (min + 3).max(5) + crate::fg::extra_presents());
+        .unwrap_or_else(|| (min + 3).max(5) + spares - 1 + crate::fg::extra_presents());
     let count = (min + 1).max(want);
     if max != 0 { count.min(max) } else { count }
 }
@@ -1161,10 +1184,12 @@ fn make(
     // `VICTORY_VK_SWAPCHAIN_IMAGES`; 3 in the production profile of runs
     // 2072..2089): H26's run-ahead needs the spare images
     // ([`present_ahead_for`]).
+    let spares = next::spares_for(mode, crate::fg::extra_presents());
     let count = image_count(
         std::env::var("VICTORY_VK_SWAPCHAIN_IMAGES").ok().as_deref(),
         caps.min_image_count,
         caps.max_image_count,
+        spares,
     );
     let extent = pick_extent(&caps, want);
     // Its flips' times on the screen, where the card and the surface have
@@ -1199,6 +1224,7 @@ fn make(
     // SAFETY: `swapchain` was just made and is live.
     let images = unsafe { loader.get_swapchain_images(swapchain) }
         .map_err(|r| Error::vk("vkGetSwapchainImagesKHR", r))?;
+    next::made(spares);
     if let Some((t, (_, stages))) = &timing {
         t.begin(swapchain, *stages);
     }
@@ -1208,7 +1234,7 @@ fn make(
         images.len(),
         caps.min_image_count,
         caps.max_image_count,
-        present_ahead_for(images.len() as u32, caps.min_image_count),
+        present_ahead_for(images.len() as u32, caps.min_image_count, spares),
         format.format,
         format.color_space,
         mode,
@@ -1248,6 +1274,7 @@ fn make(
         format: format.format,
         extent,
         min_images: caps.min_image_count,
+        spares,
         hdr10: is_hdr10,
         hdr10_capable,
     })
@@ -1508,10 +1535,13 @@ mod tests {
 
     #[test]
     fn vk_cpu_present_acquire_semaphores_cover_the_generated_presents() {
-        // Two title frames' worth, and the spare image's.
-        assert_eq!(acquire_sems(0), 3);
-        assert_eq!(acquire_sems(1), 5);
-        assert_eq!(acquire_sems(3), 9);
+        // Two title frames' worth, and the spare images'.
+        assert_eq!(acquire_sems(0, 2), 4);
+        assert_eq!(acquire_sems(1, 2), 6);
+        assert_eq!(acquire_sems(3, 2), 10);
+        // Frame generation switched on finds too few on a swapchain made
+        // with the most spare images, so that one is re-made.
+        assert!(acquire_sems(0, next::MANY) < acquire_sems(1, next::MANY));
     }
 
     /// One choice from two switches: the older `VICTORY_VSYNC` is FIFO.
@@ -1547,32 +1577,41 @@ mod tests {
 
     // H26: the run-ahead keeps every acquire within the images the spec
     // lets the title hold (`ahead + 2 <= images - min`), and the default
-    // count leaves room for a run-ahead of one.
+    // count leaves room for a run-ahead of two.
     #[test]
     fn vk_cpu_present_ahead_fits_the_images_the_title_may_hold() {
-        assert_eq!(present_ahead_for(3, 2), 0, "the old run-ahead of one");
-        assert_eq!(present_ahead_for(4, 2), 0);
-        assert_eq!(present_ahead_for(5, 2), 1);
-        assert_eq!(present_ahead_for(6, 2), 2);
-        assert_eq!(present_ahead_for(9, 2), 2, "at most 2");
-        assert_eq!(present_ahead_for(2, 3), 0, "never below 0");
+        assert_eq!(present_ahead_for(3, 2, 2), 0, "the old run-ahead of one");
+        assert_eq!(present_ahead_for(4, 2, 2), 0);
+        assert_eq!(present_ahead_for(5, 2, 2), 1);
+        assert_eq!(present_ahead_for(6, 2, 2), 2);
+        assert_eq!(present_ahead_for(9, 2, 2), 2, "at most 2");
+        assert_eq!(present_ahead_for(2, 3, 2), 0, "never below 0");
         for images in 2..10 {
             for min in 1..5 {
-                let a = present_ahead_for(images, min);
-                assert!(a == 0 || a + 2 <= u64::from(images - min));
+                for most in 1..5 {
+                    let a = present_ahead_for(images, min, most);
+                    assert!(a <= u64::from(most));
+                    assert!(a == 0 || a + 2 <= u64::from(images - min));
+                }
             }
         }
-        // Defaults: 5 (min 2), min + 3 for a larger min; an explicit count
+        // Defaults: 6 (min 2), min + 4 for a larger min; an explicit count
         // wins but stays within the surface's limits.
-        assert_eq!(image_count(None, 2, 0), 5);
-        assert_eq!(image_count(None, 3, 8), 6);
-        assert_eq!(image_count(None, 2, 4), 4);
-        assert_eq!(present_ahead_for(image_count(None, 2, 0), 2), 1);
-        assert_eq!(present_ahead_for(image_count(None, 3, 0), 3), 1);
-        assert_eq!(image_count(Some("3"), 2, 0), 3);
-        assert_eq!(image_count(Some(" 6 "), 2, 0), 6);
-        assert_eq!(image_count(Some("1"), 2, 0), 5, "under 2: the default");
-        assert_eq!(image_count(Some("2"), 2, 0), 3, "at least min + 1");
+        assert_eq!(image_count(None, 2, 0, 2), 6);
+        assert_eq!(image_count(None, 3, 8, 2), 7);
+        assert_eq!(image_count(None, 2, 4, 2), 4);
+        assert_eq!(present_ahead_for(image_count(None, 2, 0, 2), 2, 2), 2);
+        assert_eq!(present_ahead_for(image_count(None, 3, 0, 2), 3, 2), 2);
+        assert_eq!(image_count(Some("3"), 2, 0, 2), 3);
+        assert_eq!(image_count(Some(" 6 "), 2, 0, 2), 6);
+        assert_eq!(image_count(Some("1"), 2, 0, 2), 6, "under 2: the default");
+        assert_eq!(image_count(Some("2"), 2, 0, 2), 3, "at least min + 1");
+        // Four spare images: 8 of them; a surface that gives fewer has a
+        // shorter run-ahead.
+        let ahead = |min, max| present_ahead_for(image_count(None, min, max, 4), min, 4);
+        assert_eq!(image_count(None, 2, 8, 4), 8);
+        assert_eq!([ahead(2, 0), ahead(2, 8), ahead(3, 8)], [4, 4, 3]);
+        assert_eq!([ahead(2, 6), ahead(2, 3)], [2, 0]);
     }
 
     /// Wave B: HDR10 asked on a surface that has it gets A2B10G10R10 in
@@ -1635,8 +1674,9 @@ mod tests {
             format: vk::Format::B8G8R8A8_UNORM,
             extent: ext(1920, 1080),
             next: 0,
-            spare: None,
+            spare: Default::default(),
             min_images: 2,
+            spares: next::FEW,
             mode: Mode::Immediate,
             hdr10: false,
             want_hdr10: false,
@@ -1702,7 +1742,8 @@ mod tests {
     #[test]
     fn vk_gpu_ten_frames_to_a_hidden_window_with_a_resize() {
         // Acquire, clear, present 10 frames (a resize after the 5th) to a hidden
-        // window; no VVL error. Linux: `Unsupported`.
+        // window, from spare images where there are some (the resize drops
+        // two); no VVL error. Linux: `Unsupported`.
         let Some(k) = Kit::for_test() else { return };
         let dev = &k.dev;
         let size = vk::Extent2D {
@@ -1783,8 +1824,11 @@ mod tests {
                 .aspect_mask(vk::ImageAspectFlags::COLOR)
                 .level_count(1)
                 .layer_count(1);
+            let mut early = 0;
             for frame in 0..10u32 {
                 if frame == 5 {
+                    let held = sc.spare.len();
+                    eprintln!("{} images, {held} spare at the resize", sc.images.len());
                     sc.resize(
                         dev,
                         vk::Extent2D {
@@ -1794,8 +1838,15 @@ mod tests {
                     )
                     .unwrap();
                     assert_eq!(sc.render_done.len(), sc.images.len());
+                    assert!(sc.spare.is_empty());
                 }
-                let (index, acquired) = sc.acquire(dev).unwrap();
+                early += u32::from(!sc.spare.is_empty());
+                let (index, acquired) = match sc.take_spare() {
+                    Some(got) => got,
+                    None => sc.acquire(dev).unwrap(),
+                };
+                sc.fill_spare(dev);
+                assert!(sc.spare.len() as u64 <= sc.present_ahead());
                 let image = sc.images[index as usize];
                 let barrier = |old, new, src_stage, src, dst_stage, dst| {
                     [vk::ImageMemoryBarrier2::default()
@@ -1863,6 +1914,7 @@ mod tests {
                     d.reset_fences(&[fence]).unwrap();
                 }
             }
+            assert!(early >= 6, "{early} flips had an image");
             // SAFETY: the queue is idle after this; then everything is ours to free.
             unsafe {
                 d.queue_wait_idle(dev.queue).unwrap();

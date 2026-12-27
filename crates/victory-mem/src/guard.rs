@@ -37,8 +37,8 @@
 //!
 //! # How the table works (WP-M6)
 //!
-//! One `Mutex` over a `HashMap<PhysPage, PageGuard>`. A page entry exists
-//! once the page was backed, claimed, or had a push hashed; `Open` entries
+//! One `Mutex` over a map of `PageGuard`s by page (`guard/map.rs`). A page
+//! entry exists once the page was backed, claimed, or had a push hashed; `Open` entries
 //! (hashes only) are not guarded and answer `NotOurs`. Within a
 //! `WriteGuard` page every unit is either *armed* (write-guarded) or open
 //! (written since the last arm, waiting for its push), so one `armed` mask
@@ -65,6 +65,7 @@
 //! Counters are exact: they change under the same lock as the state.
 
 use crate::fxhash::{SwitchHashMap as HashMap, SwitchHashSet as HashSet};
+use map::GuardMap;
 
 use crate::ceiling::{AtCeiling, at_ceiling};
 use crate::sync::{Mutex, MutexGuard, PoisonError};
@@ -75,6 +76,7 @@ use crate::{PhysPage, PhysRange, Range, TextureId};
 
 #[cfg(test)]
 mod hot_pf_tests;
+mod map;
 pub(crate) mod own_write;
 mod watch;
 pub use own_write::{OwnWrites, take_own_counts};
@@ -586,6 +588,54 @@ fn prefetch_guard(g: &PageGuard) {
     let _ = g;
 }
 
+/// Buffers of [`GuardTable::prejudge_hot_into`], kept for their capacity.
+#[derive(Default)]
+struct JudgeScratch {
+    /// The runs' pages, each once where runs of it come together.
+    pages_of: Vec<PhysPage>,
+    /// Of each run, its page's place in `pages_of`, counted from 1 (0: a run
+    /// that looks no page up).
+    page_at: Vec<u32>,
+    /// Of each page, the number of its entry ([`map::Slab::entries`]).
+    entries: Vec<u32>,
+}
+
+thread_local! {
+    static JUDGE_SCRATCH: std::cell::Cell<JudgeScratch> = std::cell::Cell::default();
+}
+
+/// The units whose hashes differ.
+#[inline]
+fn differing(a: &[u64; N], b: &[u64; N]) -> u16 {
+    #[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
+    {
+        use std::arch::x86_64::*;
+        let mut same = 0u32;
+        for i in 0..N / 4 {
+            // SAFETY: four of the `N` words at `4 * i`, read unaligned; the
+            // build has AVX2.
+            #[allow(unused_unsafe)]
+            unsafe {
+                let x = _mm256_loadu_si256(a.as_ptr().add(4 * i).cast());
+                let y = _mm256_loadu_si256(b.as_ptr().add(4 * i).cast());
+                let eq = _mm256_movemask_pd(_mm256_castsi256_pd(_mm256_cmpeq_epi64(x, y)));
+                same |= (eq as u32) << (4 * i);
+            }
+        }
+        !(same as u16)
+    }
+    #[cfg(not(all(target_arch = "x86_64", target_feature = "avx2")))]
+    (0..N).fold(0, |m, u| m | u16::from(a[u] != b[u]) << u)
+}
+
+/// One more (at most `u8::MAX`) for each unit of `mask`.
+#[inline]
+fn add_streak(streak: &mut [u8; N], mask: u16) {
+    for (u, s) in streak.iter_mut().enumerate() {
+        *s = s.saturating_add((mask >> u & 1) as u8);
+    }
+}
+
 /// The hot policy in force for one `after_push` (read once per call).
 #[derive(Clone, Copy)]
 struct HotRule {
@@ -641,9 +691,16 @@ const _: () = assert!(HOT_WINDOW >= 1);
 const _: () = assert!(HOT_HITS >= 1);
 const _: () = assert!(HOT_HITS <= HOT_WINDOW);
 
-/// Everything the table knows about one physical page.
+/// Everything the table knows about one physical page. In this order: the
+/// masks are its first cache line and the hashes the next two, all that the
+/// pre-judge reads ([`JUDGED_LINES`]).
+#[repr(C)]
 struct PageGuard {
     protect: Protect,
+    /// The card has backed or claimed the page: its units' writes are pushed
+    /// too. A page with `watched != 0` and `!card` is guarded for the watch
+    /// alone (never backed, never pushed).
+    card: bool,
     /// Units that are write-guarded now (only meaningful for `WriteGuard`;
     /// the other units of such a page are open).
     armed: u16,
@@ -660,20 +717,9 @@ struct PageGuard {
     /// that found it unchanged (saturating; 0 after a change, a turn hot or
     /// a re-arm).
     streak: [u8; N],
-    /// Fault bits per submission: `hist[0]` is submission `hist_sub`,
-    /// `hist[i]` the one `i` before it ([`HOT_WINDOW_LONG`] kept).
-    hist: [u16; WL],
-    hist_sub: u64,
-    /// Submissions until a hot unit is re-armed.
-    age: [u16; N],
-    hashes: [u64; N],
     /// Units in a CPU watch (WP-M19, `watch.rs`): their faults are recorded
     /// there. `armed` stays the OS truth for every unit.
     watched: u16,
-    /// The card has backed or claimed the page: its units' writes are pushed
-    /// too. A page with `watched != 0` and `!card` is guarded for the watch
-    /// alone (never backed, never pushed).
-    card: bool,
     /// Final (write-once) units, and units waiting for their push to
     /// become final (`final_class.rs`).
     fin: FinalUnits,
@@ -682,9 +728,6 @@ struct PageGuard {
     /// they stay open and are pushed again at every submission until a push
     /// after their rest arms them ([`GuardTable::after_push`]).
     rest: u16,
-    /// Per unit: when ([`rest_now`]) a fault last opened it while it is open,
-    /// or `after_push` last armed it while it is armed; 0: neither.
-    stamp: [u32; N],
     /// Wave 23B: units a sequential fault opened past the faulting one in
     /// submission (frame) `hist_sub` (cleared when the history moves): a
     /// stream of stores goes on across them ([`crate::w23b`]).
@@ -695,7 +738,23 @@ struct PageGuard {
     /// write-guard state. 0 on a page that is not write-guarded (a page the
     /// card claims whole is `NoAccess`).
     part: u16,
+    /// The submission of `hist[0]`.
+    hist_sub: u64,
+    hashes: [u64; N],
+    /// Fault bits per submission: `hist[0]` is submission `hist_sub`,
+    /// `hist[i]` the one `i` before it ([`HOT_WINDOW_LONG`] kept).
+    hist: [u16; WL],
+    /// Submissions until a hot unit is re-armed.
+    age: [u16; N],
+    /// Per unit: when ([`rest_now`]) a fault last opened it while it is open,
+    /// or `after_push` last armed it while it is armed; 0: neither.
+    stamp: [u32; N],
 }
+
+/// The cache lines at the start of a [`PageGuard`] that hold its masks and its
+/// hashes.
+const JUDGED_LINES: usize = 3;
+const _: () = assert!(std::mem::offset_of!(PageGuard, hist) <= 64 * JUDGED_LINES);
 
 impl PageGuard {
     fn new(sub: u64) -> PageGuard {
@@ -772,14 +831,14 @@ impl PageGuard {
 ///   look rebuilds the mirror from the map before it answers.
 #[derive(Default)]
 struct GuardPages {
-    map: HashMap<PhysPage, PageGuard>,
+    map: GuardMap,
     nox: crate::own::slots::PageSlots<bool>,
     /// The `no_access_moves` the mirror has followed.
     synced: u64,
 }
 
 impl std::ops::Deref for GuardPages {
-    type Target = HashMap<PhysPage, PageGuard>;
+    type Target = GuardMap;
     fn deref(&self) -> &Self::Target {
         &self.map
     }
@@ -808,6 +867,17 @@ impl GuardPages {
         Some(g)
     }
 
+    /// The map's no-access pages, in no order.
+    fn nox_pages(&self) -> Vec<PhysPage> {
+        let mut out = Vec::new();
+        self.map.for_each(|p, g| {
+            if g.protect == Protect::NoAccess {
+                out.push(p);
+            }
+        });
+        out
+    }
+
     /// `page` became no-access (`set_protect` counted the move).
     fn nox_entered(&mut self, page: PhysPage) {
         self.nox.set(page, true);
@@ -827,12 +897,7 @@ impl GuardPages {
             return;
         }
         NOX_REBUILDS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        let mut keys: Vec<PhysPage> = self
-            .map
-            .iter()
-            .filter(|(_, g)| g.protect == Protect::NoAccess)
-            .map(|(p, _)| *p)
-            .collect();
+        let mut keys = self.nox_pages();
         keys.sort_unstable();
         let mut nox = crate::own::slots::PageSlots::default();
         nox.update_many(&keys, |_, b| *b = true);
@@ -844,12 +909,7 @@ impl GuardPages {
     /// [`sync_nox`](GuardPages::sync_nox)).
     #[cfg(test)]
     fn check_nox(&self) {
-        let mut want: Vec<PhysPage> = self
-            .map
-            .iter()
-            .filter(|(_, g)| g.protect == Protect::NoAccess)
-            .map(|(p, _)| *p)
-            .collect();
+        let mut want = self.nox_pages();
         want.sort_unstable();
         let mut got = Vec::new();
         self.nox.for_each(|p, b| {
@@ -1166,7 +1226,7 @@ fn fresh_guard(
     p: PhysPage,
     now: u64,
 ) {
-    let g = pages.entry(p).or_insert_with(|| PageGuard::new(now));
+    let g = pages.get_or_insert_with(p, || PageGuard::new(now));
     clear_hot(c, g);
     end_final(c, g, ALL, EndWhy::Backed);
     let (protect, watched) = (g.protect, g.watched);
@@ -1597,6 +1657,14 @@ impl GuardTable {
             open,
             rearm_fast: std::sync::atomic::AtomicU64::new(0),
         }
+    }
+
+    /// A table whose page map has the form asked for (tests, benches).
+    #[cfg(test)]
+    fn with_slab(slab: bool) -> GuardTable {
+        let t = GuardTable::new();
+        t.lock().pages.map = GuardMap::new(slab);
+        t
     }
 
     /// This table's card rest in microseconds (tests; production reads
@@ -2445,7 +2513,7 @@ impl GuardTable {
             if mask == 0 {
                 continue;
             }
-            let g = table.entry(page).or_insert_with(|| PageGuard::new(*sub));
+            let g = table.get_or_insert_with(page, || PageGuard::new(*sub));
             if g.protect == Protect::NoAccess {
                 continue;
             }
@@ -2597,9 +2665,7 @@ impl GuardTable {
                 out.push(true);
                 continue;
             }
-            let g = pages
-                .entry(r.run.page)
-                .or_insert_with(|| PageGuard::new(*sub));
+            let g = pages.get_or_insert_with(r.run.page, || PageGuard::new(*sub));
             g.hashed &= !r.partial;
             let mut differs = r.partial != 0;
             for u in (r.first as usize)..(r.end as usize) {
@@ -2643,6 +2709,29 @@ impl GuardTable {
     pub fn prejudge_hot_into(&self, runs: &[Option<PrehashedRun>], out: &mut Vec<Prejudged>) {
         out.clear();
         out.reserve(runs.len());
+        // The runs that look their page up (the others are `Other` at once).
+        let walked = |r: &PrehashedRun| r.run.len != 0 && r.partial == 0 && r.first < r.end;
+        // Before the lock: whose pages they are (this also brings the runs,
+        // some 160 bytes each, into this processor's cache).
+        let JudgeScratch {
+            mut pages_of,
+            mut page_at,
+            mut entries,
+        } = JUDGE_SCRATCH.take();
+        pages_of.clear();
+        page_at.clear();
+        entries.clear();
+        for r in runs {
+            page_at.push(match r {
+                Some(r) if walked(r) => {
+                    if pages_of.last() != Some(&r.run.page) {
+                        pages_of.push(r.run.page);
+                    }
+                    pages_of.len() as u32
+                }
+                _ => 0,
+            });
+        }
         let t_wait = std::time::Instant::now();
         let mut inner = self.lock();
         let t_held = std::time::Instant::now();
@@ -2658,8 +2747,6 @@ impl GuardTable {
         // streak re-arm on: nothing else reads it).
         let count_streak = hot_rearm_force.map_or_else(hot_rearm_on, |f| f.0);
         let mut drops = 0u64;
-        // The runs that look their page up (the others are `Other` at once).
-        let walked = |r: &PrehashedRun| r.run.len != 0 && r.partial == 0 && r.first < r.end;
         // A walked run's verdict from its page's entry.
         let mut judge = |g: &mut PageGuard, r: &PrehashedRun| -> Prejudged {
             let mask = unit_mask(r.run.offset, r.run.len);
@@ -2667,22 +2754,39 @@ impl GuardTable {
             if g.protect != Protect::WriteGuard || g.hot & mask != mask || other & mask != 0 {
                 return Prejudged::Other;
             }
-            let first = r.first as usize;
-            let end = r.end as usize;
-            let same = g.hashed & mask == mask && g.hashes[first..end] == r.hashes[first..end];
+            // (Whole masks, not a loop over the run's units: runs are one to a
+            // few units long, which no branch predictor guesses.)
+            let same = !g.hashed & mask == 0 && differing(&g.hashes, &r.hashes) & mask == 0;
             if same {
-                drops += (r.end - r.first) as u64;
+                drops += u64::from(r.end - r.first);
                 if count_streak {
-                    for s in &mut g.streak[first..end] {
-                        *s = s.saturating_add(1);
-                    }
+                    add_streak(&mut g.streak, mask);
                 }
                 Prejudged::Kept
             } else {
                 Prejudged::Changed
             }
         };
-        if hot_pf_force.unwrap_or_else(hot_pf_on) {
+        let pf = hot_pf_force.unwrap_or_else(hot_pf_on);
+        if let GuardMap::Slab(slab) = &mut pages.map {
+            // Every page's entry first, by one walk of the dense index, and all
+            // their lines asked for at once: the misses overlap. (Asked for a
+            // few pages ahead of the walk instead, a cold call took 1.3 times
+            // as long.)
+            slab.entries(&pages_of, &mut entries);
+            if pf {
+                for &n in &entries {
+                    slab.prefetch(n);
+                }
+            }
+            for (r, &at) in runs.iter().zip(&page_at) {
+                let g = (at.checked_sub(1)).and_then(|at| slab.entry(entries[at as usize]));
+                out.push(match (g, r) {
+                    (Some(g), Some(r)) => judge(g, r),
+                    _ => Prejudged::Other,
+                });
+            }
+        } else if pf {
             // H20: first every entry found (once per page, as the walk
             // finds it: a page equal to the walked run's before it is not
             // looked up again) and its lines asked for; then the walk, from
@@ -2692,7 +2796,7 @@ impl GuardTable {
             for r in runs.iter().flatten().filter(|r| walked(r)) {
                 if last_page != Some(r.run.page) {
                     last_page = Some(r.run.page);
-                    pf_scratch.push(match pages.map.get_mut(&r.run.page) {
+                    pf_scratch.push(match pages.get_mut(&r.run.page) {
                         Some(g) => {
                             prefetch_guard(g);
                             std::ptr::from_mut(g) as usize
@@ -2749,6 +2853,11 @@ impl GuardTable {
         c.same_value_drops += drops;
         drop(inner);
         use std::sync::atomic::Ordering::Relaxed;
+        JUDGE_SCRATCH.set(JudgeScratch {
+            pages_of,
+            page_at,
+            entries,
+        });
         HOT_JUDGE_C[0].fetch_add(1, Relaxed);
         HOT_JUDGE_C[1].fetch_add((t_held - t_wait).as_nanos() as u64, Relaxed);
         HOT_JUDGE_C[2].fetch_add(t_held.elapsed().as_nanos() as u64, Relaxed);
@@ -2823,9 +2932,7 @@ impl GuardTable {
                 out.push(true);
                 continue;
             }
-            let g = pages
-                .entry(r.run.page)
-                .or_insert_with(|| PageGuard::new(*sub));
+            let g = pages.get_or_insert_with(r.run.page, || PageGuard::new(*sub));
             out.push(judge(g, r, c));
             if w28 {
                 while let Some(Some(r2)) = runs.get(i)
@@ -2882,9 +2989,7 @@ impl GuardTable {
 
         let mut inner = self.lock();
         let Inner { pages, sub, c, .. } = &mut *inner;
-        let g = pages
-            .entry(run.page)
-            .or_insert_with(|| PageGuard::new(*sub));
+        let g = pages.get_or_insert_with(run.page, || PageGuard::new(*sub));
         g.hashed &= !partial;
         let mut differs = partial != 0;
         for u in first..end {
@@ -2978,6 +3083,22 @@ impl GuardTable {
             Protect::WriteGuard => g.part,
             Protect::Open => 0,
         })
+    }
+
+    /// [`no_access_units`](GuardTable::no_access_units) of each of `pages`, in
+    /// one hold of the table's lock.
+    pub fn no_access_units_many(&self, pages: &[PhysPage]) -> Vec<u16> {
+        let inner = self.lock();
+        pages
+            .iter()
+            .map(|p| {
+                inner.pages.get(p).map_or(0, |g| match g.protect {
+                    Protect::NoAccess => ALL,
+                    Protect::WriteGuard => g.part,
+                    Protect::Open => 0,
+                })
+            })
+            .collect()
     }
 
     /// W41-2: [`no_access_many`](GuardTable::no_access_many) for claims of

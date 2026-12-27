@@ -191,7 +191,10 @@ pub(crate) fn counts() -> Counts {
 pub(super) fn log_now() {
     static LOGGED: AtomicU64 = AtomicU64::new(0);
     let bucket = crate::frame::current() / 600;
-    if bucket == 0 || LOGGED.fetch_max(bucket, Relaxed) >= bucket {
+    // (Looked at first: every recording thread asks, and `fetch_max` takes the line
+    // for itself whatever it finds.)
+    if bucket == 0 || LOGGED.load(Relaxed) >= bucket || LOGGED.fetch_max(bucket, Relaxed) >= bucket
+    {
         return;
     }
     let n = counts();

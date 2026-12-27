@@ -235,6 +235,13 @@ impl VkTexture {
         self.cur.read().unwrap_or_else(|e| e.into_inner()).clone()
     }
 
+    /// [`Self::texture`] if the image is as `ask` wants it (else no reference
+    /// is taken).
+    pub(crate) fn texture_if(&self, ask: impl FnOnce(&TexImage) -> bool) -> Option<Arc<TexImage>> {
+        let cur = self.cur.read().unwrap_or_else(|e| e.into_inner());
+        ask(&cur).then(|| cur.clone())
+    }
+
     /// Wave 23: current `vk::Image` handle readable lock-free.
     /// vk-repoint-res-cut: `SeqCst` (a plain load on x86), paired with
     /// [`Self::swap_image`]'s store and `vkdesc`'s shard mask: a writer that

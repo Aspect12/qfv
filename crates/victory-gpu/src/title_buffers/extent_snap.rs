@@ -111,8 +111,9 @@ impl Snap {
 pub(super) const KEPT: usize = 8;
 
 /// A thread's copy of the snapshot and its last answers.
-pub(super) struct Local {
-    pub(super) snap: Option<std::sync::Arc<Snap>>,
+/// (`S`: [`Snap`] or [`super::cow::Table`].)
+pub(super) struct Local<S> {
+    pub(super) snap: Option<std::sync::Arc<S>>,
     pub(super) kept: [Found; KEPT],
     pub(super) next: usize,
 }
@@ -124,8 +125,8 @@ pub(super) const EMPTY: Found = Found {
     extent: None,
 };
 
-impl Local {
-    pub(super) const fn new() -> Local {
+impl<S> Local<S> {
+    pub(super) const fn new() -> Local<S> {
         Local {
             snap: None,
             kept: [EMPTY; KEPT],
@@ -148,7 +149,7 @@ impl Local {
     }
 
     /// A new snapshot: the answers kept were of the old one.
-    pub(super) fn take(&mut self, snap: std::sync::Arc<Snap>) {
+    pub(super) fn take(&mut self, snap: std::sync::Arc<S>) {
         self.snap = Some(snap);
         self.kept = [EMPTY; KEPT];
         self.next = 0;

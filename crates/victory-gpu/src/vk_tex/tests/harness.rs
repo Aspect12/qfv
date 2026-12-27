@@ -761,7 +761,7 @@ impl TexCard for FakeCard {
         {
             match t.table.try_lock() {
                 Ok(table) => {
-                    if table.slots.contains_key(&key) || table.by_id.contains_key(&id) {
+                    if table.slots.contains_key(&key) || t.ids.contains_key(&id) {
                         self.violations.fetch_add(1, Relaxed);
                     }
                 }

@@ -11,7 +11,7 @@
 use super::*;
 
 /// Random-looking bytes (xorshift), never all zero.
-fn noise(seed: u64, n: usize) -> Vec<u8> {
+pub(super) fn noise(seed: u64, n: usize) -> Vec<u8> {
     let mut s = seed | 1;
     (0..n)
         .map(|_| {
@@ -27,13 +27,13 @@ fn noise(seed: u64, n: usize) -> Vec<u8> {
 /// padding too) are noise, as a class B source at `va` over section pages
 /// from 0. Subresource `i` is `layer * mips + mip`, owning its mip's bytes
 /// up to the next larger offset (the tail mips the tail block).
-struct Case {
-    layout: formats::Layout,
-    desc: TextureDesc,
-    tiled: Vec<u8>,
+pub(super) struct Case {
+    pub(super) layout: formats::Layout,
+    pub(super) desc: TextureDesc,
+    pub(super) tiled: Vec<u8>,
 }
 
-fn case(
+pub(super) fn case(
     rig: &Rig,
     sw: formats::Swizzle,
     (width, height, mips, layers): (u32, u32, u32, u32),
@@ -103,7 +103,7 @@ fn case(
 }
 
 /// Every subresource of `t` read back as tight linear rows.
-fn read_linear(rig: &Rig, dev: &Device, t: &Texture, n: u32) -> Vec<Vec<u8>> {
+pub(super) fn read_linear(rig: &Rig, dev: &Device, t: &Texture, n: u32) -> Vec<Vec<u8>> {
     let mut rec = rig.recorder(dev);
     let backs: Vec<Readback> = (0..n)
         .map(|i| record_readback(&mut rec, &rig.ring, t, i).unwrap())
@@ -128,7 +128,7 @@ fn read_linear(rig: &Rig, dev: &Device, t: &Texture, n: u32) -> Vec<Vec<u8>> {
 }
 
 /// The CPU's detile of every subresource of `c` from `tiled` (tight rows).
-fn cpu_linear(c: &Case, tiled: &[u8]) -> Vec<Vec<u8>> {
+pub(super) fn cpu_linear(c: &Case, tiled: &[u8]) -> Vec<Vec<u8>> {
     let l = &c.layout;
     let mut out = Vec::new();
     for layer in 0..c.desc.layers {
@@ -145,7 +145,7 @@ fn cpu_linear(c: &Case, tiled: &[u8]) -> Vec<Vec<u8>> {
 }
 
 /// The image's subresources equal the CPU's detile, byte for byte.
-fn same(what: &str, got: &[Vec<u8>], want: &[Vec<u8>]) {
+pub(super) fn same(what: &str, got: &[Vec<u8>], want: &[Vec<u8>]) {
     assert_eq!(got.len(), want.len(), "{what}");
     for (i, (g, w)) in got.iter().zip(want).enumerate() {
         assert!(
@@ -163,7 +163,7 @@ fn same(what: &str, got: &[Vec<u8>], want: &[Vec<u8>]) {
 fn vk_gpu_class_b_gpu_detile_matches_the_cpu_detile_byte_for_byte() {
     let Some(k) = Kit::for_test() else { return };
     let dev = &k.dev;
-    if !gpu_detile_ready(&dev.device) {
+    if !(gpu_detile_ready(&dev.device) && class_b_gpu_detile_on()) {
         eprintln!("SKIPPED: VICTORY_VK_CLASS_B_GPU_DETILE=0 or no pipeline");
         return;
     }
@@ -265,7 +265,7 @@ fn vk_gpu_class_b_gpu_detile_fused_hash_skips_through_the_raw_pieces() {
     // card, and the image reads back as the new bytes.
     let Some(k) = Kit::for_test() else { return };
     let dev = &k.dev;
-    if !gpu_detile_ready(&dev.device) {
+    if !(gpu_detile_ready(&dev.device) && class_b_gpu_detile_on()) {
         eprintln!("SKIPPED: VICTORY_VK_CLASS_B_GPU_DETILE=0 or no pipeline");
         return;
     }

@@ -20,7 +20,7 @@ fn unreleased(t: &Textures, n: u64) -> Arc<VkTexture> {
     let a = make(t, n);
     let mut table = t.table.lock().unwrap();
     table.slots.remove(&key(n));
-    table.by_id.remove(&a.texture_id());
+    t.ids.remove(&a.texture_id());
     drop(table);
     t.fast_shard(&key(n))
         .write()

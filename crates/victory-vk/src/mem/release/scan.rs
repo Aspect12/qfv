@@ -26,6 +26,27 @@ pub(super) fn on() -> bool {
     !cfg!(test) && *ON.get_or_init(|| super::unless_off("VICTORY_VK_RECLAIM_ASYNC"))
 }
 
+/// `VICTORY_VK_RECLAIM_REST` (on; `=0` off): the ms from a scan that found
+/// `found` pages, of the `want` it was asked for, to the next. `tight`: the card
+/// is so full that every page counts.
+///
+/// **Why** (run 2922: 1.6 to 2.3 ms a frame of `vk-reclaim-scan`). A scan walks
+/// every backed page, some 45,000, whatever it finds: 5 to 12 ms of a processor
+/// (`vk_cpu_p99_bench_reclaim_scan`). One that found nothing
+/// rested for a second, one that found three pages was made again in 250 ms.
+/// Fewer than a quarter of the pages asked for means that nothing else is cold
+/// yet. With room on the card a page is cold after 600 frames: the next ones
+/// are as good 750 ms later.
+pub(super) fn rest_ms(found: usize, want: usize, tight: bool) -> u64 {
+    static ON: OnceLock<bool> = OnceLock::new();
+    let on = *ON.get_or_init(|| super::unless_off("VICTORY_VK_RECLAIM_REST"));
+    if found == 0 || (on && !tight && found < want / 4) {
+        1000
+    } else {
+        250
+    }
+}
+
 type Job = Box<dyn FnOnce() + Send>;
 
 /// Hands `job` to the scan thread, or back if there is none.
@@ -129,6 +150,17 @@ pub(super) fn refresh_budget(luid: [u8; 8]) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn vk_cpu_reclaim_a_scan_that_found_little_rests() {
+        for tight in [false, true] {
+            assert_eq!(rest_ms(0, 2048, tight), 1000);
+            assert_eq!(rest_ms(512, 2048, tight), 250);
+            assert_eq!(rest_ms(1, 1, tight), 250, "all it was asked for");
+        }
+        assert_eq!(rest_ms(511, 2048, false), 1000);
+        assert_eq!(rest_ms(511, 2048, true), 250, "a full card looks again");
+    }
 
     #[test]
     fn vk_cpu_reclaim_scan_is_taken_once_wherever_it_ran() {

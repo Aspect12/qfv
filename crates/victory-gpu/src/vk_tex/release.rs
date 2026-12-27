@@ -116,8 +116,8 @@ impl Textures {
         if !gone.is_empty() {
             let mut table = lock(&self.table);
             for id in &gone {
-                if table.by_id.get(id).is_some_and(|w| w.strong_count() == 0) {
-                    table.by_id.remove(id);
+                if self.ids.get(id).is_some_and(|w| w.strong_count() == 0) {
+                    self.ids.remove(id);
                     table.pending.remove(id);
                     table.held.remove(id);
                 }
@@ -152,7 +152,7 @@ impl Textures {
                 .remove(key);
             if let Some(Slot::Ready(a)) = &slot {
                 let id = a.texture_id();
-                table.by_id.remove(&id);
+                self.ids.remove(&id);
                 table.pending.remove(&id);
                 table.held.remove(&id);
             }

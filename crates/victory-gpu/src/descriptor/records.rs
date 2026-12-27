@@ -55,6 +55,23 @@ pub(super) fn record(handle: u64, view: View) {
     mirror(handle);
 }
 
+/// Makes the table entry of the shader view `desc` of placed memory
+/// `resource` before the title writes it (the mips worker, for the views it
+/// expects at a texture handle): that write then finds it under the read lock.
+/// The entry goes with the handle, as one the title's write made.
+#[cfg(windows)]
+pub(crate) fn make_entry(resource: &[u32; 14], desc: &[u32; 16]) {
+    let _up = lock_ceiling();
+    let view = View::Placed(
+        false,
+        victory_decode::view::placed_resource_words(*resource, true),
+        victory_decode::view::placed_view_words(*desc, false, true),
+    );
+    if views_read().entry_of(&view).is_none() {
+        views_write().entry(view);
+    }
+}
+
 /// The title released `resource`: the views naming it go stale.
 pub(crate) fn forget(resource: usize) {
     forget_unless(resource, |_| false);

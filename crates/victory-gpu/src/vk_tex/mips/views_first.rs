@@ -49,6 +49,79 @@ pub(in crate::vk_tex) fn views_first(
     )
 }
 
+/// Views [`warm_views`] made.
+pub(super) static WARMED: AtomicU64 = AtomicU64::new(0);
+
+/// Views made ahead and views left alone, for the 10 s line.
+pub(super) fn views_line() -> String {
+    format!(
+        "views_warmed={} views_stood={}",
+        WARMED.load(Relaxed),
+        VIEWS_STOOD.load(Relaxed)
+    )
+}
+
+/// Makes what the title's next view writes at handle `handle` will need, on
+/// the worker instead of at those writes, which the thread that coordinates
+/// the render jobs makes: the image views of the handle's new image `t` (of
+/// levels from `first` on; the driver takes longer over one than the rest of
+/// a swap-in), and the views' entries in the view table.
+///
+/// The writes are known: the title rewrites one view a texture and only moves
+/// its first level (`front::rewrite_view`), to `view_from` at the swap-in
+/// (what the texture shows until its old levels are released) and to `first`
+/// at the release. The other words are those of the last such view of a
+/// texture of this description ([`Shape::view`]). A guess that turns out
+/// wrong is a view and an entry nobody names: the one goes with the image, the
+/// other with the handle.
+///
+/// Not counted among the round's views ([`views_first`]): no slot this round
+/// re-points needs them, so no show waits for a gate because of them. A title
+/// write that finds one still young treats it as one it had just made itself
+/// (vk-w20a).
+pub(super) fn warm_views(
+    handle: u64,
+    shape: &Shape,
+    (view_from, first): (u32, u32),
+    t: &tex::Texture,
+) {
+    if !batch_views() {
+        return;
+    }
+    let (Some(words), Some(b)) = (shape.view.get(), crate::backend::vk_if_made()) else {
+        return;
+    };
+    // A handle released meanwhile gets no entry: those it has are freed only
+    // `KEEP_FRAMES` frames after its release, far longer than this takes.
+    let Some(key) = with_mips_ref(|m| record_ref(m, handle).ok().map(|r| r.key)) else {
+        return;
+    };
+    let mut last = None;
+    for from in [first, view_from] {
+        if from >= t.desc.mips || last == Some(from) {
+            continue;
+        }
+        last = Some(from);
+        let mut w = *words;
+        // Every kind of view a streamed texture has names its first level and
+        // its levels in these two.
+        (w[4], w[5]) = (from, t.desc.mips - from);
+        (w[10], w[11]) = (handle as u32, (handle >> 32) as u32);
+        let Ok(look) = crate::vkdesc::look(w.first_chunk(), false, &t.desc)
+            .and_then(|l| crate::vkdesc::resident(l, t.first_level))
+        else {
+            continue;
+        };
+        crate::descriptor::make_entry(&key, &w);
+        if b.views
+            .get_born(&b.dev, &look.view_desc(t.image), 0)
+            .is_ok_and(|v| v.made)
+        {
+            WARMED.fetch_add(1, Relaxed);
+        }
+    }
+}
+
 /// The handles of the found images among `direct`.
 pub(super) fn direct_keys(direct: &[(Job, Option<Arc<TexImage>>)]) -> Vec<u64> {
     direct

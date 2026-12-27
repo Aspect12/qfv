@@ -54,6 +54,10 @@ pub struct Range {
     pub desc: [u32; 14],
     /// The first title level the range holds once its reads have landed.
     pub first: u32,
+    /// The first level the texture's view names until the levels it had
+    /// before are released, as the title has it at the hand-out
+    /// ([`warm_views`]; past the last level: none).
+    pub view_from: u32,
     /// The bytes the title asked its allocator for.
     pub size: u64,
     /// The title's CPU reads this texture's finest level ([`cpu_image`]).

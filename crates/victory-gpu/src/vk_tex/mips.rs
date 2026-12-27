@@ -62,6 +62,7 @@ mod objects;
 mod pool;
 mod records;
 mod region;
+mod retire;
 mod space;
 mod spots;
 mod succeed;
@@ -80,6 +81,7 @@ pub use objects::*;
 pub(crate) use pool::*;
 pub(crate) use records::*;
 use region::*;
+use retire::retire;
 use space::*;
 pub(crate) use spots::*;
 pub use succeed::*;
@@ -208,6 +210,7 @@ pub(crate) fn line() -> String {
 /// Starts what the layer runs (the worker): at the install.
 pub(crate) fn start() {
     worker();
+    retire::start();
 }
 
 /// Held by every test that counts into the promotion line's figures

@@ -41,6 +41,7 @@ spots!(
     texture,
     view,
     let_go,
+    retire,
     worker_images,
     worker_begin,
     worker_wait,
@@ -64,12 +65,19 @@ static SPOT_TIME: [[AtomicU64; 3]; SPOTS] = [const { [const { AtomicU64::new(0) 
 pub(crate) struct Timed(
     pub(super) Spot,
     pub(super) Instant,
-    #[allow(dead_code)] pub(super) victory_mem::ceiling::Ceiling,
+    #[allow(dead_code)] pub(super) Option<victory_mem::ceiling::Ceiling>,
 );
 
 pub(crate) fn timed(spot: Spot) -> Timed {
     let up = victory_mem::ceiling::raise();
-    Timed(spot, Instant::now(), up)
+    Timed(spot, Instant::now(), Some(up))
+}
+
+/// [`timed`] with the thread left as it is: for a call that takes no lock (to
+/// raise a thread and put it back is four system calls). What it calls that
+/// does take one raises the thread itself.
+pub(crate) fn timed_as_is(spot: Spot) -> Timed {
+    Timed(spot, Instant::now(), None)
 }
 
 impl Drop for Timed {
@@ -107,8 +115,9 @@ pub(super) fn times_line() -> String {
     all.sort_by_key(|b| std::cmp::Reverse(b.0));
     let parts: Vec<String> = all.into_iter().map(|(_, s)| s).collect();
     format!(
-        "mips times (10 s; calls/ms/max ms): {} {} {}",
+        "mips times (10 s; calls/ms/max ms): {} {} {} {}",
         parts.join(" "),
+        views_line(),
         pool_times(),
         pressure_line()
     )

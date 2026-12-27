@@ -18,8 +18,25 @@
 //!   to acquire, so it waited for that call to return. [`Swapchain::spare`]
 //!   is an image acquired one flip early, while the lock is free: a flip that
 //!   has it needs no lock at all and leaves the present where it is.
+//!
+//!   One image covers one flip. A present that stayed in the driver for 122 ms
+//!   (run 2944, frames of 30 ms) had the third flip behind it wait, and
+//!   `vk-pipe-submit` with it, 65 ms at work in that frame for some 15 as a
+//!   rule. So two were kept, and that wait was a frame shorter.
+//!
+//!   Presents also block one after another: four of them 154 ms together (run
+//!   2958, frames of 27 ms). The two flips behind the first took the spare
+//!   images, and the third, with none left, waited for every present before it
+//!   (49 ms, 45 in the frames like it), the card idle for 30. No newer flip was
+//!   dropped for it: that is `submit::present_skip`, off since run 1866. So a
+//!   swapchain that does not wait for the display's refresh keeps four
+//!   ([`spares_for`]), and the third and fourth flip go on too. And the fifth
+//!   does not wait for the whole line: it acquires its image between two of the
+//!   presents ([`between`]). The display gets its pictures no sooner: it is the
+//!   title that does not wait.
 
 use std::sync::OnceLock;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use super::*;
@@ -35,6 +52,97 @@ pub(crate) fn sliced() -> bool {
 pub(crate) fn spare_on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| std::env::var("VICTORY_VK_SPARE_IMAGE").map_or(true, |v| v.trim() != "0"))
+}
+
+/// Images acquired ahead of their flips at most: where flips wait for the
+/// display's refresh or are generated, and elsewhere.
+///
+/// Four take 8 swapchain images on a surface with a minimum of 2.
+pub(crate) const FEW: u32 = 2;
+pub(crate) const MANY: u32 = 4;
+
+/// How many images are acquired ahead of their flips on a swapchain that
+/// presents as `mode`, with `extra` generated flips a title frame, where it has
+/// so many to give ([`Swapchain::present_ahead`]). Each takes one image more: 8
+/// MB of the card's memory at 1080p, 32 at 4K.
+///
+/// [`FEW`] with FIFO: the driver keeps every flip there for a refresh of its
+/// own, and more images are more flips in line, each a refresh later. [`FEW`]
+/// with generated flips: those have images of their own.
+///
+/// `VICTORY_VK_PRESENT_DEEP=0`: [`FEW`] everywhere, as before.
+/// `VICTORY_VK_SPARE_IMAGES` (1 to 4): at most so many.
+pub(crate) fn spares_for(mode: vk::PresentModeKHR, extra: u32) -> u32 {
+    static MOST: OnceLock<u32> = OnceLock::new();
+    let most = *MOST.get_or_init(|| {
+        let var = |k: &str| std::env::var(k).ok();
+        most_spares(
+            // Without the spare images of `spare_on` there is no more of them.
+            if spare_on() {
+                var("VICTORY_VK_PRESENT_DEEP")
+            } else {
+                Some("0".into())
+            }
+            .as_deref(),
+            var("VICTORY_VK_SPARE_IMAGES").as_deref(),
+        )
+    });
+    spares_of(most, mode, extra)
+}
+
+fn most_spares(deep: Option<&str>, images: Option<&str>) -> u32 {
+    let most = if deep.is_some_and(|v| v.trim() == "0") {
+        FEW
+    } else {
+        MANY
+    };
+    images
+        .and_then(|v| v.trim().parse().ok())
+        .unwrap_or(most)
+        .clamp(1, most)
+}
+
+fn spares_of(most: u32, mode: vk::PresentModeKHR, extra: u32) -> u32 {
+    use vk::PresentModeKHR as P;
+    if extra == 0 && matches!(mode, P::IMMEDIATE | P::MAILBOX) {
+        most
+    } else {
+        most.min(FEW)
+    }
+}
+
+/// The swapchain made last keeps more than [`FEW`] spare images.
+static BETWEEN: AtomicBool = AtomicBool::new(false);
+
+/// Whether a flip without an image acquires one between two presents still in
+/// line (`PresentQueue`'s turns), at most [`FEW`] of them; else it waits until
+/// all have returned. On where [`spares_for`] gives more than that.
+pub(crate) fn between() -> bool {
+    BETWEEN.load(Ordering::Relaxed)
+}
+
+/// A swapchain with `spares` spare images was made.
+pub(crate) fn made(spares: u32) {
+    BETWEEN.store(spares > FEW, Ordering::Relaxed);
+}
+
+/// Acquires until `have` of `want` images are there, or `look` (which never
+/// waits) has none to give. Whether the swapchain is out of date.
+fn fill<T>(
+    have: &mut std::collections::VecDeque<T>,
+    want: usize,
+    mut look: impl FnMut() -> Result<Acquired>,
+    keep: impl Fn(u32, vk::Semaphore) -> T,
+) -> bool {
+    while have.len() < want {
+        match look() {
+            Ok(Acquired::Image(i, s)) => have.push_back(keep(i, s)),
+            Ok(Acquired::OutOfDate) => return true,
+            // An error is the next flip's to meet, in its own acquire.
+            Ok(Acquired::Timeout) | Err(_) => break,
+        }
+    }
+    false
 }
 
 /// The longest one call waits in the driver when no present wants the lock,
@@ -75,34 +183,34 @@ pub(crate) fn acquire_sliced(
 }
 
 impl Swapchain {
-    /// Whether a flip finds its image already acquired.
+    /// Whether a flip may go on with presents before it still un-issued
+    /// ([`Swapchain::present_ahead`] of them): its image is acquired already,
+    /// or it can be [`between`] two of them.
     pub(crate) fn has_spare(&self) -> bool {
-        self.spare.is_some()
+        !self.spare.is_empty() || self.spares > FEW
     }
 
-    /// The image [`Swapchain::fill_spare`] acquired, for this flip.
+    /// The first image [`Swapchain::fill_spare`] acquired, for this flip.
     pub(crate) fn take_spare(&mut self) -> Option<(u32, vk::Semaphore)> {
-        self.spare.take()
+        self.spare.pop_front()
     }
 
-    /// Acquires the next flip's image too, if there is one now (never waits).
-    /// The caller has just got this flip's, has no present on its way, and
-    /// holds the swapchain's lock: the title then has at most three (one flip
-    /// may be held behind its work), which [`Swapchain::present_ahead`] of 1
-    /// says it may. Whether the swapchain is out of date.
+    /// Acquires the next flips' images too, as many as there are now (never
+    /// waits). The caller has just got this flip's, has no present on its way,
+    /// and holds the swapchain's lock: with [`present_ahead_for`] of them the
+    /// title has as many images as that says it may (one flip may be
+    /// held behind its work). Whether the swapchain is out of date.
     pub(crate) fn fill_spare(&mut self, dev: &Device) -> bool {
-        if self.spare.is_some() || self.present_ahead() == 0 {
-            return false;
-        }
-        match self.acquire_within(dev, 0) {
-            Ok(Acquired::Image(i, s)) => {
-                self.spare = Some((i, s));
-                false
-            }
-            Ok(Acquired::OutOfDate) => true,
-            // An error is the next flip's to meet, in its own acquire.
-            Ok(Acquired::Timeout) | Err(_) => false,
-        }
+        let want = self.present_ahead_to(self.spares) as usize;
+        let mut have = std::mem::take(&mut self.spare);
+        let stale = fill(
+            &mut have,
+            want,
+            || self.acquire_within(dev, 0),
+            |i, s| (i, s),
+        );
+        self.spare = have;
+        stale
     }
 }
 
@@ -162,6 +270,130 @@ mod tests {
             assert_eq!(image, in_slices, "after {:?}", t0.elapsed());
             q.stop();
             worker.join().unwrap();
+        }
+    }
+
+    #[test]
+    fn vk_cpu_spare_images_are_filled_as_far_as_there_are_some() {
+        let keep = |i: u32, _: vk::Semaphore| i;
+        let mut have = std::collections::VecDeque::new();
+        let mut next = 0;
+        let mut image = || {
+            next += 1;
+            Ok(Acquired::Image(next, vk::Semaphore::null()))
+        };
+        assert!(!fill(&mut have, 2, &mut image, keep));
+        assert_eq!(have, [1, 2]);
+        assert!(!fill(&mut have, 2, &mut image, keep), "it has them");
+        assert_eq!(have.pop_front(), Some(1), "the first acquired first");
+        assert!(!fill(&mut have, 2, &mut image, keep));
+        assert_eq!(have, [2, 3]);
+        have.clear();
+        assert!(!fill(&mut have, 2, || Ok(Acquired::Timeout), keep));
+        assert!(fill(&mut have, 2, || Ok(Acquired::OutOfDate), keep));
+        assert!(!fill(&mut have, 2, || Err(Error::Unsupported("x")), keep));
+        assert!(have.is_empty());
+    }
+
+    #[test]
+    fn vk_cpu_spare_images_by_present_mode_and_switch() {
+        use vk::PresentModeKHR as P;
+        let most = [
+            (None, None),
+            (Some("1"), None),
+            (Some(" 0 "), None),
+            (None, Some(" 3 ")),
+            (None, Some("1")),
+            (None, Some("0")),
+            (None, Some("9")),
+            (None, Some("x")),
+            (Some("0"), Some("4")),
+            (Some("0"), Some("1")),
+        ]
+        .map(|(deep, images)| most_spares(deep, images));
+        assert_eq!(most, [4, 4, 2, 3, 1, 1, 4, 4, 2, 1]);
+        for mode in [P::IMMEDIATE, P::MAILBOX] {
+            assert_eq!([1, 2, 4].map(|m| spares_of(m, mode, 0)), [1, 2, 4]);
+            assert_eq!([1, 2, 4].map(|m| spares_of(m, mode, 1)), [1, 2, 2]);
+        }
+        for mode in [P::FIFO, P::FIFO_RELAXED] {
+            assert_eq!([1, 2, 4].map(|m| spares_of(m, mode, 0)), [1, 2, 2]);
+        }
+    }
+
+    /// Flips `frame` ms apart, the first presents blocked in the driver for
+    /// `calls` ms each, with `spares` images: how long each flip waited (ms),
+    /// for the presents and for their lock.
+    fn waits(spares: u64, frame: u32, calls: &[u32]) -> Vec<f64> {
+        let q = Arc::new(PresentQueue::new());
+        let lock = Arc::new(Mutex::new(()));
+        let worker = {
+            let (q, lock) = (q.clone(), lock.clone());
+            std::thread::spawn(move || {
+                run(&q, |ms: u32| {
+                    let _l = lock.lock().unwrap();
+                    std::thread::sleep(ms * MS);
+                    Ok(())
+                })
+            })
+        };
+        // `Backend::present`: its images are filled only with no present on
+        // its way. Without one it waits for them all, or for its turn.
+        let between = spares > u64::from(FEW);
+        let mut have = spares;
+        let waits = (0..12)
+            .map(|flip| {
+                let t0 = Instant::now();
+                let ahead = match have {
+                    0 if between => u64::from(FEW),
+                    0 => 0,
+                    _ => spares,
+                };
+                q.wait_ahead_turn(ahead, 5000 * MS, between);
+                if have == 0 {
+                    drop(lock.lock().unwrap());
+                }
+                let waited = t0.elapsed();
+                have = have.saturating_sub(1);
+                if q.unissued() == 0 {
+                    have = spares;
+                }
+                q.push(calls.get(flip).copied().unwrap_or(0));
+                std::thread::sleep(frame * MS);
+                waited.as_secs_f64() * 1e3
+            })
+            .collect();
+        q.stop();
+        worker.join().unwrap();
+        waits
+    }
+
+    /// Bursts of blocked presents, those of run 2958 first (its frame 9580:
+    /// 153.9 ms in 4 calls, a flip waited 49): with four
+    /// spare images the longest wait is well under that with two.
+    #[test]
+    fn serial_spare_images_outlast_a_burst_of_blocked_presents() {
+        const FRAME: u32 = 27;
+        for calls in [
+            &[39, 38, 38, 39][..],
+            &[124, 10, 10, 10],
+            &[120],
+            &[50; 4],
+            &[60; 4],
+        ] {
+            let [one, two, four] = [1, 2, 4].map(|spares| {
+                let w = waits(spares, FRAME, calls);
+                let most = w.iter().copied().fold(0.0, f64::max);
+                (most, w.iter().sum::<f64>())
+            });
+            eprintln!(
+                "presents of {calls:?} ms: longest wait (all waits) {:.0} ({:.0}) ms with 1 spare image, {:.0} ({:.0}) with 2, {:.0} ({:.0}) with 4",
+                one.0, one.1, two.0, two.1, four.0, four.1
+            );
+            assert!(
+                four.0 + 10.0 < two.0 && four.1 < two.1,
+                "{calls:?}: {four:?} {two:?}"
+            );
         }
     }
 

@@ -134,6 +134,109 @@ pub(crate) fn user_words(
     Ok(out)
 }
 
+/// Constants that a stage reads one behind the other: `len` words from `index`
+/// on are the constants of root slot `slot` from `dword` on. `len` 0: the word
+/// is none such, and is looked up by itself (`index`: its place in the stage's
+/// user data).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct WordRun {
+    pub(super) index: u32,
+    pub(super) dword: u32,
+    pub(super) len: u16,
+    pub(super) slot: u8,
+}
+
+/// `user_data` as [`WordRun`]s, in its order.
+pub(super) fn word_runs(user_data: &[UserData]) -> Box<[WordRun]> {
+    let mut runs: Vec<WordRun> = Vec::new();
+    for (i, u) in user_data.iter().enumerate() {
+        if u.root != RootType::Constants {
+            runs.push(WordRun {
+                index: i as u32,
+                dword: 0,
+                len: 0,
+                slot: u.slot,
+            });
+            continue;
+        }
+        if let Some(r) = runs.last_mut()
+            && r.len != 0
+            && r.len != u16::MAX
+            && r.slot == u.slot
+            && u.index == r.index.wrapping_add(u32::from(r.len))
+            && u.dword == r.dword.wrapping_add(u32::from(r.len))
+        {
+            r.len += 1;
+        } else {
+            runs.push(WordRun {
+                index: u.index,
+                dword: u.dword,
+                len: 1,
+                slot: u.slot,
+            });
+        }
+    }
+    runs.into()
+}
+
+/// [`user_words_into`], by the stage's `runs` if they are known.
+#[allow(clippy::too_many_arguments)]
+#[inline]
+pub(crate) fn user_words_by(
+    out: &mut Words,
+    user_data: &[UserData],
+    runs: Option<&[WordRun]>,
+    len: usize,
+    roots: &[Root],
+    heap_start: impl Fn(u64) -> Option<u64>,
+    buffer_address: impl Fn(u64) -> Option<u64>,
+    memory_base: Option<u32>,
+) -> Result<(), Skip> {
+    let Some(runs) = runs else {
+        return user_words_into(
+            out,
+            user_data,
+            len,
+            roots,
+            heap_start,
+            buffer_address,
+            memory_base,
+        );
+    };
+    out.clear(len);
+    for r in runs {
+        if r.len == 0 {
+            let one = std::slice::from_ref(&user_data[r.index as usize]);
+            add_words(out, one, roots, &heap_start, &buffer_address, memory_base)?;
+            continue;
+        }
+        let c = match roots.get(usize::from(r.slot)) {
+            Some(Root::Constants(c)) => &c[..],
+            _ => {
+                out.unset += u32::from(r.len);
+                &[]
+            }
+        };
+        let to = out.words.get_mut(r.index as usize..).unwrap_or_default();
+        let from = c.get(r.dword as usize..).unwrap_or_default();
+        // (Past the constants that are set: 0.)
+        let from = from.iter().copied().chain(std::iter::repeat(0));
+        for (to, from) in to.iter_mut().zip(from).take(usize::from(r.len)) {
+            *to = from;
+        }
+    }
+    Ok(())
+}
+
+impl Words {
+    /// `len` words of 0, and nothing counted.
+    #[inline]
+    pub(super) fn clear(&mut self, len: usize) {
+        self.words.reset(len);
+        (self.unset, self.outside, self.no_address, self.unknown) = (0, 0, 0, 0);
+    }
+}
+
 /// The same into `out`, whatever it held. (A bind of a stage asks for a few
 /// words; making them by value zeroed and moved the room of 64 each time.)
 #[allow(clippy::too_many_arguments)]
@@ -146,8 +249,26 @@ pub(crate) fn user_words_into(
     buffer_address: impl Fn(u64) -> Option<u64>,
     memory_base: Option<u32>,
 ) -> Result<(), Skip> {
-    out.words.reset(len);
-    (out.unset, out.outside, out.no_address, out.unknown) = (0, 0, 0, 0);
+    out.clear(len);
+    add_words(
+        out,
+        user_data,
+        roots,
+        &heap_start,
+        &buffer_address,
+        memory_base,
+    )
+}
+
+/// The words `user_data` names, into `out`.
+fn add_words(
+    out: &mut Words,
+    user_data: &[UserData],
+    roots: &[Root],
+    heap_start: &impl Fn(u64) -> Option<u64>,
+    buffer_address: &impl Fn(u64) -> Option<u64>,
+    memory_base: Option<u32>,
+) -> Result<(), Skip> {
     for u in user_data {
         let root = roots.get(usize::from(u.slot));
         let value = match u.root {
@@ -168,7 +289,7 @@ pub(crate) fn user_words_into(
                         continue;
                     }
                 };
-                let found = host_word(which, root, u.dword, || 0, view_bias, &buffer_address);
+                let found = host_word(which, root, u.dword, || 0, view_bias, buffer_address);
                 out.no_address += u32::from(found.no_address);
                 found.word
             }
@@ -178,7 +299,7 @@ pub(crate) fn user_words_into(
                     RootType::Constants => Wants::Constants,
                     _ => Wants::Neither,
                 };
-                match user_value(root, wants, u.dword, &heap_start) {
+                match user_value(root, wants, u.dword, heap_start) {
                     UserValue::Word(w) => w,
                     UserValue::OutsideHeaps(_) => {
                         out.outside += 1;

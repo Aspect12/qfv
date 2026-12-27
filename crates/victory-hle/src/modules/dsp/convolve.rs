@@ -156,6 +156,15 @@ impl Fft {
     /// (with conjugate symmetry and Nyquist = 0), writing the unscaled upper
     /// half (`1024..2048`) directly into `out` via a single 1024-point IFFT.
     fn run_real_inv_upper(&self, yr: &[f32; B], yi: &[f32; B], out: &mut [f32; B]) {
+        let (z_re, z_im) = self.run_real_inv(yr, yi);
+        for j in 0..(B / 2) {
+            out[2 * j] = z_re[M / 2 + j];
+            out[2 * j + 1] = z_im[M / 2 + j];
+        }
+    }
+
+    /// The whole of that inverse transform: its even samples, and its odd ones.
+    fn run_real_inv(&self, yr: &[f32; B], yi: &[f32; B]) -> ([f32; M], [f32; M]) {
         let mut z_re = [0f32; M];
         let mut z_im = [0f32; M];
         z_re[0] = yr[0];
@@ -181,10 +190,7 @@ impl Fft {
             z_im[m] = or - ei;
         }
         self.run_m(&mut z_re, &mut z_im, true);
-        for j in 0..(B / 2) {
-            out[2 * j] = z_re[half + j];
-            out[2 * j + 1] = z_im[half + j];
-        }
+        (z_re, z_im)
     }
 
     /// In-place unscaled complex radix-2 `M = 1024`-point FFT.
@@ -420,9 +426,9 @@ impl Fft {
 /// per-partition `yr`/`yi` memory traffic). Each chunk pair `[re0..31, im0..31]`
 /// is 64 floats (256 bytes = 4 cache lines), so both `x_chunks[c]` and
 /// `h_chunks[c]` stay 100% L2-resident with contiguous sequential access.
-const CHUNK: usize = 32;
+pub(super) const CHUNK: usize = 32;
 const CHUNKS: usize = B / CHUNK;
-const CHUNK_PAIR: usize = CHUNK * 2;
+pub(super) const CHUNK_PAIR: usize = CHUNK * 2;
 
 /// One mono 1024-frame convolution stream's state.
 pub(super) struct Convolver {
@@ -596,10 +602,64 @@ impl Convolver {
     }
 }
 
+/// The windows of an impulse response in the console's layout as samples, as
+/// [`Convolver`] takes them: non-finite words are zeros, silent windows at the end
+/// left out. `None` as [`Convolver::new`].
+pub(super) fn windows(ir: &[f32]) -> Option<Vec<[f32; N]>> {
+    if ir.is_empty() || !ir.len().is_multiple_of(N) {
+        return None;
+    }
+    let mut blocks = ir.as_chunks::<N>().0;
+    if let [rest @ .., last] = blocks
+        && last[0].to_bits() == TRAILER
+    {
+        blocks = rest;
+    }
+    while let [rest @ .., last] = blocks
+        && last.iter().all(|&v| v == 0.0)
+    {
+        blocks = rest;
+    }
+    let finite = |v: f32| if v.is_finite() { v } else { 0.0 };
+    let samples = blocks.iter().map(|block| {
+        let (mut re, mut im) = ([0f32; B], [0f32; B]);
+        for (bin, [r, i]) in block.as_chunks::<2>().0.iter().enumerate() {
+            (re[bin], im[bin]) = (finite(*r), finite(*i));
+        }
+        im[0] = 0.0;
+        let (even, odd) = fft().run_real_inv(&re, &im);
+        let mut out = [0f32; N];
+        for (out, (e, o)) in out
+            .as_chunks_mut::<2>()
+            .0
+            .iter_mut()
+            .zip(even.iter().zip(&odd))
+        {
+            *out = [e / N as f32, o / N as f32];
+        }
+        out
+    });
+    Some(samples.collect())
+}
+
+/// A command's gains, as [`Convolver::process`] takes them.
+pub(super) fn finite_gains([g0, g1]: [f32; 2]) -> [f32; 2] {
+    let g0 = if g0.is_finite() { g0 } else { 0.0 };
+    [g0, if g1.is_finite() { g1 } else { g0 }]
+}
+
+/// A gain from `g0` to `g1` over the block.
+pub(super) fn ramp(block: &mut [f32; B], g0: f32, g1: f32) {
+    let step = (g1 - g0) / B as f32;
+    for (i, v) in block.iter_mut().enumerate() {
+        *v *= g0 + i as f32 * step;
+    }
+}
+
 /// Register-blocked 32-bin complex multiply-accumulate across all active IR
 /// partitions: `yr += sum_k (xr * hr - xi * hi)`, `yi += sum_k (xr * hi + xi * hr)`.
 #[allow(clippy::too_many_arguments)]
-fn mac_chunk32(
+pub(super) fn mac_chunk32(
     yr: &mut [f32],
     yi: &mut [f32],
     x_chunk: &[f32],
@@ -627,7 +687,7 @@ fn mac_chunk32(
 }
 
 #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
-fn avx2_fma() -> bool {
+pub(super) fn avx2_fma() -> bool {
     static AVX2: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *AVX2.get_or_init(|| {
         std::arch::is_x86_feature_detected!("avx2") && std::arch::is_x86_feature_detected!("fma")

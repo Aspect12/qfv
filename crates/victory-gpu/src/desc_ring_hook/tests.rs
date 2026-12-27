@@ -275,6 +275,51 @@ fn no_mark_is_lost_under_concurrent_drains() {
     assert!(drained(&r, 0x1000_0000, 0x1000_0000 + pages * PAGE).is_empty());
 }
 
+/// Marks that are there already are left alone, and yet the last word written to a
+/// page is read by a drain after it: few pages, so that marks and drains meet.
+#[test]
+fn a_mark_left_alone_is_still_drained_after_its_bytes() {
+    const PAGES: usize = 3;
+    const START: usize = 0x1000_0000;
+    let r = Region::with(START, PAGES * PAGE, true);
+    // (Each writer has its own word in each page.)
+    let data: Vec<[AtomicU64; PAGES]> = (0..4).map(|_| Default::default()).collect();
+    let running = AtomicUsize::new(data.len());
+    let read = |seen: &mut Vec<[u64; PAGES]>| {
+        r.take(START, START + PAGES * PAGE, |p| {
+            for (seen, d) in seen.iter_mut().zip(&data) {
+                seen[p] = d[p].load(Relaxed);
+            }
+        });
+    };
+    let mut seen = vec![[0u64; PAGES]; data.len()];
+    std::thread::scope(|s| {
+        for d in &data {
+            let (r, running) = (&r, &running);
+            s.spawn(move || {
+                for i in 1..=200_000u64 {
+                    let p = (i % PAGES as u64) as usize;
+                    d[p].store(i, Relaxed);
+                    let at = START + p * PAGE;
+                    assert!(if i & 8 == 0 {
+                        r.mark_pages(at, 1)
+                    } else {
+                        r.mark_range(at + 64, 32)
+                    });
+                }
+                running.fetch_sub(1, Release);
+            });
+        }
+        while running.load(Acquire) != 0 {
+            read(&mut seen);
+        }
+    });
+    read(&mut seen);
+    for (seen, d) in seen.iter().zip(&data) {
+        assert_eq!(*seen, d.each_ref().map(|w| w.load(Relaxed)));
+    }
+}
+
 /// The drain of a 27 MiB overlap: what a take costs instead of the
 /// overlap's `GetWriteWatch` (~30-450 µs). Prints, asserts a loose bound.
 #[test]

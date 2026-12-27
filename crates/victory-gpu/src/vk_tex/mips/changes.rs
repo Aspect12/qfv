@@ -56,11 +56,10 @@ pub fn hand_out(range: &Range) -> u64 {
     let _t = timed(Spot::hand_out);
     HANDED.fetch_add(1, Relaxed);
     let key = desc_key(&range.desc);
-    let shape = shape_of(
+    let shape = shared_shape(
         &key,
         (range.kind == Kind::Whole && range.shifted).then_some(range.first),
-    )
-    .map(Arc::new);
+    );
     if shape.is_none() {
         let (texinfo, class) = (range.texinfo, range.class);
         premise(Premise::Place, || {
@@ -342,7 +341,7 @@ fn enter_read(handle: u64, offset: u64, len: u64, target: Option<(Arc<Memory>, u
 /// Every read of the handle's open change has been asked for: the change is
 /// complete when they have all landed, at once if there is none.
 pub fn issued(handle: u64) {
-    with_mips(|m| {
+    let queued = with_mips(|m| {
         let Mips {
             entries,
             store,
@@ -352,23 +351,30 @@ pub fn issued(handle: u64) {
         let r = match record_in(entries, handle) {
             Ok(r) if r.loaded.is_none() => r,
             Ok(_) => {
-                return premise(Premise::OtherKind, || {
+                premise(Premise::OtherKind, || {
                     format!("issued({handle:#x}) of a loaded handle")
                 });
+                return false;
             }
-            Err(kind) => return premise(kind, || format!("issued({handle:#x})")),
+            Err(kind) => {
+                premise(kind, || format!("issued({handle:#x})"));
+                return false;
+            }
         };
         match r.changes.iter_mut().rev().find(|c| !c.issued) {
             Some(c) => c.issued = true,
             None => {
-                return premise(Premise::NoChange, || {
+                premise(Premise::NoChange, || {
                     format!("issued({handle:#x}) with no change open")
                 });
+                return false;
             }
         }
-        advance(store, work, handle, r);
+        advance(store, work, handle, r)
     });
-    wake();
+    if queued || !wake_trim() {
+        wake();
+    }
 }
 
 /// Whether a read into the handle is still to land.
@@ -383,8 +389,14 @@ pub fn reads_pending(handle: u64) -> bool {
 }
 
 /// Completes `r`'s changes that are complete, oldest first, each only once
-/// the one before it is: each becomes a [`Done`] for the worker.
-pub(super) fn advance(store: &mut Store, work: &mut VecDeque<u64>, handle: u64, r: &mut Record) {
+/// the one before it is: each becomes a [`Done`] for the worker. Whether that
+/// queued the handle (a busy one is queued as its job ends, `finish`).
+pub(super) fn advance(
+    store: &mut Store,
+    work: &mut VecDeque<u64>,
+    handle: u64,
+    r: &mut Record,
+) -> bool {
     let mut any = false;
     while r.changes.front().is_some_and(|c| c.issued && c.open == 0) {
         let Some(c) = r.changes.pop_front() else {
@@ -395,9 +407,11 @@ pub(super) fn advance(store: &mut Store, work: &mut VecDeque<u64>, handle: u64, 
             any = true;
         }
     }
-    if any && !r.busy {
+    let queued = any && !r.busy;
+    if queued {
         work.push_back(handle);
     }
+    queued
 }
 
 /// What the worker does for a complete change: the subresources of its new

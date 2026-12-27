@@ -25,12 +25,13 @@ pub fn hand_out_loaded(l: &Loaded) -> u64 {
         class: 0,
         desc: l.desc,
         first: 0,
+        view_from: u32::MAX,
         size: l.size,
         cpu_read: false,
         shifted: false,
         content: None,
     };
-    let shape = shape_of(&key, None).map(Arc::new);
+    let shape = shared_shape(&key, None);
     // The image, made outside the handles' lock.
     let made = shape.as_ref().and_then(|s| {
         let card = super::super::global().card.get()?;

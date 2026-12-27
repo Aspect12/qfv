@@ -780,6 +780,14 @@ mod sys_tests {
         );
         assert_eq!(bar_home_address(at - 1, at + 1), None, "before the start");
         assert_eq!(bar_home_address(at + 8, at + 8), None, "empty");
+        // The next arena starts where this one ends, elsewhere on the card: a
+        // range over both has no one address.
+        let next = at + (64 << 20);
+        bar_home_add(next, 32 << 20, 0x1000_0000, buffer);
+        assert_eq!(bar_home_address(next - 4, next + 4), None, "over two");
+        assert_eq!(bar_home_address(next, next + 4), Some(0x1000_0000));
+        bar_home_remove(next);
+        assert_eq!(bar_home_address(next, next + 4), None, "gone");
         bar_home_remove(at);
         assert_eq!(bar_home_address(at + 0x100, at + 0x200), None);
         assert_eq!(bar_home_buffer(at + 0x100, at + 0x200), None);

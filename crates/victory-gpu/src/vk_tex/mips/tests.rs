@@ -365,6 +365,7 @@ fn a_change_completes_once_issued_and_landed_in_order() {
         class: 0,
         desc: [0; 14],
         first: 2,
+        view_from: u32::MAX,
         size: 0x4000,
         cpu_read: false,
         shifted: false,
@@ -400,6 +401,7 @@ fn landings_applied_out_of_order_complete_the_change() {
         class: 0,
         desc: [0; 14],
         first: 1,
+        view_from: u32::MAX,
         size: 0x4000,
         cpu_read: false,
         shifted: false,
@@ -439,7 +441,7 @@ fn landings_applied_out_of_order_complete_the_change() {
 /// A whole range of texinfo `texinfo` from level `first`; `width` tells
 /// descriptions apart. No shape: the worker is driven by hand
 /// ([`finish`]).
-fn mip_range(texinfo: usize, first: u32, width: u32) -> Range {
+pub(super) fn mip_range(texinfo: usize, first: u32, width: u32) -> Range {
     let mut desc = [0u32; 14];
     desc[4] = width;
     Range {
@@ -448,6 +450,7 @@ fn mip_range(texinfo: usize, first: u32, width: u32) -> Range {
         class: 0,
         desc,
         first,
+        view_from: u32::MAX,
         size: 0x4000,
         cpu_read: false,
         shifted: false,
@@ -459,7 +462,7 @@ static NEXT_IMAGE: AtomicU64 = AtomicU64::new(0x5ecc_0000);
 
 /// A stand-in image (no card) of an 11-level texture holding the title
 /// levels from `first` on, retired as a replaced image.
-fn fake_image(first: u32) -> Arc<TexImage> {
+pub(super) fn fake_image(first: u32) -> Arc<TexImage> {
     let mut t = placeholder();
     t.image = <vk::Image as vk::Handle>::from_raw(NEXT_IMAGE.fetch_add(1, Relaxed));
     t.desc.mips = 11;
@@ -470,7 +473,7 @@ fn fake_image(first: u32) -> Arc<TexImage> {
 }
 
 /// A change to the levels from `first` on that brings nothing.
-fn done(first: u32) -> Done {
+pub(super) fn done(first: u32) -> Done {
     Done {
         id: 0,
         asked: Instant::now(),
@@ -1091,6 +1094,49 @@ fn shaped_record(texinfo: usize, target: u32) -> Record {
     r
 }
 
+/// The worker is woken for what is queued: not for a read that leaves its
+/// change waiting for another, nor for a handle whose job is under way.
+#[test]
+fn a_landing_wakes_the_worker_only_when_it_queues_the_handle() {
+    if !wake_trim() {
+        return;
+    }
+    let mut m = Mips::default();
+    let h = insert(&mut m, shaped_record(10, 2));
+    let change = |id: u64, open: u32| Change {
+        id,
+        first: 2,
+        new: (2, 11),
+        region: None,
+        open,
+        failed: false,
+        issued: true,
+        name: None,
+        found: None,
+        landed: BTreeMap::new(),
+        asked: Instant::now(),
+    };
+    let landed = |change: u64| Landed {
+        handle: h,
+        change,
+        done: 1,
+        failed: false,
+        ranges: BTreeMap::new(),
+    };
+    record(&mut m, h).ok().unwrap().changes = [change(1, 2), change(2, 1)].into();
+    assert!(!apply(&mut m, landed(1)), "a read of it still to land");
+    assert!(!apply(&mut m, landed(2)), "behind one that is not complete");
+    assert!(m.work.is_empty());
+    assert!(apply(&mut m, landed(1)));
+    assert_eq!(m.work, [h]);
+    assert_eq!(record_ref(&m, h).ok().unwrap().ready.len(), 2);
+    let r = record(&mut m, h).ok().unwrap();
+    r.busy = true;
+    r.changes = [change(3, 1)].into();
+    assert!(!apply(&mut m, landed(3)), "`finish` queues it again");
+    assert_eq!(m.work, [h]);
+}
+
 #[test]
 fn a_round_drops_the_superseded_before_taking_them_only_with_prio() {
     let _figures = super::figures();
@@ -1393,8 +1439,67 @@ fn a_handles_texture_is_in_every_lookup_or_in_none() {
             }
         }
         let table = super::super::lock(&t.table);
-        let (slots, ids) = (table.slots.len(), table.by_id.iter().count());
+        let (slots, ids) = (table.slots.len(), t.ids.entries().len());
         let n = model.len();
         assert_eq!((slots, ids, table.pending.len()), (n, n, n), "step {step}");
     }
+}
+
+/// `VICTORY_VK_TEX_LAYOUT_MEMO`: the shared shape of a description is the one
+/// worked out for it alone, field for field, for every kind, size, format,
+/// swizzle mode and first level tried, on several threads at once; a second
+/// ask gives the same one.
+#[test]
+fn a_shared_shape_is_the_one_worked_out_alone() {
+    let same = |a: &Shape, b: &Shape| {
+        assert_eq!(format!("{:?}", a.td), format!("{:?}", b.td));
+        assert_eq!(format!("{:?}", a.layout), format!("{:?}", b.layout));
+        assert_eq!(format!("{:?}", a.shifted), format!("{:?}", b.shifted));
+    };
+    // (Before the many below fill the memo.) Asked again: the same one, and
+    // never another description's or level's.
+    let mut k = [0u32; 14];
+    (k[0], k[4], k[6], k[7], k[8], k[9], k[11]) = (3, 2048, 1036, 6 | 9 << 16, 98, 1, 0x109);
+    let a = shared_shape(&k, Some(2)).expect("a shape");
+    if crate::resource::layout_memo_on() {
+        assert!(Arc::ptr_eq(&a, &shared_shape(&k, Some(2)).unwrap()));
+    }
+    assert!(!Arc::ptr_eq(&a, &shared_shape(&k, Some(1)).unwrap()));
+    assert!(!Arc::ptr_eq(&a, &shared_shape(&k, None).unwrap()));
+    let mut keys = Vec::new();
+    for (kind, slices) in [(2u32, 1u32), (3, 1), (3, 6), (3, 5), (4, 8)] {
+        for (w, h) in [(4u32, 4u32), (64, 64), (200, 120), (512, 256), (1, 1)] {
+            for mips in [0u32, 1, 3, 7] {
+                for format in [28u32, 71, 98, 10, 61, 0] {
+                    for layout in [0u32, 1, 0x105, 0x109, 0x11b] {
+                        for flags in [0u32, 1, 2] {
+                            let mut k = [0u32; 14];
+                            (k[0], k[4], k[6]) = (kind, w, if kind == 2 { 1 } else { h });
+                            (k[7], k[8], k[9]) = (slices | mips << 16, format, 1);
+                            (k[11], k[12]) = (layout, flags);
+                            keys.push(k);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    std::thread::scope(|s| {
+        for t in 0..4 {
+            let keys = &keys;
+            s.spawn(move || {
+                let mut found = 0;
+                for (i, k) in keys.iter().enumerate().skip(t % 2) {
+                    let from = [None, Some(0), Some(1), Some(2)][i % 4];
+                    let (alone, shared) = (shape_of(k, from), shared_shape(k, from));
+                    assert_eq!(alone.is_some(), shared.is_some(), "{k:x?} from {from:?}");
+                    if let (Some(a), Some(b)) = (alone, shared) {
+                        same(&a, &b);
+                        found += 1;
+                    }
+                }
+                assert!(found > 500, "{found} shapes");
+            });
+        }
+    });
 }

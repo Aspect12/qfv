@@ -665,28 +665,35 @@ impl Layout {
         let linear = self.desc.swizzle == Swizzle::LINEAR;
         // The row and depth contribute one common base to every column, so
         // the same contiguous runs repeat on every row, including mip tails.
-        let mut runs = Vec::new();
-        if !linear {
-            let mut first_linear = 0;
-            let mut first_tiled = self.column(m, 0) as usize;
-            for x in 1..m.width {
-                let offset = self.column(m, x) as usize;
-                let at = x as usize * n;
-                if offset != first_tiled + (at - first_linear) {
-                    runs.push((first_tiled, first_linear, at - first_linear));
-                    first_tiled = offset;
-                    first_linear = at;
-                }
+        let runs = if linear { Vec::new() } else { self.runs(m, n) };
+        // Runs of one size, each at a multiple of it, are copied as
+        // fixed-size chunks from these chunk numbers. A mip can end partway
+        // through the last run: that one is then left to `rest`.
+        let size = runs.first().map_or(0, |run| run.2);
+        let whole = match runs.last() {
+            Some(last) if last.2 == size => runs.len(),
+            _ => runs.len().saturating_sub(1),
+        };
+        let (body, rest) = runs.split_at(whole);
+        let uniform = matches!(size, 8 | 16 | 32)
+            && body
+                .iter()
+                .all(|&(offset, _, len)| len == size && offset.is_multiple_of(size));
+        // On the stack for a small mip: a tail's rows are too few to earn an
+        // allocation back.
+        let (mut small, mut large) = ([0u32; 64], Vec::new());
+        let chunks = match small.get_mut(..whole) {
+            Some(small) => small,
+            None => {
+                large.resize(whole, 0u32);
+                &mut large[..]
             }
-            runs.push((first_tiled, first_linear, bytes - first_linear));
+        };
+        if uniform {
+            for (chunk, run) in chunks.iter_mut().zip(body) {
+                *chunk = (run.0 / size) as u32;
+            }
         }
-        // A mip can end partway through the last run. Check the other runs
-        // once so each row can copy them as fixed-size chunks.
-        let (body, last) = runs.split_at(runs.len().saturating_sub(1));
-        let chunk_size = body.first().map(|run| run.2).filter(|&size| {
-            body.iter()
-                .all(|&(offset, _, len)| len == size && offset.is_multiple_of(size))
-        });
         for z in 0..depth {
             let (s, inner) = self.split(first + z);
             let base = u64::from(s) * self.slice_size + m.offset;
@@ -697,23 +704,46 @@ impl Layout {
                     copy_run::<DETILE>(src, dst, tiled_row as usize, linear_row, bytes);
                 } else {
                     let tiled_row = (base + self.row(m, y, inner)) as usize;
-                    match chunk_size {
-                        Some(8) if tiled_row.is_multiple_of(8) => {
-                            copy_runs::<8, DETILE>(src, dst, body, tiled_row, linear_row)
-                        }
-                        Some(16) if tiled_row.is_multiple_of(16) => {
-                            copy_runs::<16, DETILE>(src, dst, body, tiled_row, linear_row)
-                        }
-                        Some(32) if tiled_row.is_multiple_of(32) => {
-                            copy_runs::<32, DETILE>(src, dst, body, tiled_row, linear_row)
-                        }
-                        _ => copy_runs::<0, DETILE>(src, dst, body, tiled_row, linear_row),
+                    if !uniform || !tiled_row.is_multiple_of(size) {
+                        copy_runs::<DETILE>(src, dst, &runs, tiled_row, linear_row);
+                        continue;
                     }
-                    copy_runs::<0, DETILE>(src, dst, last, tiled_row, linear_row);
+                    match size {
+                        8 => copy_chunks::<8, DETILE>(src, dst, chunks, tiled_row, linear_row),
+                        16 => copy_chunks::<16, DETILE>(src, dst, chunks, tiled_row, linear_row),
+                        _ => copy_chunks::<32, DETILE>(src, dst, chunks, tiled_row, linear_row),
+                    }
+                    copy_runs::<DETILE>(src, dst, rest, tiled_row, linear_row);
                 }
             }
         }
         Ok(())
+    }
+
+    /// The runs of a mip's row that are contiguous in both layouts, for
+    /// elements of `n` bytes: offset from the row's tiled base, offset in the
+    /// linear row, and length.
+    fn runs(&self, m: &Mip, n: usize) -> Vec<(usize, usize, usize)> {
+        let (log2, width) = (self.alignment.trailing_zeros(), self.block[0]);
+        // Block widths are powers of two.
+        let (shift, pattern) = (width.trailing_zeros(), &self.pattern[0]);
+        let from = m.tail.map_or(0, |t| t.x);
+        let tiled = |x: u32| {
+            let x = x + from;
+            (((x >> shift) as usize) << log2) + pattern[(x & (width - 1)) as usize] as usize
+        };
+        let bytes = m.width as usize * n;
+        let mut runs = Vec::with_capacity(bytes / 16 + 1);
+        let (mut start, mut at) = (tiled(0), 0);
+        for x in 1..m.width {
+            let (here, linear) = (tiled(x), x as usize * n);
+            if here != start + (linear - at) {
+                runs.push((start, at, linear - at));
+                (start, at) = (here, linear);
+            }
+        }
+        runs.push((start, at, bytes - at));
+        runs
     }
 }
 
@@ -732,31 +762,40 @@ fn copy_run<const DETILE: bool>(
     dst[to..][..len].copy_from_slice(&src[from..][..len]);
 }
 
-/// A row of equal runs is contiguous in linear memory. Treat it as a
-/// slice of arrays so only the tiled chunk needs a bounds check per copy.
-/// Use the byte ranges for irregular runs and the last run of each row.
-fn copy_runs<const N: usize, const DETILE: bool>(
+/// A row's runs, whatever their lengths.
+fn copy_runs<const DETILE: bool>(
     src: &[u8],
     dst: &mut [u8],
     runs: &[(usize, usize, usize)],
     tiled_row: usize,
     linear_row: usize,
 ) {
-    if N == 0 {
-        for &(tiled, linear, len) in runs {
-            copy_run::<DETILE>(src, dst, tiled_row + tiled, linear_row + linear, len);
-        }
-    } else if DETILE {
-        let tiled = src.as_chunks::<N>().0;
-        let linear = dst[linear_row..][..runs.len() * N].as_chunks_mut::<N>().0;
-        for (out, &(offset, ..)) in linear.iter_mut().zip(runs) {
-            *out = tiled[(tiled_row + offset) / N];
+    for &(tiled, linear, len) in runs {
+        copy_run::<DETILE>(src, dst, tiled_row + tiled, linear_row + linear, len);
+    }
+}
+
+/// A row of equal runs is contiguous in linear memory: it is a slice of
+/// arrays there, and in tiled memory `chunks` gives each array's place from
+/// the row's base (a multiple of `N`).
+fn copy_chunks<const N: usize, const DETILE: bool>(
+    src: &[u8],
+    dst: &mut [u8],
+    chunks: &[u32],
+    tiled_row: usize,
+    linear_row: usize,
+) {
+    if DETILE {
+        let tiled = src[tiled_row..].as_chunks::<N>().0;
+        let linear = dst[linear_row..][..chunks.len() * N].as_chunks_mut::<N>().0;
+        for (out, &at) in linear.iter_mut().zip(chunks) {
+            *out = tiled[at as usize];
         }
     } else {
-        let tiled = dst.as_chunks_mut::<N>().0;
-        let linear = src[linear_row..][..runs.len() * N].as_chunks::<N>().0;
-        for (input, &(offset, ..)) in linear.iter().zip(runs) {
-            tiled[(tiled_row + offset) / N] = *input;
+        let tiled = dst[tiled_row..].as_chunks_mut::<N>().0;
+        let linear = src[linear_row..][..chunks.len() * N].as_chunks::<N>().0;
+        for (input, &at) in linear.iter().zip(chunks) {
+            tiled[at as usize] = *input;
         }
     }
 }

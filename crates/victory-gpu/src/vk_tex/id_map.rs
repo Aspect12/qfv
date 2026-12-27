@@ -1,5 +1,5 @@
-//! vk-l3-desc-shrink: the release hook's id lookup (`Table::by_id`),
-//! direct-indexed by [`TextureId`] instead of hashed.
+//! vk-l3-desc-shrink: the lookup of textures by their engine id
+//! (`Textures::ids`), direct-indexed by [`TextureId`] instead of hashed.
 //!
 //! uProf 1710: `Textures::by_id` ran at IPC 0.36 (a hash, a control-byte
 //! probe and a bucket read per call, all random). Texture ids are dense:
@@ -10,55 +10,84 @@
 //! their textures; only the small chunk-pointer list grows with the
 //! watermark: 8 bytes per [`CHUNK`] ids).
 //!
-//! Same contract as the `FxHashMap` it replaces; callers hold `Table`'s lock.
+//! The map has its own locks, so that a lookup does not wait for the texture
+//! table's: chunks are spread over [`SHARDS`] read-write locks, each held for
+//! one entry only. They are leaves: nothing is dropped or called under them but
+//! a `Weak`. A writer holds `Table`'s lock too, which keeps the two in step.
 
-use std::sync::Weak;
+use std::sync::{RwLock, RwLockReadGuard, RwLockWriteGuard, Weak};
 
 use victory_mem::TextureId;
 
 /// Entries per chunk (1 KiB of `Option<Weak<_>>`).
 const CHUNK: usize = 128;
+/// Locks: chunk `c` is under `c % SHARDS`.
+const SHARDS: usize = 16;
 
 struct Chunk<T> {
     live: usize,
     slots: [Option<Weak<T>>; CHUNK],
 }
 
+type Chunks<T> = Vec<Option<Box<Chunk<T>>>>;
+
+/// A lock on its own cache line.
+#[repr(align(64))]
+struct Shard<T>(RwLock<Chunks<T>>);
+
+impl<T> Shard<T> {
+    #[inline]
+    fn read(&self) -> RwLockReadGuard<'_, Chunks<T>> {
+        self.0.read().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn write(&self) -> RwLockWriteGuard<'_, Chunks<T>> {
+        self.0.write().unwrap_or_else(|e| e.into_inner())
+    }
+}
+
 pub(super) struct IdMap<T> {
-    chunks: Vec<Option<Box<Chunk<T>>>>,
+    shards: [Shard<T>; SHARDS],
 }
 
 impl<T> Default for IdMap<T> {
     fn default() -> Self {
-        IdMap { chunks: Vec::new() }
+        IdMap {
+            shards: std::array::from_fn(|_| Shard(RwLock::new(Vec::new()))),
+        }
     }
 }
 
+/// `id`'s shard, its chunk there and its place in the chunk.
 #[inline]
-fn split(id: TextureId) -> (usize, usize) {
+fn split(id: TextureId) -> (usize, usize, usize) {
     let i = id.0 as usize;
-    (i / CHUNK, i % CHUNK)
+    let c = i / CHUNK;
+    (c % SHARDS, c / SHARDS, i % CHUNK)
 }
 
 impl<T> IdMap<T> {
     #[inline]
-    pub(super) fn get(&self, id: &TextureId) -> Option<&Weak<T>> {
-        let (c, i) = split(*id);
-        self.chunks.get(c)?.as_ref()?.slots[i].as_ref()
+    pub(super) fn get(&self, id: &TextureId) -> Option<Weak<T>> {
+        let (s, c, i) = split(*id);
+        self.shards[s].read().get(c)?.as_ref()?.slots[i].clone()
     }
 
     #[inline]
     pub(super) fn contains_key(&self, id: &TextureId) -> bool {
-        self.get(id).is_some()
+        let (s, c, i) = split(*id);
+        let chunks = self.shards[s].read();
+        matches!(chunks.get(c), Some(Some(chunk)) if chunk.slots[i].is_some())
     }
 
     /// Returns the entry `id` had.
-    pub(super) fn insert(&mut self, id: TextureId, w: Weak<T>) -> Option<Weak<T>> {
-        let (c, i) = split(id);
-        if c >= self.chunks.len() {
-            self.chunks.resize_with(c + 1, || None);
+    pub(super) fn insert(&self, id: TextureId, w: Weak<T>) -> Option<Weak<T>> {
+        let (s, c, i) = split(id);
+        let mut chunks = self.shards[s].write();
+        if c >= chunks.len() {
+            chunks.resize_with(c + 1, || None);
         }
-        let chunk = self.chunks[c].get_or_insert_with(|| {
+        let chunk = chunks[c].get_or_insert_with(|| {
             Box::new(Chunk {
                 live: 0,
                 slots: std::array::from_fn(|_| None),
@@ -71,9 +100,10 @@ impl<T> IdMap<T> {
         old
     }
 
-    pub(super) fn remove(&mut self, id: &TextureId) -> Option<Weak<T>> {
-        let (c, i) = split(*id);
-        let cell = self.chunks.get_mut(c)?;
+    pub(super) fn remove(&self, id: &TextureId) -> Option<Weak<T>> {
+        let (s, c, i) = split(*id);
+        let mut chunks = self.shards[s].write();
+        let cell = chunks.get_mut(c)?;
         let chunk = cell.as_mut()?;
         let old = chunk.slots[i].take()?;
         chunk.live -= 1;
@@ -83,30 +113,41 @@ impl<T> IdMap<T> {
         Some(old)
     }
 
-    /// Every entry, by ascending id.
-    pub(super) fn iter(&self) -> impl Iterator<Item = (TextureId, &Weak<T>)> {
-        self.chunks.iter().enumerate().flat_map(|(c, chunk)| {
-            chunk.iter().flat_map(move |chunk| {
-                chunk.slots.iter().enumerate().filter_map(move |(i, w)| {
-                    w.as_ref().map(|w| (TextureId((c * CHUNK + i) as u32), w))
-                })
-            })
-        })
+    /// Every entry, by ascending id. A shard at a time: an entry put in or
+    /// taken out meanwhile is there or not, as it falls.
+    pub(super) fn entries(&self) -> Vec<(TextureId, Weak<T>)> {
+        let mut out = Vec::new();
+        for (s, shard) in self.shards.iter().enumerate() {
+            for (c, chunk) in shard.read().iter().enumerate() {
+                let Some(chunk) = chunk else { continue };
+                let first = (c * SHARDS + s) * CHUNK;
+                out.extend(chunk.slots.iter().enumerate().filter_map(|(i, w)| {
+                    w.as_ref()
+                        .map(|w| (TextureId((first + i) as u32), w.clone()))
+                }));
+            }
+        }
+        out.sort_unstable_by_key(|(id, _)| id.0);
+        out
     }
 
-    pub(super) fn clear(&mut self) {
-        self.chunks.clear();
+    #[cfg(test)]
+    pub(super) fn clear(&self) {
+        for s in &self.shards {
+            s.write().clear();
+        }
     }
 
     #[cfg(test)]
     fn len(&self) -> usize {
-        self.iter().count()
+        self.entries().len()
     }
 
     /// Chunks allocated now (tests).
     #[cfg(test)]
     fn chunks_live(&self) -> usize {
-        self.chunks.iter().flatten().count()
+        let live = |s: &Shard<T>| s.read().iter().flatten().count();
+        self.shards.iter().map(live).sum()
     }
 }
 
@@ -117,7 +158,7 @@ mod tests {
 
     #[test]
     fn id_map_inserts_gets_removes_and_frees_chunks() {
-        let mut m: IdMap<u32> = IdMap::default();
+        let m: IdMap<u32> = IdMap::default();
         let held: Vec<Arc<u32>> = (0..1000u32).map(Arc::new).collect();
         for (n, a) in held.iter().enumerate() {
             assert!(
@@ -151,7 +192,7 @@ mod tests {
         for n in 601..=1000u32 {
             assert!(m.contains_key(&TextureId(n)));
         }
-        let ids: Vec<u32> = m.iter().map(|(id, _)| id.0).collect();
+        let ids: Vec<u32> = m.entries().iter().map(|(id, _)| id.0).collect();
         assert_eq!(ids, (601..=1000u32).collect::<Vec<_>>());
         m.clear();
         assert_eq!(m.len(), 0);
@@ -163,12 +204,45 @@ mod tests {
     /// `strong_count` / `upgrade`.
     #[test]
     fn id_map_keeps_dead_weaks_until_removed() {
-        let mut m: IdMap<u32> = IdMap::default();
+        let m: IdMap<u32> = IdMap::default();
         let a = Arc::new(1u32);
         m.insert(TextureId(3), Arc::downgrade(&a));
         drop(a);
         assert!(m.get(&TextureId(3)).is_some_and(|w| w.strong_count() == 0));
         assert!(m.remove(&TextureId(3)).is_some());
         assert_eq!(m.chunks_live(), 0);
+    }
+
+    /// Lookups beside a writer find every entry that stays, and never another
+    /// id's.
+    #[test]
+    fn id_map_is_read_while_it_is_written() {
+        let m: IdMap<u32> = IdMap::default();
+        let held: Vec<Arc<u32>> = (0..4096u32).map(Arc::new).collect();
+        let put = |n: u32| m.insert(TextureId(n), Arc::downgrade(&held[n as usize]));
+        (0..4096).step_by(2).for_each(|n| drop(put(n)));
+        let stop = std::sync::atomic::AtomicBool::new(false);
+        std::thread::scope(|s| {
+            for t in 0..3u32 {
+                let (m, stop) = (&m, &stop);
+                s.spawn(move || {
+                    let mut n = t;
+                    while !stop.load(std::sync::atomic::Ordering::Relaxed) {
+                        n = (n * 5 + 1) % 4096;
+                        let found = m.get(&TextureId(n)).and_then(|w| w.upgrade());
+                        assert!(found.is_some() || n % 2 == 1, "{n}");
+                        assert!(found.is_none_or(|a| *a == n));
+                    }
+                });
+            }
+            for _ in 0..20 {
+                (1..4096).step_by(2).for_each(|n| drop(put(n)));
+                (1..4096)
+                    .step_by(2)
+                    .for_each(|n| drop(m.remove(&TextureId(n))));
+            }
+            stop.store(true, std::sync::atomic::Ordering::Relaxed);
+        });
+        assert_eq!(m.len(), 2048);
     }
 }

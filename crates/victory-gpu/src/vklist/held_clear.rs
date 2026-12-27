@@ -125,10 +125,15 @@ impl Side {
     }
 
     /// Records the held clear, if there is one.
+    #[inline]
     pub(super) fn flush_held_clear(&mut self) {
-        let Some(h) = self.held_clear.take() else {
-            return;
-        };
+        if let Some(h) = self.held_clear.take() {
+            self.flush_held(h);
+        }
+    }
+
+    #[cold]
+    fn flush_held(&mut self, h: HeldClear) {
         RECORDED.fetch_add(1, Relaxed);
         self.record_held_clear(h.record, h.flags, h.depth, h.stencil);
     }
