@@ -92,6 +92,7 @@ Common switches:
 |----------|--------|
 | `VICTORY_LOG=<target>=debug,...` | Debug and trace output (e.g. `VICTORY_LOG=victory_loader=trace,info`) |
 | `VICTORY_VK_HW_RT=0\|1` | Toggle hardware ray tracing (enabled by default on supported GPUs) |
+| `VICTORY_FRAME_LOG=1` | Say what each long frame was made of, every five seconds (diagnostics builds: on by default, `0` turns it off). `VICTORY_FRAME_LOG_SPARSE=0` asks the system for the process's times and memory at every frame, not only at a long one and four times a second |
 | `VICTORY_STACKS=20,60` | Dump every thread's stack at those seconds |
 | `VICTORY_WATCH=<rva>,...` | Log a `u32` at an RVA whenever it changes |
 | `VICTORY_KEYS=30:Enter,35:X` | Press keys at those seconds, focused or not |
@@ -107,6 +108,9 @@ Common switches:
 | `VICTORY_WAVE_IDLE_LOOPS=0` | Let a console wave without a live lane into loops that only scalars end, where a wave64 program is run as two host waves |
 | `VICTORY_VK_DRIVER_CACHE_RESET=0` | Keep an NVIDIA pipeline cache of 3.8 GB or more at startup (removed by default: past 4 GiB the driver finds no new pipeline in it) |
 | `VICTORY_VK_CLASS_C_GPU_DETILE=0` | Read tiled textures in the title's card memory (class C) back over PCIe and untile them on the CPU, as up to v0.4.1, not in a compute shader on the card. Much slower where CPU reads of card memory are slow (30–100 MB/s on some systems) |
+| `VICTORY_VK_TEX_LAYOUT_MEMO=0` | Work a texture description's size and layouts out each time the game asks, not once |
+| `VICTORY_VK_MIPS_ASYNC_RETIRE=0` | Give back what a released streamed texture held on the game's thread, not on `vk-mips-retire` |
+| `VICTORY_VK_MIPS_BATCH_VIEWS=0` | Make the image views of a streamed texture as the game writes each one, not ahead with the image, and write a view again that already stands. The 10 s line counts both (`views_warmed=`, `views_stood=`) |
 | `VICTORY_VK_LOD_FADE=0` | Draw objects whole while the title fades them between levels of detail |
 | `VICTORY_VK_WEAK_UNION=0` | Back a page that several textures share in the sparse pool too |
 | `VICTORY_VK_SPARSE_IDLE_PCT=<percent>` | From this fill of the card's budget (80), pages idle for 600 frames (`VICTORY_VK_RECLAIM_EARLY_FRAMES`) leave the sparse pool before it grows; `0`: only from 90 % |
@@ -121,6 +125,7 @@ Common switches:
 | `VICTORY_VK_SPARSE_SPLIT_WAIT=1` | Send a long flush of sparse binds in two: first the pages that nothing reads any more, then the others (off: remaps took longer) |
 | `VICTORY_VK_DESC_CEILING=0` | Let a thread below the title's job threads keep its priority while it holds a lock that the descriptor sync takes |
 | `VICTORY_VK_SYNC_CALLER_CEILING=0` | Leave the submitting thread at its own priority during the descriptor sync |
+| `VICTORY_VK_REV_SHARD_PI=0` | Do not raise a thread that holds a lock of the descriptors' reverse map while the descriptor sync waits for it. `vk rev shard` counts the raises |
 | `VICTORY_VK_SYNC_PIECE_KB=n` | The descriptor sync shares its work between threads by `n` KB of records (4 to 64, 8 by default; `64` or `0`: by whole 64 KB pages, as before) |
 | `VICTORY_VK_SYNC_PULL=0` | A thread of the descriptor sync claims four pieces at once, not each when it begins it |
 | `VICTORY_VK_SYNC_TAIL_SPIN_US=n` | How long the submitting thread looks for the background sync's last piece before it sleeps (30 by default, `0`: not at all) |
@@ -130,7 +135,9 @@ Common switches:
 | `VICTORY_VK_REC_TALLY=0` | One set of the recorder's barrier and pass counters for all recording threads |
 | `VICTORY_VK_REC_LEAN=0` | The recorder looks at every part of a pipeline and at the whole push block at each draw and dispatch, and binds all vertex buffers again when one changed |
 | `VICTORY_VK_STAGE_PLAN=0` | Each bind of a shader stage reads the pipeline, its shader and the shader's facts, not a list of the stage's root words and views that all shaders with the same one share |
-| `VICTORY_VK_DYNAMIC_PSO=0` | Bake every state into each pipeline. Else pipelines that differ only in culling, winding, depth bias, depth and stencil tests or strip cut share one, and the recorder sets those states. `vk dynamic pso (600 frames)` counts binds (`binds=`), binds saved (`shared=`) and commands that set state (`sets=`). Each setting has a warm of its own |
+| `VICTORY_VK_DYNAMIC_PSO=1` | Pipelines that differ only in culling, winding, depth bias, depth and stencil tests or strip cut share one, and the recorder sets those states (off: a dense drive has next to nothing to share, and each bind costs more). `vk dynamic pso (600 frames)` counts binds (`binds=`), binds saved (`shared=`) and commands that set state (`sets=`). Each setting has a warm of its own |
+| `VICTORY_VK_BARRIER_LIST_FAST=0` | Open and close a command list that holds only barriers like any other, with a new recorder and a look for everything else a list can hold |
+| `VICTORY_DESC_RING_NATIVE=0` | Let the game's own code fill its graphics descriptor tables, behind a hook that notes the pages. Else QFV does both in one walk (build 1.0.2.1 only). `verify` runs the game's code beside it and compares every table and view: `mismatched=` and `mismatched_views=` must stay 0 |
 | `VICTORY_VK_TIC_SPIN=0` | A recording thread that finds the lock of the texture header flush held sleeps at once, not after looking again for up to 20 µs |
 | `VICTORY_SHARED_TABLE_WAIT=0` | A thread that waits for another to fill a descriptor table they share yields, then sleeps 100 µs at a time. Else it sleeps until it is woken |
 | `VICTORY_VK_RING_KICK_ECL=0` | The ring's write watch is asked for a flush once its descriptor sync is done, not when it begins |
@@ -152,6 +159,7 @@ Common switches:
 | `VICTORY_VK_PREARM_DSTORAGE=0` | Set the write guards of streamed pages only when a release backs them, not on the DirectStorage worker that filled them. The `dstorage: last` line counts them (`ds_prearm=[...]`: `os` system calls, `skipped` views guarded already, `unbacked_faults` pages the game wrote before the card had them, `cooled` pages left out for that) |
 | `VICTORY_VK_PREARM_NEW_VIEW=0` | Do not guard a new view of such a page when it is mapped |
 | `VICTORY_MEM_PROTECT_CEILING=0` | Do not raise the threads that hold the memory engine's and the page table's locks (`VICTORY_LOCK_CEILING=0` turns off this and every other such raise) |
+| `VICTORY_MEM_GUARD_SLAB=0` | Keep the entries of the write guards' table in the hash map itself, which moves them all as it grows, not in chunks that stay where they are |
 | `VICTORY_VK_STAGE_CARVE=0` | A staging piece of its own for each run of bytes a release uploads |
 | `VICTORY_VK_STAGING_SPARE=0` | Make a staging slab only when an upload finds the others full |
 | `VICTORY_VK_STAGING_SPARE_ASIDE=0` | Make the spare staging slab on the submit watcher, from half a slab free, and not while the PC is short of memory |
@@ -160,6 +168,7 @@ Common switches:
 | `VICTORY_MEM_TAKE_DENSE=0` | Look a named page's backing up by the page, not by its address |
 | `VICTORY_VK_STAMP_AFTER_SUBMIT=0` | Note what each batch reads right after it is handed out, not once the whole group is |
 | `VICTORY_VK_STAMP_MANY=0` | Note it a range at a time, not in one pass |
+| `VICTORY_VK_STAMP_LAST=0` | Note what a list split over several batches reads with each of them, not only with the last one on its queue |
 | `VICTORY_VK_FILL_BESIDE=0` | Copy a release's new pages before its other bytes are hashed and copied, not meanwhile |
 | `VICTORY_VK_RING_OVERLAP=1` | Begin a release's memory work while the descriptor ring's write watch is still asked, and send the ring's copy from between two steps of it (off: the copy went out later, and the card waited for it more often) |
 | `VICTORY_VK_SCRATCH_AHEAD=0` | Reset the submitter's command pools as they are taken, not ahead on the `vk-scratch` thread |
