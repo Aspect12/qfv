@@ -3492,8 +3492,7 @@ fn build_graphics_monolithic(
         .attachments(&attachments);
 
     let viewport = vk::PipelineViewportStateCreateInfo::default();
-    let legal = mesh && sh.dynamic;
-    let states = dynamic_states(strides && !legal, fixed::states(j.dynamic, legal));
+    let states = dynamic_states(strides && !mesh, fixed::states(j.dynamic, mesh));
     let dynamic = vk::PipelineDynamicStateCreateInfo::default().dynamic_states(&states);
     let mut rendering = rendering_info(&formats);
     let mut vi_rob = robustness(false);
@@ -3857,7 +3856,7 @@ fn pre_lib(
     let mut rendering = shader_rendering_info(how);
     // The shader libraries' dynamic states: never the vertex stride
     // (vertex input interface state, [`PreLib`]).
-    let mesh = sh.dynamic && programs.iter().any(|p| p.0 == Stage::Mesh);
+    let mesh = programs.iter().any(|p| p.0 == Stage::Mesh);
     let states = fixed::states(k.dynamic, mesh);
     let dynamic = vk::PipelineDynamicStateCreateInfo::default().dynamic_states(&states);
     let mut lib = vk::GraphicsPipelineLibraryCreateInfoEXT::default()

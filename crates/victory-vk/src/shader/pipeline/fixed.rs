@@ -1,6 +1,10 @@
-//! `VICTORY_VK_DYNAMIC_PSO` (default on; `=0`: every state is baked, as
-//! before): D3D12 pipelines that differ only in culling, winding, depth bias,
-//! depth test, stencil or strip cut share one `VkPipeline`.
+//! `VICTORY_VK_DYNAMIC_PSO` (default off: every state is baked; `=1` on):
+//! D3D12 pipelines that differ only in culling, winding, depth bias, depth
+//! test, stencil or strip cut share one `VkPipeline`.
+//!
+//! Off because a dense drive has next to nothing to share (runs 2952 and
+//! 2953): 0.18 to 0.23 % of the pipelines set, some 5 binds a frame, for some
+//! 600 more `vkCmdSet*` a frame and 100 ns more a bind.
 //!
 //! A bind of another pipeline is a flat ~650 ns in NVIDIA's driver, whatever
 //! the two differ in. Vulkan 1.3 has these states dynamic with no feature or
@@ -35,7 +39,7 @@ pub fn on() -> bool {
 
 /// What the switch's value `v` says (the warm stamp asks too).
 pub fn switch_on(v: Option<&str>) -> bool {
-    v.is_none_or(|v| v.trim() != "0")
+    v.is_some_and(|v| v.trim() == "1")
 }
 
 /// The states a pipeline of a [`split`] key has dynamic besides
@@ -56,14 +60,13 @@ const MORE: [vk::DynamicState; 12] = [
 ];
 
 /// The dynamic states of a pipeline or a shader library: `dynamic` as
-/// [`split`] said of its key, `mesh` whether it has a mesh program and the
-/// switch is on.
+/// [`split`] said of its key, `mesh` whether it has a mesh program.
 ///
 /// A mesh pipeline may not have the input assembly's
 /// (VUID-VkGraphicsPipelineCreateInfo-pDynamicStates-07065 and -07066). With
 /// them NVIDIA's driver (595.99) loses the depth bias of a baked mesh pipeline
-/// that is bound after one without a bias. With the switch off they are given
-/// as they ever were.
+/// that is bound after one without a bias. So they are left out whatever the
+/// switch says.
 pub(super) fn states(dynamic: bool, mesh: bool) -> Vec<vk::DynamicState> {
     let mut v = DYNAMIC_STATES.to_vec();
     if dynamic {
@@ -375,9 +378,24 @@ mod tests {
     }
 
     #[test]
-    fn vk_cpu_the_switch_is_on_unless_turned_off() {
-        assert!(switch_on(None) && switch_on(Some("1")) && switch_on(Some("")));
-        assert!(!switch_on(Some("0")) && !switch_on(Some(" 0 ")));
+    fn vk_cpu_the_switch_is_off_unless_turned_on() {
+        assert!(switch_on(Some("1")) && switch_on(Some(" 1 ")));
+        assert!(!switch_on(None) && !switch_on(Some("0")) && !switch_on(Some("")));
+    }
+
+    #[test]
+    fn vk_cpu_a_mesh_pipeline_never_declares_the_input_assemblys_states() {
+        let assembly = [
+            vk::DynamicState::PRIMITIVE_TOPOLOGY,
+            vk::DynamicState::PRIMITIVE_RESTART_ENABLE,
+        ];
+        for dynamic in [false, true] {
+            let (mesh, vertex) = (states(dynamic, true), states(dynamic, false));
+            assert!(assembly.iter().all(|s| !mesh.contains(s)));
+            assert!(assembly.iter().all(|s| vertex.contains(s)));
+            assert_eq!(mesh.len() + assembly.len(), vertex.len());
+            assert_eq!(mesh.contains(&vk::DynamicState::CULL_MODE), dynamic);
+        }
     }
 
     #[test]

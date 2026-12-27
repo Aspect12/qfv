@@ -230,7 +230,9 @@ pub fn effective_switches(
     ) {
         parts.push("guard-simplify=0".into());
     }
-    // `VICTORY_VK_DYNAMIC_PSO` (on by default) makes other pipelines: the same.
+    // `VICTORY_VK_DYNAMIC_PSO` makes other pipelines. Off is the default, and
+    // is still what is stamped: warms from when on was the default have no part
+    // for it, and must not pass for one of baked pipelines.
     if !victory_vk::shader::pipeline::dynamic_pso_on(get("VICTORY_VK_DYNAMIC_PSO").as_deref()) {
         parts.push("dynamic-pso=0".into());
     }
@@ -642,7 +644,7 @@ mod tests {
         assert_eq!(a, b);
         assert_eq!(
             a,
-            "loop-limit=1048576 group-sync=2 shader-opt=63 opt=0 w19c-opt=3 early-depth=3 hw-rt=1 rq-miss-guard=1 w30=1 w33=1 af=0 backend=vk"
+            "loop-limit=1048576 group-sync=2 shader-opt=63 opt=0 w19c-opt=3 early-depth=3 hw-rt=1 rq-miss-guard=1 w30=1 w33=1 af=0 backend=vk dynamic-pso=0"
         );
         // Those switches only reach the settings by value, never raw.
         let keyed = victory_shader::emit::translation_switches();
@@ -667,13 +669,13 @@ mod tests {
         assert_ne!(effective_switches(bare, 1, true, 0, "other", &none), a);
         let wave = |n: &str| (n == "VICTORY_HOST_WAVE").then(|| "32".to_owned());
         assert_ne!(effective_switches(bare, 1, true, 0, "vk", &wave), a);
-        // Dynamic state is on by default: only its off value is another stamp.
+        // Dynamic state is off by default, and off is what is stamped.
         let pso = |v: &'static str| {
             let get = move |n: &str| (n == "VICTORY_VK_DYNAMIC_PSO").then(|| v.to_owned());
             effective_switches(bare, 1, true, 0, "vk", &get)
         };
-        assert_eq!(pso("1"), a);
-        assert_eq!(pso("0"), format!("{a} dynamic-pso=0"));
+        assert_eq!(pso("0"), a);
+        assert_eq!(format!("{} dynamic-pso=0", pso("1")), a);
         // The anisotropy as its reader takes it.
         assert_eq!(force_af(None), 0);
         assert_eq!(force_af(Some("1")), 0);
