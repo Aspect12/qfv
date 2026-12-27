@@ -56,6 +56,7 @@ mod tally;
 mod test_shaders;
 pub mod twin_copy;
 pub mod w22a;
+mod value_order;
 pub mod w35;
 
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
@@ -7200,8 +7201,8 @@ impl Recorder {
     }
 
     /// T2.6b: records the value writes [`Self::write_value_buf`] queued, in
-    /// title order: one `ALL_COMMANDS` pre-barrier (merged into whatever
-    /// barrier is pending: the title's, when called from [`Self::barrier`]),
+    /// title order: one `ALL_COMMANDS` pre-barrier (what is pending, as the
+    /// title's when called from [`Self::barrier`], goes behind: [`value_order`]),
     /// the `vkCmdUpdateBuffer`s (a transfer-to-transfer barrier between two
     /// that overlap, so stores to one address stay in order), and the same
     /// post-barrier as the undeferred path, left pending. Ends an open pass.
@@ -7250,6 +7251,12 @@ impl Recorder {
             // SAFETY: `cb` is recording outside a render pass; `buffer` is
             // valid (resolved this recording), `offset` and `len` are
             // multiples of 4 (`write_value_buf` checked), `len <= 65536`.
+        // What was asked for so far goes behind the writes (`value_order`).
+        let held = value_order::on().then(|| {
+            self.flush_clears();
+            let src = std::mem::take(&mut self.pending_src);
+            (self.pending_barrier.take(), src)
+        });
             unsafe {
                 self.dev
                     .cmd_update_buffer(self.cb, buffer, offset, &bytes[..len]);
@@ -7295,6 +7302,10 @@ impl Recorder {
         self.part_dirty = true;
         use vk::AccessFlags2 as A;
         use vk::PipelineStageFlags2 as S;
+        if let Some((Some(dep), src)) = held {
+            self.merge_pending(dep);
+            self.pending_src |= src;
+        }
         self.queue_barrier(
             S::ALL_COMMANDS,
             A::MEMORY_WRITE,
@@ -7773,6 +7784,8 @@ mod tests {
         let kept = rs.kept_resets.load(Ordering::Relaxed);
         for _ in 0..4 {
             let mut r = w.recorder(dev);
+    mod value_order_tests;
+    mod value_write_bench;
             r.set_pipeline(&cs);
             r.set_root_view(Bind::Compute, Stage::Compute, 0, cnt.address);
             r.dispatch(1, 1, 1);
@@ -8776,18 +8789,20 @@ mod tests {
         let rec = r.finish().unwrap();
         assert_eq!(rec.segments.len(), 1);
         assert_eq!(rec.segments[0].writes, writes.to_vec());
-        assert!(rec.named.contains(&victory_mem::Range::new(0x5000, 0x100)));
-        assert!(
-            rec.named.contains(&victory_mem::Range::new(0x9000, 0x40)),
-            "a written range is named too (S3)"
-        );
+        // (`finish` rounds names to whole pages.)
+        let named = |start: u64, len: u64| {
+            let mut all = rec.named.iter();
+            all.any(|r| r.start <= start && start + len <= r.end)
+        };
+        assert!(named(0x5000, 0x100));
+        assert!(named(0x9000, 0x40), "a written range is named too (S3)");
         assert!(
             rec.gpu_writes
                 .contains(&victory_mem::Range::new(0x9000, 0x40))
         );
         // The recorder adds each value write's own range (written and named).
         assert!(rec.gpu_writes.contains(&victory_mem::Range::new(0x9010, 4)));
-        assert!(rec.named.contains(&victory_mem::Range::new(0x9010, 4)));
+        assert!(named(0x9010, 4));
         w.run(dev, rec);
         let x = w.back.words()[(at / 4) as usize..(at / 4) as usize + 8].to_vec();
         assert_eq!(
