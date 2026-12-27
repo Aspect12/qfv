@@ -341,7 +341,8 @@ impl Side {
         count(C::Indirects, 1);
         match kind {
             Indirect::Dispatch | Indirect::DispatchSingle => {
-                super::super::count(super::super::C::Dispatches, 1);
+                // (With the recording's own: a shared add a call.)
+                self.pend.dispatches += 1;
                 self.dispatch_as(|rec| call.record(rec, false, None));
             }
             _ => self.draw(Draw::Indirect(call)),

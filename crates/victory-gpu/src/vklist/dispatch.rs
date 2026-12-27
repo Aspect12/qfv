@@ -116,6 +116,11 @@ impl Side {
         if p.kept != 0 {
             count(C::StageKept, p.kept);
         }
+        for (&c, n) in ARG_C.iter().zip(self.arg_counts.take()) {
+            if n != 0 {
+                count(c, u64::from(n));
+            }
+        }
         for (c, &n) in QUAD_C.iter().zip(&p.quads) {
             if n != 0 {
                 count(*c, n);
@@ -150,6 +155,7 @@ impl Side {
             heaps_gen,
             memo,
             pend,
+            arg_counts,
             opt,
             w28a,
             cmp_pipes,
@@ -309,6 +315,7 @@ impl Side {
                 opt,
                 w28a,
                 planned: Default::default(),
+                counts: &*arg_counts,
             };
             if let Err(why) = args.bind_stage(snap, rec, Stage::Compute, shader, root) {
                 skip_shaders(why, "dispatch", &[shader.hash.as_str()]);
@@ -324,13 +331,16 @@ impl Side {
             };
         }
         split_marks.mark(3);
-        keep_call(
-            rec,
-            "dispatch",
-            std::slice::from_ref(shader),
-            &roots[1],
-            heaps,
-        );
+        // (`tagged` is on wherever breadcrumbs are.)
+        if *tagged {
+            keep_call(
+                rec,
+                "dispatch",
+                std::slice::from_ref(shader),
+                &roots[1],
+                heaps,
+            );
+        }
         rec.set_pipeline(&pipe);
         // `VICTORY_VK_FENCE_PROGRAMS` (diagnostic, main 12-12): a full
         // barrier before and after each dispatch of these programs.

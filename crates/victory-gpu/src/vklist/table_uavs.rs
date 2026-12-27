@@ -117,7 +117,12 @@ pub(super) fn claim_table_uavs_opt(
                 complete = false;
                 return;
             };
-            let Some(v) = crate::descriptor::view(table + u64::from(offset) * 4) else {
+            let at = table + u64::from(offset) * 4;
+            if placed(at) == Some(PlacedKind::Texture) {
+                // No buffer to claim.
+                return;
+            }
+            let Some(v) = crate::descriptor::view(at) else {
                 complete = false;
                 return;
             };
@@ -205,6 +210,34 @@ pub(super) fn table_uav_writes(stores: Option<bool>, skip: bool) -> bool {
     !skip || stores != Some(false)
 }
 
+/// What the view of placed memory at a table entry is of.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum PlacedKind {
+    Buffer,
+    Texture,
+}
+
+/// Whether the record at `handle` names placed memory, and of which kind: its
+/// kind bits say it. (Nearly every view of the title's is placed. Each walk of a
+/// call's table UAVs built the whole view, 120 bytes from the table of shapes, to
+/// find that it was of the other kind.)
+#[inline]
+pub(super) fn placed(handle: u64) -> Option<PlacedKind> {
+    use crate::descriptor::{RecordKind, VIEW_TAG, is_placed_texture, record_kind, record_words};
+    if handle == 0 {
+        return None;
+    }
+    let words = record_words(handle);
+    if words[0] != VIEW_TAG || record_kind(words) != RecordKind::Placed {
+        return None;
+    }
+    Some(if is_placed_texture(words) {
+        PlacedKind::Texture
+    } else {
+        PlacedKind::Buffer
+    })
+}
+
 /// The view a table UAV at (root slot, table dword) names, if it is an
 /// unordered-access view of a texture (what the twin, alias and texback
 /// walks look at).
@@ -216,7 +249,11 @@ pub(super) fn table_uav_texture(
     let Some(Root::Table(table)) = roots.get(usize::from(slot)) else {
         return None;
     };
-    let v = crate::descriptor::view(table + u64::from(offset) * 4)?;
+    let at = table + u64::from(offset) * 4;
+    if placed(at) == Some(PlacedKind::Buffer) {
+        return None;
+    }
+    let v = crate::descriptor::view(at)?;
     if !matches!(
         v,
         crate::descriptor::View::Unordered(..) | crate::descriptor::View::Placed(true, ..)

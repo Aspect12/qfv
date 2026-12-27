@@ -134,6 +134,8 @@ pub(crate) struct Side {
     /// five render workers): two shared adds a draw bounced their lines
     /// between the render workers.
     pub(super) pend: Pending,
+    /// With `pend`: what the binds found missing ([`ArgCounts`]).
+    pub(super) arg_counts: ArgCounts,
     /// Draws and dispatches since the last timed one ([`rec_time_every`]).
     pub(super) time_tick: u32,
     /// Wave 12B: [`record_opt_on`] for this recording (read at its begin).
@@ -291,6 +293,7 @@ pub(crate) fn new_side(pipeline: This, kind: u32) -> Option<Side> {
         res_viewport: (0, 0),
         res_draws: 0,
         pend: Pending::default(),
+        arg_counts: Default::default(),
         time_tick: 0,
         opt: false,
         gfx_pipes: PipeCache::new(),

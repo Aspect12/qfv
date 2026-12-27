@@ -121,6 +121,7 @@ impl Side {
             memo,
             last_used,
             pend,
+            arg_counts,
             opt,
             w28a,
             gfx_pipes,
@@ -423,6 +424,7 @@ impl Side {
                 opt,
                 w28a,
                 planned: Default::default(),
+                counts: &*arg_counts,
             };
             // Wave 12B: each stage's shader, found when the pipeline changes.
             let stages = vk.stages();
@@ -614,7 +616,10 @@ impl Side {
             alias_use(alias, rec, p, crate::vk_alias_own::kind::TARGET);
         }
         if !same_bind {
-            keep_call(rec, "draw", shaders, &roots[0], heaps);
+            // (`tagged` is on wherever breadcrumbs are.)
+            if *tagged {
+                keep_call(rec, "draw", shaders, &roots[0], heaps);
+            }
             // T2.7: as at a dispatch, after a complete claim only.
             let uavs = if memo.keeps_uavs(partial) {
                 memo.uavs()

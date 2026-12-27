@@ -62,6 +62,32 @@ pub(super) struct Args<'a> {
     pub(super) w28a: bool,
     /// Binds that took a stage's plan ([`W28A_PLAN_BINDS`]).
     pub(super) planned: std::cell::Cell<u64>,
+    /// The recording's [`Side::arg_counts`].
+    pub(super) counts: &'a ArgCounts,
+}
+
+/// What the binds of a recording found not as the title should have set it, by
+/// place in [`ARG_C`]: added to the shared counters once a recording
+/// ([`Side::flush_counts`]). (Each was a shared add a stage or view, from every
+/// recording thread.)
+pub(super) type ArgCounts = std::cell::Cell<[u32; ARG_C.len()]>;
+
+pub(super) const ARG_C: [C; 6] = [
+    C::UnsetArgs,
+    C::OutsideHeaps,
+    C::NoAddress,
+    C::UnknownHost,
+    C::UnsetViews,
+    C::ViewMisses,
+];
+const UNSET_VIEWS: usize = 4;
+const VIEW_MISSES: usize = 5;
+
+/// Adds `n` to place `at` of `counts`.
+fn add_arg(counts: &ArgCounts, at: usize, n: u32) {
+    let mut c = counts.get();
+    c[at] = c[at].saturating_add(n);
+    counts.set(c);
 }
 
 impl Args<'_> {
@@ -194,16 +220,10 @@ impl Args<'_> {
             Self::buffer_address,
             memory.map(|m| m.base),
         )?;
-        // Each `count` is an atomic add on counters every recording thread
-        // shares: the usual all-zero stage touches none of them.
-        for (which, n) in [
-            (C::UnsetArgs, words.unset),
-            (C::OutsideHeaps, words.outside),
-            (C::NoAddress, words.no_address),
-            (C::UnknownHost, words.unknown),
-        ] {
-            if n != 0 {
-                count(which, u64::from(n));
+        let found = [words.unset, words.outside, words.no_address, words.unknown];
+        if found != [0; 4] {
+            for (at, n) in found.into_iter().enumerate() {
+                add_arg(self.counts, at, n);
             }
         }
         // (Unset arguments follow from the roots: not a miss.)
@@ -394,12 +414,12 @@ impl Args<'_> {
             _ => rec.set_root_view_range(self.bind, stage, index, 0, 0),
         };
         let Some(&Root::View(address)) = self.roots.get(usize::from(slot)) else {
-            count(C::UnsetViews, 1);
+            add_arg(self.counts, UNSET_VIEWS, 1);
             null(rec);
             return;
         };
         let Ok(r) = homes::resolve(self.b, snap, address, None) else {
-            count(C::ViewMisses, 1);
+            add_arg(self.counts, VIEW_MISSES, 1);
             self.missed.set(true);
             null(rec);
             return;
@@ -519,8 +539,14 @@ impl Args<'_> {
                     }
                     add_batched(&N[1], &KNOWN, 64);
                 } else {
-                    let n = N[0].fetch_add(1, Relaxed) + 1;
-                    if n.is_power_of_two() {
+                    // The first 64 one by one, for their lines.
+                    std::thread_local! {
+                        static UNKNOWN: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+                    }
+                    let every = if N[0].load(Relaxed) < 64 { 1 } else { 64 };
+                    if let Some((before, n)) = add_batched(&N[0], &UNKNOWN, every)
+                        && (before == 0 || before.ilog2() != n.ilog2())
+                    {
                         tracing::info!(
                             count = n,
                             known = N[1].load(Relaxed),
