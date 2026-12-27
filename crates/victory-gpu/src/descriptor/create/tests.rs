@@ -92,3 +92,47 @@ fn new_shapes_have_one_number_on_every_thread() {
     let distinct: std::collections::BTreeSet<_> = all[0].values().collect();
     assert_eq!(distinct.len(), 3000);
 }
+
+/// The table builder's own view, made by its length, is the one that the
+/// device's method makes of its descriptions, whatever they leave unwritten.
+#[cfg(windows)]
+#[test]
+fn a_fixed_view_is_the_one_of_its_descriptions() {
+    let srv = FixedSrv::new(0x4d);
+    let slots = [[0x5555_5555u32; 8]; 2];
+    let at = |i: usize| slots[i].as_ptr() as u64;
+    let mut r = Rand(0x5EED_F1ED);
+    let mut direct = 0;
+    for i in 0..20_000u64 {
+        let size = r.of(&[0u16, 1, 2, 3, 16, 100, 128, 128, 4097, 0xfff0, 0xffff]);
+        // (From 1 TiB on, a view is an entry of the view table.)
+        let high = r.of(&[0u64, 0x12 << 32, 0xff << 32, 0x100 << 32]);
+        let address = high | (i % 64) << 8;
+        let (mut resource, mut view) = srv.describe(address, size);
+        let junk = r.of(&[0, 0xdead_beef]);
+        (resource[1], resource[13], view[3], view[9]) = (junk, junk, junk, junk);
+        create_placed_srv(std::ptr::null(), &resource, &view, at(0));
+        // SAFETY: a slot of our own.
+        let made = unsafe { srv.make(at(1), address, size) };
+        assert_eq!(
+            record_words(at(1)),
+            record_words(at(0)),
+            "{size} at {address:#x}"
+        );
+        if let Some(words) = made {
+            assert_eq!(words, record_words(at(1)));
+            direct += 1;
+        }
+        // The rest of a descriptor stays as it was.
+        // SAFETY: as above.
+        let slot = unsafe { (at(1) as *const [u32; 8]).read_volatile() };
+        assert_eq!(slot[3..], [0x5555_5555; 5]);
+    }
+    assert!(direct > 10_000, "{direct}");
+    assert!(FixedSrv::stands_for(
+        create_placed_srv as *const () as usize
+    ));
+    assert!(!FixedSrv::stands_for(
+        create_placed_uav as *const () as usize
+    ));
+}

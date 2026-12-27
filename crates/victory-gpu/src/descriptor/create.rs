@@ -3,6 +3,10 @@
 use super::*;
 
 mod buffers;
+#[cfg(windows)]
+mod fixed;
+#[cfg(windows)]
+pub(crate) use fixed::FixedSrv;
 
 /// A description of `N` words, if the title passes one.
 pub(super) fn words<const N: usize>(desc: *const [u32; N]) -> Option<[u32; N]> {

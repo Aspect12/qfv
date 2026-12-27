@@ -72,6 +72,10 @@
 //!   the descriptor feed (`VICTORY_VK_DESC_FEED*`) is off. Only after a VERIFY
 //!   run shows `missed_changed=0`.
 //!
+//! **Builder 1 is ours** ([`native`], `VICTORY_DESC_RING_NATIVE`, on unless
+//! `=0`): with its hook in, one walk of the record fills the table, uploads its
+//! constants and marks the pages, and the title's own code does not run.
+//!
 //! **The VRAM copy is not touched.** The ring's write watch is one kernel
 //! bitmap shared by two consumers through `vram_home::RingDirtyHub`: the
 //! descriptor sync (`query_vk_ring_desc_dirty`) and the ring's VRAM shadow
@@ -87,6 +91,8 @@ use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering::*};
 
 use crate::sharded::Sharded;
+
+mod native;
 
 const VERIFY: &str = "VICTORY_VK_DESC_RING_HOOK_VERIFY";
 const NO_WW: &str = "VICTORY_VK_DESC_RING_NO_WW";
@@ -282,6 +288,10 @@ pub fn install(
         }
     }
     INSTALLED.store(done, Release);
+    if ORIGINAL[0].load(Acquire) != 0 {
+        // SAFETY: the caller's image, mapped for the process's life.
+        unsafe { native::install(base, size) };
+    }
     tracing::info!(
         verify = verify_on(),
         no_ww = flag_on(NO_WW),
@@ -312,10 +322,17 @@ pub fn install(
 /// A builder's signature (Win64).
 type Build = unsafe extern "system" fn(usize, *const u8, usize);
 
-/// Builder 1 as hooked: pre-mark its pages before the original runs (so a
-/// builder stalled inside a fresh-block `Sleep(1)` never leaves write-watch
-/// visible stores unmarked across a take), then post-mark after it returns.
+/// Builder 1 as hooked: ours ([`native`]), or, with that off, the original
+/// between two marks: its pages before it runs (so a builder stalled inside a
+/// fresh-block `Sleep(1)` never leaves write-watch visible stores unmarked across
+/// a take), and again after it returns.
 unsafe extern "system" fn builder1_hook(ctx: usize, record: *const u8, table: usize) {
+    if let Some((title, mode)) = native::now() {
+        // SAFETY: the title's arguments to its builder, whose hook is in; it
+        // uses AVX itself, and `native::install` asked for it.
+        unsafe { builder1_native(title, mode, ctx, record, table) };
+        return;
+    }
     // SAFETY: the detour stored the original before the hook could be
     // reached; it has this signature. The record is what it reads.
     unsafe {
@@ -323,6 +340,36 @@ unsafe extern "system" fn builder1_hook(ctx: usize, record: *const u8, table: us
         let original = std::mem::transmute::<usize, Build>(ORIGINAL[0].load(Acquire));
         original(ctx, record, table);
         post_build(0, record, table, span);
+    }
+}
+
+/// Builder 1, ours.
+///
+/// # Safety
+/// The title's arguments to its builder.
+#[inline]
+#[target_feature(enable = "avx")]
+unsafe fn builder1_native(
+    title: &native::Title,
+    mode: native::Mode,
+    ctx: usize,
+    record: *const u8,
+    table: usize,
+) {
+    // SAFETY: the caller's.
+    unsafe {
+        // (The comparison with the kernel needs the mark before the stores too.)
+        let span = verify_on().then(|| pre_build(record, table));
+        let built = if mode == native::Mode::Verify {
+            title.build_verified(native::original(), ctx, record, table)
+        } else {
+            title.build::<false>(ctx, record, table)
+        };
+        mark_built(table, built.pages);
+        if let Some(span) = span {
+            count_entries(record, span);
+        }
+        native::count(built);
     }
 }
 
@@ -394,23 +441,38 @@ unsafe fn pre_build(record: *const u8, table: usize) -> Span {
 /// # Safety
 /// `record` is the record the builder just read (its header and entries).
 unsafe fn post_build(which: usize, record: *const u8, table: usize, span: Span) {
+    mark_built(table, span.pages);
+    crate::hot_count::add(&BUILDS[which], 1);
+    if verify_on() {
+        // SAFETY: the caller's.
+        unsafe { count_entries(record, span) };
+    }
+}
+
+/// Marks the pages of a table that is filled.
+#[inline]
+fn mark_built(table: usize, pages: u16) {
     match REGION.get() {
         Some(r) => {
-            if !r.mark_pages(table & !(PAGE - 1), span.pages) {
+            if !r.mark_pages(table & !(PAGE - 1), pages) {
                 OUTSIDE.add(1);
             }
         }
         None => EARLY.add(1),
     }
-    crate::hot_count::add(&BUILDS[which], 1);
-    if verify_on() {
-        ENTRIES.add(u64::from(span.entries));
-        // SAFETY: the builder just read this header.
-        let header = unsafe { &*record.cast::<[u8; 0x18]>() };
-        let alloc = u32::from(u16::from_le_bytes([header[8], header[9]]));
-        if span.entries != 0 && span.max_slot >= alloc {
-            OVER_ALLOC.add(1);
-        }
+}
+
+/// `VERIFY`'s counts of a table's entries.
+///
+/// # Safety
+/// As for [`post_build`].
+unsafe fn count_entries(record: *const u8, span: Span) {
+    ENTRIES.add(u64::from(span.entries));
+    // SAFETY: the builder just read this header.
+    let header = unsafe { &*record.cast::<[u8; 0x18]>() };
+    let alloc = u32::from(u16::from_le_bytes([header[8], header[9]]));
+    if span.entries != 0 && span.max_slot >= alloc {
+        OVER_ALLOC.add(1);
     }
 }
 
@@ -1119,13 +1181,16 @@ pub fn line() -> String {
             })
     };
     let [b1, b2] = BUILDS.each_ref().map(|n| n.swap(0, Relaxed));
+    let (native, native_line) = native::line();
+    let b1 = b1 + native;
     let api = API_WRITES.swap(0, Relaxed);
     let common = format!(
-        "builder1={b1} builder2={b2} api_writes={api} entries={} over_alloc={} early={} outside={}",
+        "builder1={b1} builder2={b2} api_writes={api} entries={} over_alloc={} early={} outside={} {}",
         ENTRIES.take(),
         OVER_ALLOC.take(),
         EARLY.take(),
         OUTSIDE.take(),
+        native_line,
     );
     if verify_on() {
         format!(
