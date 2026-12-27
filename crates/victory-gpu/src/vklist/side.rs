@@ -155,6 +155,10 @@ pub(crate) struct Side {
     pub(super) facts: FactsCache,
     /// [`bind_memo_on`] for this recording (it was asked at every root call).
     pub(super) bind_memo: bool,
+    /// The calls of this recording are named one by one: breadcrumbs
+    /// (`Recorder::crumbs_on`) or `victory_vk::list::card_time`. (Both are of the
+    /// process; they were asked at every bind.)
+    pub(super) tagged: bool,
     pub(super) cmp_pipes: PipeCache<usize>,
     /// Wave 12B: per stage of pipeline `.0` (its `VkPso::stages` order), the
     /// index of its shader among `shaders_of` (`u8::MAX`: none), found when
@@ -296,6 +300,7 @@ pub(crate) fn new_side(pipeline: This, kind: u32) -> Option<Side> {
         draw_facts: false,
         facts: FactsCache::new(),
         bind_memo: false,
+        tagged: false,
         cmp_pipes: PipeCache::new(),
         stage_shaders: None,
         bake_pipe: None,

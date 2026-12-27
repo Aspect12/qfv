@@ -21,6 +21,7 @@ impl Side {
         self.draw_facts = draw_facts_on();
         self.facts.clear();
         self.bind_memo = bind_memo_on();
+        self.tagged = victory_vk::list::card_time::on();
         self.cmp_pipes.clear();
         self.stage_shaders = None;
         self.bake_pipe = None;
@@ -47,6 +48,7 @@ impl Side {
             Ok(mut r) => {
                 r.set_record_opt(opt);
                 r.set_w28a(w28a);
+                self.tagged |= r.crumbs_on();
                 Phase::Open(r)
             }
             Err(e) => {
@@ -109,7 +111,12 @@ impl Side {
     /// [`Side::flush_deferred`] for a call that leaves a held clear's texture
     /// alone (state, or a draw into other targets): the clear
     /// ([`held_clear`]) stays held, what is pending with it goes in.
+    #[inline]
     pub(super) fn flush_deferred_keep_held(&mut self) {
+        // (Asked at every state call: a held clear is not moved for nothing.)
+        if self.rt_pending.is_none() && self.twin_pending.is_empty() && self.twin_fresh.is_empty() {
+            return;
+        }
         let held = self.held_clear.take();
         self.flush_deferred();
         self.held_clear = held;

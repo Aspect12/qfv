@@ -149,6 +149,37 @@ pub(in crate::descriptor) fn find(w: &Words) -> Option<[u32; 2]> {
     None
 }
 
+/// What [`words_of`] made `w` of.
+fn view_of(w: &Words) -> Option<View> {
+    fn part<const N: usize>(w: &Words, at: usize) -> [u32; N] {
+        std::array::from_fn(|i| w[at + i])
+    }
+    let pair = |at: usize| u64::from(w[at]) | u64::from(w[at + 1]) << 32;
+    let flag = w[0] >> 8 != 0;
+    let desc = || flag.then(|| part(w, 5));
+    Some(match w[0] & 0xff {
+        1 => View::Constant(pair(1), w[3]),
+        2 => View::Shader(pair(1) as usize, desc()),
+        3 => View::Unordered(pair(1) as usize, pair(3) as usize, desc()),
+        4 => View::Sampler(part(w, 1)),
+        5 => View::ConsoleSampler(part(w, 1)),
+        PLACED_KIND => View::Placed(flag, part(w, 1), part(w, 15)),
+        _ => return None,
+    })
+}
+
+/// The view of entry `i`, if it holds it under `generation` (not 0) and its
+/// words are here.
+pub(super) fn view(i: u32, generation: u32) -> Option<View> {
+    let held = held(i)?;
+    if generation == 0 || live(i)? != generation {
+        return None;
+    }
+    let w: Words = std::array::from_fn(|k| held.0[k].load(Relaxed));
+    fence(Acquire);
+    (live(i)? == generation).then(|| view_of(&w)).flatten()
+}
+
 /// Entry `i` is to hold `view` instead of `old`, which it held before (`None`:
 /// nothing). Under the table's write lock, while `i` has no [`live`]
 /// generation.

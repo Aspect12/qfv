@@ -135,6 +135,7 @@ impl Side {
             draw_facts,
             facts,
             bind_memo,
+            tagged,
             ..
         } = self;
         let b = *b;
@@ -403,7 +404,7 @@ impl Side {
         let mut masks = [None; MEMO_STAGES];
         if !same_bind {
             *last_gfx_bind = None;
-            let memo_on = *bind_memo && !rec.crumbs_on() && !victory_vk::list::card_time::on();
+            let memo_on = *bind_memo && !*tagged;
             // H23: the per-stage keep across pipelines (`BindMemo::stage_keeps`).
             let keep_on = rec_opt && memo_on;
             partial = memo.start(memo_on, *pipeline, *heaps_gen, n_stages);
@@ -418,6 +419,7 @@ impl Side {
                 missed: Default::default(),
                 unknown: Default::default(),
                 words: &*words,
+                tagged: *tagged,
                 opt,
                 w28a,
                 planned: Default::default(),

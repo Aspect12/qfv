@@ -52,6 +52,8 @@ pub(super) struct Args<'a> {
     pub(super) unknown: std::cell::Cell<Unknown>,
     /// Room for the stage's user-data words.
     pub(super) words: &'a std::cell::RefCell<Words>,
+    /// The recording's [`Side::tagged`].
+    pub(super) tagged: bool,
     /// Wave 12B: the recording's [`record_opt_on`] (the shader's
     /// [`StageFacts`] are read, not its translation walked).
     pub(super) opt: bool,
@@ -172,7 +174,7 @@ impl Args<'_> {
             host_views(host, memory.is_some())?;
         }
         self.note_unwritten_tables(host);
-        if rec.crumbs_on() || victory_vk::list::card_time::on() {
+        if self.tagged {
             // Run 1117: a fault report names the call's shader (for a draw,
             // its last bound stage's). Card time (12-04) charges by it too.
             let tag = u64::from_str_radix(&shader.hash, 16).unwrap_or(0);

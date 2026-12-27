@@ -84,87 +84,94 @@ impl DrawFacts {
 type Drawn = (u64, bool, Pipeline);
 
 struct Entry {
-    filling: u64,
     pipeline: usize,
     facts: DrawFacts,
     drawn: Option<Drawn>,
 }
 
-/// A recording's [`DrawFacts`] by pipeline, each in one of two places. The
-/// places are made when the first goes in; each says for which filling it is.
+/// A recording's [`DrawFacts`] by pipeline: the entries in the order they came,
+/// and a table of hashes that says where each is. (Two places a pipeline, of 64
+/// in all, were too few: with 48 pipelines in turn some met in one pair and were
+/// found and resolved again at every draw.)
+///
+/// The room of both is kept from recording to recording.
 pub(in crate::vklist) struct FactsCache {
-    places: Vec<Option<Entry>>,
-    filling: u64,
-    /// The place [`FactsCache::get`] found or took last.
+    entries: Vec<Entry>,
+    /// Per place: 0, or an index into `entries` and one. Made with the first
+    /// entry.
+    places: Vec<u16>,
+    /// The entry that [`FactsCache::get`] found or made last.
     at: usize,
 }
 
-const PLACES: usize = 64;
+const PLACES: usize = 1024;
+/// Entries of a recording; a pipeline more, and it starts over.
+const MOST: usize = PLACES / 2;
 
 /// A pipeline's first place: from the high bits of the product, as pipelines
-/// lie at multiples of their size. The second is beside it.
+/// lie at multiples of their size. The others are behind it.
 fn place(pipeline: usize) -> usize {
-    ((pipeline as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 58) as usize % PLACES
+    ((pipeline as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 54) as usize % PLACES
 }
 
 impl FactsCache {
     pub(in crate::vklist) fn new() -> FactsCache {
         FactsCache {
+            entries: Vec::new(),
             places: Vec::new(),
-            filling: 0,
             at: 0,
         }
     }
 
     pub(in crate::vklist) fn clear(&mut self) {
-        self.filling += 1;
-    }
-
-    /// The entry of this filling at `at`.
-    #[inline]
-    fn filled(&self, at: usize) -> Option<&Entry> {
-        let e = self.places.get(at)?.as_ref()?;
-        (e.filling == self.filling).then_some(e)
+        if !self.entries.is_empty() {
+            self.entries.clear();
+            self.places.fill(0);
+        }
     }
 
     /// The facts of `pipeline`, found now if this recording has not (`None`: it
     /// is none that they are kept of).
     #[inline]
     pub(super) fn get(&mut self, pipeline: usize) -> Option<DrawFacts> {
-        let first = place(pipeline);
-        for at in [first, first ^ 1] {
-            if let Some(e) = self.filled(at)
-                && e.pipeline == pipeline
-            {
-                let facts = e.facts;
-                self.at = at;
-                return Some(facts);
-            }
+        // As the draw before.
+        if let Some(e) = self.entries.get(self.at)
+            && e.pipeline == pipeline
+        {
+            return Some(e.facts);
         }
-        self.find(pipeline)
+        let mut p = place(pipeline);
+        // (Half of the places are empty: it ends.)
+        while let Some(&n) = self.places.get(p)
+            && n != 0
+        {
+            let at = usize::from(n) - 1;
+            if self.entries[at].pipeline == pipeline {
+                self.at = at;
+                return Some(self.entries[at].facts);
+            }
+            p = (p + 1) % PLACES;
+        }
+        self.keep(pipeline, DrawFacts::of(pipeline as This)?)
     }
 
     #[inline(never)]
-    fn find(&mut self, pipeline: usize) -> Option<DrawFacts> {
-        let facts = DrawFacts::of(pipeline as This)?;
-        if self.places.is_empty() {
-            self.places.resize_with(PLACES, || None);
+    fn keep(&mut self, pipeline: usize, facts: DrawFacts) -> Option<DrawFacts> {
+        if self.entries.len() == MOST {
+            self.clear();
         }
-        let first = place(pipeline);
-        // Beside one that is there, or in the place not used last.
-        let at = match (self.filled(first), self.filled(first ^ 1)) {
-            (None, _) => first,
-            (_, None) => first ^ 1,
-            _ if self.at == first => first ^ 1,
-            _ => first,
-        };
-        self.places[at] = Some(Entry {
-            filling: self.filling,
+        self.places.resize(PLACES, 0);
+        let mut p = place(pipeline);
+        while self.places[p] != 0 {
+            p = (p + 1) % PLACES;
+        }
+        self.at = self.entries.len();
+        self.places[p] = self.at as u16 + 1;
+        self.entries.push(Entry {
             pipeline,
             facts,
             drawn: None,
         });
-        self.at = at;
         Some(facts)
     }
 
@@ -172,17 +179,15 @@ impl FactsCache {
     /// asked for, in the targets of generation `targets`.
     #[inline]
     pub(super) fn drawn(&self, pipeline: usize, targets: u64, rects: bool) -> Option<&Pipeline> {
-        let e = self.filled(self.at)?;
+        let e = self.entries.get(self.at)?;
         let (t, r, p) = e.drawn.as_ref()?;
         (e.pipeline == pipeline && (*t, *r) == (targets, rects)).then_some(p)
     }
 
     /// `p` is what [`FactsCache::drawn`] was asked for.
     pub(super) fn drew(&mut self, pipeline: usize, targets: u64, rects: bool, p: Pipeline) {
-        let filling = self.filling;
-        if let Some(Some(e)) = self.places.get_mut(self.at)
+        if let Some(e) = self.entries.get_mut(self.at)
             && e.pipeline == pipeline
-            && e.filling == filling
         {
             e.drawn = Some((targets, rects, p));
         }
@@ -201,4 +206,49 @@ pub(in crate::vklist) fn quiet() -> bool {
             && !flip::uav_targets_on()
             && !victory_vk::list::chain_trace::on()
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn facts(n: usize) -> DrawFacts {
+        DrawFacts {
+            used: n as u32,
+            stages: 2,
+            mesh: false,
+            rect: false,
+            bake: false,
+            mirror: false,
+            table_uavs: false,
+            translated: true,
+            uav_roots: Some(0),
+            shader: [0; MEMO_STAGES],
+        }
+    }
+
+    /// Each pipeline has its own facts, whatever came between, until the
+    /// recording ends; and one too many starts over.
+    #[test]
+    fn a_pipelines_facts_are_its_own_until_the_recording_ends() {
+        let mut c = FactsCache::new();
+        let at = |n: usize| 0x7ff0_0000 + n * 0x180;
+        for round in 0..3 {
+            for n in 0..MOST {
+                c.keep(at(n), facts(n + round));
+            }
+            for n in (0..MOST).rev().chain(0..MOST) {
+                assert_eq!(c.get(at(n)), Some(facts(n + round)));
+                assert!(c.drawn(at(n), 1, false).is_none());
+                assert!(c.drawn(at(n) + 1, 1, false).is_none());
+            }
+            if round == 1 {
+                c.keep(at(MOST), facts(7));
+                assert_eq!(c.entries.len(), 1);
+                assert_eq!(c.get(at(MOST)), Some(facts(7)));
+            }
+            c.clear();
+            assert!(c.entries.is_empty() && c.places.iter().all(|&p| p == 0));
+        }
+    }
 }

@@ -221,6 +221,19 @@ pub(super) fn entry_found(
         .flatten()
 }
 
+/// The view of entry `i` under `generation`, without the table's lock: `None`
+/// if that has to answer. (An entry whose [`live`] generation is another has
+/// moved on, or is free: it holds no such view.)
+pub(super) fn entry_read(i: u32, generation: u32) -> Option<Option<View>> {
+    if !entries::on() {
+        return None;
+    }
+    if live(i)? != generation {
+        return Some(None);
+    }
+    entries::view(i, generation).map(Some)
+}
+
 pub(super) fn views_read() -> std::sync::RwLockReadGuard<'static, Views> {
     VIEWS.read().unwrap_or_else(|e| e.into_inner())
 }

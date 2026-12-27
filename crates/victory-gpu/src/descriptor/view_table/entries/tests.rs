@@ -34,6 +34,11 @@ fn a_views_words_are_its_own() {
     let words: std::collections::BTreeSet<Words> = all.iter().map(words_of).collect();
     let distinct: std::collections::BTreeSet<_> = all.iter().collect();
     assert_eq!(words.len(), distinct.len());
+    // And say which view it was.
+    for v in &all {
+        assert_eq!(view_of(&words_of(v)).as_ref(), Some(v));
+    }
+    assert_eq!(view_of(&[0; 32]), None);
 }
 
 /// Every entry is found, by its words of the time; one that went is not, and
@@ -48,6 +53,9 @@ fn an_entry_is_found_until_it_goes() {
             if words[1] >> KIND_SHIFT == 0 {
                 assert_eq!(find(&words_of(v)), Some(words), "{v:?} in round {round}");
                 assert_eq!(views_read().entry_of(v), Some(words));
+                let [i, generation] = words;
+                assert_eq!(entry_read(i, generation), Some(Some(v.clone())));
+                assert_eq!(entry_read(i, generation + 1), Some(None));
             }
         }
         for k in 0..50 {
@@ -56,6 +64,12 @@ fn an_entry_is_found_until_it_goes() {
         for v in &all {
             if !matches!(v, View::Placed(..)) {
                 assert_eq!(find(&words_of(v)), None);
+            }
+        }
+        for (v, [i, generation]) in all.iter().zip(named) {
+            if generation >> KIND_SHIFT == 0 {
+                assert_eq!(entry_read(i, generation), Some(None), "{v:?} went");
+                assert_eq!(view_at_locked(i, generation), None);
             }
         }
     }
@@ -77,6 +91,9 @@ fn a_view_found_while_entries_change_places_is_the_one_asked_for() {
                             if let Some([i, generation]) = find(&words_of(&v)) {
                                 found += 1;
                                 // It may have gone since: then nothing is there.
+                                if let Some(Some(there)) = entry_read(i, generation) {
+                                    assert_eq!(there, v);
+                                }
                                 if let Some(there) = view_at_locked(i, generation) {
                                     assert_eq!(there, v);
                                 }

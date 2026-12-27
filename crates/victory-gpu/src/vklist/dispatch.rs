@@ -160,6 +160,7 @@ impl Side {
             split_marks,
             words,
             bind_memo,
+            tagged,
             ..
         } = self;
         let w17a = *w17a;
@@ -289,7 +290,7 @@ impl Side {
         // T2.7: the last complete bind of this pipeline under these heaps
         // gave the recorder what this one would, unless a root it reads was
         // set since (`BindMemo`; per-call tags want every bind).
-        let memo_on = *bind_memo && !rec.crumbs_on() && !victory_vk::list::card_time::on();
+        let memo_on = *bind_memo && !*tagged;
         let memo = &mut memo[1];
         let partial = memo.start(memo_on, *pipeline, *heaps_gen, 1);
         let mut masks = memo.stages();
@@ -304,6 +305,7 @@ impl Side {
                 missed: Default::default(),
                 unknown: Default::default(),
                 words: &*words,
+                tagged: *tagged,
                 opt,
                 w28a,
                 planned: Default::default(),
