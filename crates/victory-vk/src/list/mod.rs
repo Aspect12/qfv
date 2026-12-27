@@ -34,6 +34,7 @@
 //! vk-lead contract and clamp shader, Haiku the five signatures); queries
 //! call into [`crate::query`] (WP-18).
 
+mod arena_wake;
 mod barrier_only;
 pub mod card_gap;
 pub mod card_time;
@@ -55,8 +56,8 @@ mod tally;
 #[cfg(test)]
 mod test_shaders;
 pub mod twin_copy;
-pub mod w22a;
 mod value_order;
+pub mod w22a;
 pub mod w35;
 
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
@@ -1751,6 +1752,8 @@ struct Resets {
     dirty: Mutex<Vec<CmdArena>>,
     /// Wakes the thread (with `dirty`'s lock).
     wake: std::sync::Condvar,
+    /// Whether to ([`arena_wake`]).
+    trim: arena_wake::Wake,
     /// Wakes a checkout waiting for the arena the thread holds (with
     /// `free`'s lock).
     ready: std::sync::Condvar,
@@ -1854,10 +1857,13 @@ impl Resets {
                         return;
                     }
                     if let Some(a) = dirty.pop() {
+                        self.trim.waiting(dirty.len());
                         self.inflight.fetch_add(1, Ordering::Relaxed);
                         break a;
                     }
+                    self.trim.sleeps(true);
                     dirty = self.wake.wait(dirty).unwrap_or_else(|p| p.into_inner());
+                    self.trim.sleeps(false);
                 }
             };
             if let Err(e) = self.reset(&mut a) {
@@ -1870,6 +1876,7 @@ impl Resets {
             self.by_thread.fetch_add(1, Ordering::Relaxed);
             let mut free = lock(&self.free);
             free.push(a);
+            self.trim.ready(free.len());
             self.inflight.fetch_sub(1, Ordering::Relaxed);
             drop(free);
             self.ready.notify_all();
@@ -1996,6 +2003,7 @@ impl CmdArenaPool {
                     free: Mutex::new(Vec::new()),
                     dirty: Mutex::new(Vec::new()),
                     wake: std::sync::Condvar::new(),
+                    trim: arena_wake::Wake::from_env(),
                     ready: std::sync::Condvar::new(),
                     inflight: AtomicUsize::new(0),
                     stop: std::sync::atomic::AtomicBool::new(false),
@@ -2174,11 +2182,15 @@ impl CmdArenaPool {
             let mut free = lock(&rs.free);
             loop {
                 if let Some(a) = free.pop() {
+                    rs.trim.ready(free.len());
                     break Some(a);
                 }
-                if let Some(a) = lock(&rs.dirty).pop() {
+                let mut dirty = lock(&rs.dirty);
+                if let Some(a) = dirty.pop() {
+                    rs.trim.waiting(dirty.len());
                     break Some(a);
                 }
+                drop(dirty);
                 if rs.inflight.load(Ordering::Relaxed) == 0 {
                     break None;
                 }
@@ -2189,10 +2201,20 @@ impl CmdArenaPool {
                     .unwrap_or_else(|p| p.into_inner());
                 free = f;
                 if waited.timed_out() {
-                    break free.pop();
+                    let a = free.pop();
+                    rs.trim.ready(free.len());
+                    break a;
                 }
             }
         };
+        if rs.trim.taken() {
+            let dirty = lock(&rs.dirty);
+            let wake = rs.trim.returned();
+            drop(dirty);
+            if wake {
+                rs.wake.notify_one();
+            }
+        }
         if let Some(mut a) = taken {
             let reset = if a.begun.is_some() {
                 Ok(())
@@ -2248,7 +2270,9 @@ impl CmdArenaPool {
                     Ok(a)
                 }
                 Err(e) => {
-                    lock(&rs.free).push(a);
+                    let mut free = lock(&rs.free);
+                    free.push(a);
+                    rs.trim.ready(free.len());
                     Err(e)
                 }
             };
@@ -2341,8 +2365,15 @@ impl CmdArenaPool {
                 return;
             }
         }
-        lock(&rs.dirty).push(a);
-        rs.wake.notify_one();
+        let wake = {
+            let mut dirty = lock(&rs.dirty);
+            dirty.push(a);
+            rs.trim.waiting(dirty.len());
+            rs.trim.returned()
+        };
+        if wake {
+            rs.wake.notify_one();
+        }
         self.resets.ensure();
     }
 
@@ -7220,6 +7251,12 @@ impl Recorder {
         }
         self.end_pass(PassEnd::Value);
         self.part_dirty = true;
+        // What was asked for so far goes behind the writes (`value_order`).
+        let held = value_order::on().then(|| {
+            self.flush_clears();
+            let src = std::mem::take(&mut self.pending_src);
+            (self.pending_barrier.take(), src)
+        });
         use vk::AccessFlags2 as A;
         use vk::PipelineStageFlags2 as S;
         self.queue_barrier(
@@ -7251,12 +7288,6 @@ impl Recorder {
             // SAFETY: `cb` is recording outside a render pass; `buffer` is
             // valid (resolved this recording), `offset` and `len` are
             // multiples of 4 (`write_value_buf` checked), `len <= 65536`.
-        // What was asked for so far goes behind the writes (`value_order`).
-        let held = value_order::on().then(|| {
-            self.flush_clears();
-            let src = std::mem::take(&mut self.pending_src);
-            (self.pending_barrier.take(), src)
-        });
             unsafe {
                 self.dev
                     .cmd_update_buffer(self.cb, buffer, offset, &bytes[..len]);
@@ -7271,6 +7302,10 @@ impl Recorder {
             VALUE_READERS.1,
         );
         self.pending_src |= SRC_VALUE;
+        if let Some((Some(dep), src)) = held {
+            self.merge_pending(dep);
+            self.pending_src |= src;
+        }
     }
 
     /// The frontend's own commands at this place of the title's order
@@ -7302,10 +7337,6 @@ impl Recorder {
         self.part_dirty = true;
         use vk::AccessFlags2 as A;
         use vk::PipelineStageFlags2 as S;
-        if let Some((Some(dep), src)) = held {
-            self.merge_pending(dep);
-            self.pending_src |= src;
-        }
         self.queue_barrier(
             S::ALL_COMMANDS,
             A::MEMORY_WRITE,
@@ -7753,6 +7784,11 @@ mod tests {
     mod lean_tests;
     mod rec_cost_tests;
     mod tally_tests;
+    mod value_order_tests;
+    mod value_write_bench;
+
+    // Arenas between a coordinator and the reset thread.
+    mod arena_wake_tests;
 
     // Wave 19A: whole-target clears as the next pass's load op.
     mod fast_clear_tests;
@@ -7784,8 +7820,6 @@ mod tests {
         let kept = rs.kept_resets.load(Ordering::Relaxed);
         for _ in 0..4 {
             let mut r = w.recorder(dev);
-    mod value_order_tests;
-    mod value_write_bench;
             r.set_pipeline(&cs);
             r.set_root_view(Bind::Compute, Stage::Compute, 0, cnt.address);
             r.dispatch(1, 1, 1);
