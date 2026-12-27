@@ -58,6 +58,12 @@ hashes in those comments identify the exact revisions.
   Dastano) and the normalizing of resource and view descriptions (`4eead678b`,
   `144aca0fa`), the first of which cites **JMAN730/project-flamingo**
   (`b1e0cd1d`).
+- **abilliontokens** (trustno1-coder/VIctory-NVIDIA pull request 937, head
+  `812e721da`), after **anoyarou** (Marvisak/VIctory pull request 3399): the
+  SWF reader and shape writer in `victory-formats` and the PlayStation prompt
+  movie's rebuild in `victory-game` (`VICTORY_PROMPTS`). The prompt symbols
+  are **Kenney**'s input prompts (CC0). The choice of prompts and the
+  hand-over at the title's read come from **Aspect12**'s build.
 - **Leslie-d-a/VIctory-NVIDIA-HWRT**, the **sandbar** fork (`hwrt-direct`), and
   **dakisback2/VIctory-Nvidia-Linux** (original author): the lifting of the
   console's ray-traversal loops to DXR ray queries, the replacement for
