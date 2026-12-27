@@ -14,6 +14,7 @@ victory-mem.workspace = true
 victory-loader.workspace = true
 victory-pe.workspace = true
 victory-formats.workspace = true
+victory-game.workspace = true
 opus-pure.workspace = true
 # Wave 20B: the audio decode cache's chain hashes (modules::audio::chain).
 twox-hash.workspace = true

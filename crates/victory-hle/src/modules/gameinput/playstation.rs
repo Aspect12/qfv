@@ -31,6 +31,20 @@ pub(super) enum Sony {
     DualSense,
 }
 
+/// The DualShock 3 (and Sixaxis): not read here, but a PlayStation pad for
+/// the button prompts.
+const DUALSHOCK_3: u16 = 0x0268;
+
+/// What the pad with these ids is called, for the button prompts' choice.
+pub(super) fn model(vendor: u16, product: u16) -> Option<&'static str> {
+    match Sony::of(vendor, product) {
+        Some(Sony::DualShock4) => Some("DualShock 4"),
+        Some(Sony::DualSense) => Some("DualSense"),
+        None if (vendor, product) == (SONY, DUALSHOCK_3) => Some("DualShock 3"),
+        None => None,
+    }
+}
+
 impl Sony {
     /// The pad with this vendor and product id, `None` for anything else.
     pub(super) fn of(vendor: u16, product: u16) -> Option<Sony> {
@@ -253,7 +267,7 @@ pub(super) fn rumble_report(
 }
 
 #[cfg(windows)]
-pub(super) use host::{hid_paths, pads, rumble, stop_rumble};
+pub(super) use host::{devices, hid_paths, pads, rumble, stop_rumble};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum Mode {
@@ -799,6 +813,56 @@ mod host {
         // SAFETY: just opened.
         unsafe { CloseHandle(handle) };
         None
+    }
+
+    /// Every HID device present now, with its vendor and product ids and
+    /// whether it is on Bluetooth, asked on the calling thread (the scan
+    /// thread may not have run yet, or not at all). Each is opened with no
+    /// access rights and shared reading and writing, which is enough to ask
+    /// its ids and works for a pad Steam Input or DS4Windows holds; nothing
+    /// is read from or sent to it. A few tens of milliseconds.
+    pub(in super::super) fn devices() -> Vec<super::super::HidDevice> {
+        hid_paths()
+            .into_iter()
+            .filter_map(|path| {
+                let mut name = path.clone();
+                name.push(0);
+                // SAFETY: a terminated path; no security attributes or
+                // template.
+                let handle = unsafe {
+                    CreateFileW(
+                        name.as_ptr(),
+                        0,
+                        FILE_SHARE_READ | FILE_SHARE_WRITE,
+                        std::ptr::null(),
+                        OPEN_EXISTING,
+                        0,
+                        std::ptr::null_mut(),
+                    )
+                };
+                if handle == INVALID_HANDLE_VALUE {
+                    return None;
+                }
+                let mut attributes = HIDD_ATTRIBUTES {
+                    Size: size_of::<HIDD_ATTRIBUTES>() as u32,
+                    ..Default::default()
+                };
+                // SAFETY: an open device and room for its attributes; the
+                // handle is ours and closed right after.
+                let known = unsafe {
+                    let known = HidD_GetAttributes(handle, &mut attributes);
+                    CloseHandle(handle);
+                    known
+                };
+                // The Bluetooth HID service in the path, as the scan reads it.
+                let lower = String::from_utf16_lossy(&path).to_ascii_lowercase();
+                known.then(|| super::super::HidDevice {
+                    vendor: attributes.VendorID,
+                    product: attributes.ProductID,
+                    bluetooth: lower.contains("{00001124-"),
+                })
+            })
+            .collect()
     }
 
     /// The device paths of the HID devices present, without terminators

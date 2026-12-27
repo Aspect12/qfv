@@ -2716,7 +2716,16 @@ fn execute_in(request: &Request, buffers: &mut io::Buffers) -> Result<Option<Def
             .map(|()| n)
             .map_err(|e| fail(INVALID_DATA, &e.to_string()))
         }
-        None => inflate_to_destination(source, out).map_err(|hr| fail(hr, "zlib")),
+        None => {
+            let n = inflate_to_destination(source, out).map_err(|hr| fail(hr, "zlib"))?;
+            // A zlib-only read of a file may be the title's button prompt
+            // movie (`VICTORY_PROMPTS`): `prompts::at_read` looks at what
+            // was inflated.
+            if options & (ZLIB | BCPACK | MEMORY_SOURCE) == ZLIB {
+                super::prompts::at_read(&mut out[..n]);
+            }
+            Ok(n)
+        }
     })?;
     if options & PAGE_DESTINATION == 0 {
         victory_gpu::bcpack_census_note_write(request.destination as usize, size, bc);
