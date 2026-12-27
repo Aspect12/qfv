@@ -1666,9 +1666,9 @@ static FORCE_STAMPS_AFTER: AtomicU8 = AtomicU8::new(0);
 
 #[cfg(test)]
 thread_local! {
-    /// Each batch stamped on this thread: its queue, its value and what was
-    /// handed out by then.
-    static PAID: std::cell::RefCell<Vec<(usize, u64, [u64; 2])>> =
+    /// Each batch stamped on this thread: its queue, its value, what was
+    /// handed out by then, and how many lists it was stamped for.
+    static PAID: std::cell::RefCell<Vec<(usize, u64, [u64; 2], usize)>> =
         const { std::cell::RefCell::new(Vec::new()) };
 }
 
@@ -3586,13 +3586,30 @@ impl Shared {
 
     /// Stamps what the batches handed out may touch ([`stamps_after_on`]).
     fn pay_stamps(&self, st: &mut State, mem: &MemRelease) {
+        use crate::mem::release::stamps::{last_on, stamped_later};
         let sent = [st.sent[0], st.sent[1]];
-        for mut o in st.owed.drain(..) {
+        let mut owed = std::mem::take(&mut st.owed);
+        let last = last_on();
+        for i in 0..owed.len() {
+            let own = &mut std::mem::take(&mut owed[i].own);
+            let (o, after) = (&owed[i], &owed[i + 1..]);
+            debug_assert!(after.iter().all(|a| a.q != o.q || a.v > o.v));
+            let has =
+                |l: &Executable, of: &OwedStamps| of.lists.iter().any(|m| Arc::ptr_eq(&m.0, &l.0));
+            // (A list whose segments wait for another queue is in several.)
+            let later =
+                |l: &Executable| last && stamped_later(o.q, after.iter().map(|a| (a.q, has(l, a))));
+            let lists: Vec<&Recorded> = (o.lists.iter())
+                .filter(|l| !later(l))
+                .map(Executable::rec)
+                .collect();
             #[cfg(test)]
-            PAID.with_borrow_mut(|p| p.push((o.q, o.v, sent)));
-            let lists: Vec<&Recorded> = o.lists.iter().map(Executable::rec).collect();
-            mem.stamp_batch(o.q, o.v, &mut o.own, &lists, sent);
+            PAID.with_borrow_mut(|p| p.push((o.q, o.v, sent, lists.len())));
+            mem.stamp_batch(o.q, o.v, own, &lists, sent);
         }
+        // Its memory for the next pump's.
+        owed.clear();
+        st.owed = owed;
     }
 
     /// Stores each queue's "holds title work" for `SubmitHandle::held`.
@@ -8744,6 +8761,105 @@ mod tests {
         }
         FORCE_STAMPS_AFTER.store(0, Ordering::Relaxed);
         k.vvl_check().unwrap();
+    }
+
+    /// `VICTORY_VK_STAMP_LAST`: a graphics list whose second segment waits for
+    /// compute, which waits for its first one, `rounds` times: each pump hands
+    /// out graphics, compute, graphics, and every page has its last value. Runs
+    /// `each(last, us of the pump)`, the switch off and on by turns.
+    fn split_lists(slot: u64, pages: u64, rounds: u32, mut each: impl FnMut(bool, f64)) {
+        use crate::mem::release::stamps::FORCE_LAST;
+        use crate::mem::release::tests as rt;
+        use crate::mem::sparse::POOL_BASE;
+        let Some(k) = crate::testkit::Kit::for_test() else {
+            return;
+        };
+        if !crate::mem::sparse::sparse_narrow_wait_on() {
+            return;
+        }
+        let dev = &k.dev;
+        let none = &|_: vk::CommandBuffer| {};
+        let mr = rt::Rig::new(k, slot, rt::RING, false);
+        let mem = MemRelease::new(mr.engine.clone(), mr.staging.clone(), mr.pool.clone());
+        let r = rig_with(k, Some(mem), None);
+        for i in 0..=pages {
+            mr.page_at(i * 90, i as u32, i as u8);
+        }
+        let name = |i: u64| victory_mem::Range::new(mr.va(i * 90), 64);
+        let (x, y) = (r.at(4), r.at(8));
+        for round in 1..=rounds {
+            let last = round % 2 == 0;
+            FORCE_LAST.store(1 + u8::from(last), Ordering::Relaxed);
+            let write = |(address, gpu): (u64, u64)| ValueWrite {
+                address,
+                gpu,
+                value: u64::from(round),
+                wide: false,
+            };
+            let wait = |(address, _): (u64, u64)| {
+                Some(ValueWait {
+                    address,
+                    comparison: 3,
+                    reference: u64::from(round),
+                    wide: false,
+                })
+            };
+            let segments = vec![(wait(x), vec![write(y)], none as &dyn Fn(_))];
+            let mut c = r.list_on(dev, QueueKind::Compute, segments);
+            c.named = vec![name(pages)];
+            let ec = r.s.submit(dev, QueueKind::Compute, vec![c], 0).unwrap();
+            assert!(r.s.held(QueueKind::Compute) > 0);
+            let segments = vec![
+                (None, vec![write(x)], none as &dyn Fn(_)),
+                (wait(y), vec![], none),
+            ];
+            let mut g = r.list(dev, segments);
+            g.named = (0..pages).map(name).collect();
+            PAID.take();
+            let t = std::time::Instant::now();
+            let eg = r.s.submit(dev, QueueKind::Graphics, vec![g], 0).unwrap();
+            let us = t.elapsed().as_secs_f64() * 1e6;
+            let paid: Vec<(usize, usize)> = PAID.take().iter().map(|p| (p.0, p.3)).collect();
+            let first = usize::from(!last);
+            assert_eq!(paid, [(0, first), (1, 1), (0, 1)], "one pump");
+            let stamp = |i: u64| {
+                let pool = mr.pool.lock().unwrap_or_else(|e| e.into_inner());
+                pool.stamp_at(mr.va(i * 90) - POOL_BASE)
+            };
+            assert_eq!(stamp(pages)[1], ec.0[1], "compute's own");
+            let all: Vec<u64> = (0..pages).map(|i| stamp(i)[0]).collect();
+            assert!(all.iter().all(|&v| v == eg.0[0]), "round {round}");
+            each(last, us);
+            assert!(r.h.wait_epoch(ec, 5 * SECOND).unwrap());
+            assert!(r.h.wait_epoch(eg, 5 * SECOND).unwrap());
+        }
+        FORCE_LAST.store(0, Ordering::Relaxed);
+        r.end(dev);
+        mr.finish();
+        k.vvl_check().unwrap();
+    }
+
+    #[test]
+    fn vk_gpu_a_list_split_over_a_pump_is_stamped_for_its_last_batch() {
+        split_lists(80, 20, 6, |_, _| {});
+    }
+
+    /// Release build, `vk_gpu_p99_bench_stamp_last --ignored --nocapture`.
+    #[test]
+    #[ignore]
+    fn vk_gpu_p99_bench_stamp_last() {
+        for (slot, pages) in [(81, 100), (82, 500)] {
+            let mut us = [Vec::new(), Vec::new()];
+            split_lists(slot, pages, 600, |last, t| us[usize::from(last)].push(t));
+            let [a, b] = us.map(|mut us| {
+                us.sort_by(f64::total_cmp);
+                (us[us.len() / 2], us[us.len() * 95 / 100])
+            });
+            println!(
+                "bench a pump whose list of {pages} ranges is in two batches: p50 {:.0} us -> {:.0}, p95 {:.0} -> {:.0}",
+                a.0, b.0, a.1, b.1
+            );
+        }
     }
 
     /// A pump of a graphics and a compute batch that name 250 pages each, all

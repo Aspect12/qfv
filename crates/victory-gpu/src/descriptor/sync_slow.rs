@@ -17,6 +17,15 @@
 //! processor. `tail=4.21 .. longest piece 7.55` (run 2925) was the submitting
 //! thread waiting for a `vk-heap-sync` thread inside one piece of 256 records,
 //! with nothing to say what held that one up.
+//!
+//! Runs 2948 and 2949: the worst pieces, up to 20 ms, were all `write` with the
+//! thread off its processor, some on the submitting thread itself. Both it and
+//! `vk-heap-sync` are at the time-critical priority there, above every thread of
+//! the title's: they waited for something rather than for a processor. In
+//! two of them that was a shard (`longest for a shard`). For the others the line
+//! says how many records the piece changed and how many image views were made
+//! meanwhile, on any thread: with a view made, the driver's locks are a suspect;
+//! with no record changed and no view, a lock that a card's page takes too.
 
 use std::cell::Cell;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
@@ -79,6 +88,10 @@ pub(super) struct Piece {
     pub(super) write: u64,
     pub(super) settle: u64,
     pub(super) ran: f64,
+    /// Its records that had changed.
+    pub(super) changed: u64,
+    /// Image views made while it was under way, on any thread.
+    pub(super) views: u64,
 }
 
 impl Piece {
@@ -93,6 +106,8 @@ static LONGEST: std::sync::Mutex<Piece> = std::sync::Mutex::new(Piece {
     write: 0,
     settle: 0,
     ran: 0.0,
+    changed: 0,
+    views: 0,
 });
 
 /// A batch of pieces under way on the calling thread, whose cycles say how much
@@ -225,14 +240,16 @@ fn line(
     }
     out + &format!(
         " (waited for joined helpers {:.2}, longest for a shard {:.2}; \
-         mine={mine}/{pieces} pieces, {changed} of {records} records changed, longest piece {:.2}: read={:.2} write={:.2} settle={:.2}, on a processor {:.0}%)",
+         mine={mine}/{pieces} pieces, {changed} of {records} records changed, longest piece {:.2}: read={:.2} write={:.2} settle={:.2}, on a processor {:.0}%, {} changed, {} views made)",
         ms(joined_ns),
         ms(shard_ns),
         ms(longest.ns()),
         ms(longest.read),
         ms(longest.write),
         ms(longest.settle),
-        longest.ran.min(1.0) * 100.0
+        longest.ran.min(1.0) * 100.0,
+        longest.changed,
+        longest.views,
     )
 }
 
@@ -264,12 +281,14 @@ mod tests {
                     read: 2_100_000,
                     write: 250_000,
                     settle: 50_000,
-                    ran: 0.04
+                    ran: 0.04,
+                    changed: 17,
+                    views: 1,
                 }
             ),
             "6.40 ms, on a processor 1% of it: ticks=6.10 pages=0.15 \
              (waited for joined helpers 0.09, longest for a shard 0.00; \
-             mine=120/310 pieces, 9000 of 79360 records changed, longest piece 2.40: read=2.10 write=0.25 settle=0.05, on a processor 4%)"
+             mine=120/310 pieces, 9000 of 79360 records changed, longest piece 2.40: read=2.10 write=0.25 settle=0.05, on a processor 4%, 17 changed, 1 views made)"
         );
     }
 

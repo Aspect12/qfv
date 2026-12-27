@@ -13,6 +13,12 @@
 //! long), and each long frame gets a line of its own in the same form, so
 //! a long frame is read against a usual one column by column.
 //!
+//! What the system says of the whole process (its processor time, its page
+//! faults, the PC's free memory) is asked for at a long frame, at the end of a
+//! reading and four times a second between ([`Owed`]): the presenting thread
+//! waited 0.32 ms of a long frame in those three calls when every present made
+//! them (run 2947). `VICTORY_FRAME_LOG_SPARSE=0`: at every present, as before.
+//!
 //! On by default in diagnostics builds, off in others;
 //! `VICTORY_FRAME_LOG=1` or `0` says otherwise. The counters themselves
 //! are plain atomic adds in every build.
@@ -401,7 +407,8 @@ pub(crate) fn free_mb() -> u64 {
     m.ullAvailPhys >> 20
 }
 
-/// Values read when a frame ends, all running totals but the last.
+/// Values read when a frame ends, all running totals but the last. Those of
+/// the whole process ([`process_sample`]) are not read at every one.
 const S: usize = 11;
 const S_THREAD_USER: usize = 0;
 const S_THREAD_KERNEL: usize = 1;
@@ -416,15 +423,16 @@ const S_STAGING_MADE: usize = 9;
 /// Not a total: the free memory then.
 const S_FREE_MB: usize = 10;
 
+/// What the presenting thread knows by itself, and the counters.
 fn sample() -> [u64; S] {
     let (tu, tk) = thread_times();
-    let (pu, pk) = process_times();
     [
         tu,
         tk,
-        pu,
-        pk,
-        page_faults(),
+        // `process_sample`'s.
+        0,
+        0,
+        0,
         crate::draw::drawn(),
         // Host pipelines made and loaded, staging buffers reused and made:
         // nothing feeds them under vk. The columns stay for the tools that
@@ -433,8 +441,74 @@ fn sample() -> [u64; S] {
         0,
         0,
         0,
-        free_mb(),
+        0,
     ]
+}
+
+/// The columns of the whole process: three totals, then the free memory.
+const P: [usize; 4] = [S_PROCESS_USER, S_PROCESS_KERNEL, S_PAGE_FAULTS, S_FREE_MB];
+
+fn process_sample() -> [u64; P.len()] {
+    #[cfg(test)]
+    ASKED.set(ASKED.get() + 1);
+    let (user, kernel) = process_times();
+    [user, kernel, page_faults(), free_mb()]
+}
+
+#[cfg(test)]
+thread_local! {
+    /// How often this thread asked for a [`process_sample`].
+    static ASKED: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+}
+
+/// How long a reading goes without a [`process_sample`].
+const PROCESS_EVERY: std::time::Duration = std::time::Duration::from_millis(250);
+
+/// `VICTORY_FRAME_LOG_SPARSE` (on; `=0`: a [`process_sample`] at each present).
+fn sparse_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_FRAME_LOG_SPARSE").is_none_or(|v| v != "0"))
+}
+
+/// The frames that still wait for their part of the process's columns.
+#[derive(Default)]
+struct Owed {
+    /// The last sample, and when.
+    last: Option<(std::time::Instant, [u64; P.len()])>,
+    /// Frames since, the last ones of the reading.
+    frames: usize,
+}
+
+impl Owed {
+    /// Whether a frame that ends `now` is to have a sample.
+    fn due(&self, now: std::time::Instant, long: bool, last_of_reading: bool) -> bool {
+        long || last_of_reading
+            || self
+                .last
+                .is_none_or(|(then, _)| now - then >= PROCESS_EVERY)
+    }
+
+    /// Shares what the process did since the last sample among the frames since,
+    /// by their lengths. No frame waits when a reading ends, so its frames add
+    /// up to what the process did in it.
+    fn pay(&mut self, now: std::time::Instant, is: [u64; P.len()], frames: &mut [Frame]) {
+        let from = frames
+            .len()
+            .saturating_sub(std::mem::take(&mut self.frames));
+        let owed = &mut frames[from..];
+        if let Some((_, was)) = self.last.replace((now, is)) {
+            let all: f64 = owed.iter().map(|f| f.us).sum();
+            for f in owed {
+                for (k, &column) in P.iter().enumerate() {
+                    f.s[column] = if column == S_FREE_MB {
+                        is[k] as f64
+                    } else {
+                        is[k].wrapping_sub(was[k]) as i64 as f64 * f.us / all.max(1.0)
+                    };
+                }
+            }
+        }
+    }
 }
 
 /// One frame: its number, when it ended (seconds since the first), its
@@ -460,6 +534,9 @@ struct State {
     since: std::time::Instant,
     /// The lengths of the last frames (microseconds), for the usual one.
     recent: std::collections::VecDeque<f64>,
+    /// The usual frame of the last reading (0: none yet).
+    usual: f64,
+    owed: Owed,
 }
 
 static STATE: Mutex<Option<State>> = Mutex::new(None);
@@ -658,6 +735,8 @@ pub fn frame() {
         frames: Vec::new(),
         since: now,
         recent: std::collections::VecDeque::new(),
+        usual: 0.0,
+        owed: Owed::default(),
     });
     state.number += 1;
     if let Some((then, t0, s0, thread0)) = state.last.replace((now, totals, sampled, thread)) {
@@ -669,15 +748,20 @@ pub fn frame() {
             s: std::array::from_fn(|i| sampled[i].wrapping_sub(s0[i]) as i64 as f64),
             h: here.map(|v| v as f64),
         };
-        f.s[S_FREE_MB] = sampled[S_FREE_MB] as f64;
         if thread != thread0 {
             // Another thread presented: its processor time is not this frame's.
             (f.s[S_THREAD_USER], f.s[S_THREAD_KERNEL]) = (0.0, 0.0);
         }
         state.frames.push(f);
+        state.owed.frames += 1;
     }
-    let elapsed = state.since.elapsed();
-    if elapsed < std::time::Duration::from_secs(5) || state.frames.is_empty() {
+    let elapsed = now - state.since;
+    let ends = elapsed >= std::time::Duration::from_secs(5) && !state.frames.is_empty();
+    let long = (state.frames.last()).is_some_and(|f| f.us > long_over(state.usual));
+    if !sparse_on() || state.owed.due(now, long, ends) {
+        state.owed.pay(now, process_sample(), &mut state.frames);
+    }
+    if !ends {
         return;
     }
     let frames = std::mem::take(&mut state.frames);
@@ -691,6 +775,7 @@ pub fn frame() {
         state.recent.push_back(f.us);
     }
     let usual = median(state.recent.iter().copied());
+    state.usual = usual;
     for line in lines(&frames, usual, elapsed.as_secs_f64()) {
         tracing::info!("{line}");
     }
@@ -740,6 +825,59 @@ mod tests {
         );
         assert!(out[2].contains("in the present call 40.0 "), "{}", out[2]);
         assert!(out[2].contains(" 400 uploads"), "{}", out[2]);
+    }
+
+    #[test]
+    fn a_readings_frames_add_up_to_what_the_process_did() {
+        let t = std::time::Instant::now();
+        let at = |ms: u64| t + std::time::Duration::from_millis(ms);
+        let mut owed = Owed::default();
+        assert!(owed.due(t, false, false), "none yet");
+        owed.pay(t, [1_000, 50, 7, 900], &mut []);
+        assert!(!owed.due(at(249), false, false));
+        assert!(owed.due(at(250), false, false));
+        assert!(owed.due(at(1), true, false) && owed.due(at(1), false, true));
+
+        // Of three frames the first had its part already.
+        let mut frames = vec![frame(0, 20.0), frame(1, 30.0), frame(2, 90.0)];
+        frames[0].s[S_PROCESS_USER] = 5.0;
+        owed.frames = 2;
+        owed.pay(at(120), [5_000, 170, 7, 800], &mut frames);
+        let column = |c: usize| frames.iter().map(|f| f.s[c]).collect::<Vec<_>>();
+        assert_eq!(column(S_PROCESS_USER), [5.0, 1_000.0, 3_000.0]);
+        assert_eq!(column(S_PROCESS_KERNEL), [0.0, 30.0, 90.0]);
+        assert_eq!(column(S_PAGE_FAULTS), [0.0; 3]);
+        assert_eq!(column(S_FREE_MB), [0.0, 800.0, 800.0]);
+        assert_eq!(owed.frames, 0);
+    }
+
+    /// What a present pays for its line: with `--nocapture`, the time of a
+    /// sample of the thread and of one of the process.
+    #[test]
+    fn serial_a_present_asks_for_the_process_now_and_then() {
+        let cost = |f: &dyn Fn()| {
+            let t = std::time::Instant::now();
+            (0..200).for_each(|_| f());
+            t.elapsed().as_secs_f64() * 1e6 / 200.0
+        };
+        let thread = cost(&|| _ = std::hint::black_box(sample()));
+        let process = cost(&|| _ = std::hint::black_box(process_sample()));
+        println!("bench framelog: the thread's {thread:.2} us, the process's {process:.2} us");
+
+        let t = std::time::Instant::now();
+        let mut owed = Owed::default();
+        let mut frames = Vec::new();
+        ASKED.set(0);
+        for i in 0..200u64 {
+            let now = t + std::time::Duration::from_millis(25 * i);
+            frames.push(frame(i, 25.0));
+            owed.frames += 1;
+            if owed.due(now, false, i == 199) {
+                owed.pay(now, process_sample(), &mut frames);
+            }
+        }
+        assert_eq!(owed.frames, 0);
+        assert_eq!(ASKED.get(), 21, "of 200 presents in 5 s");
     }
 
     #[test]

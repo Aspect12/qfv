@@ -198,11 +198,18 @@ pub(super) fn sync_pages_from<'a>(next: &mut dyn FnMut() -> Option<&'a SyncPage>
         sync_slow::Piece::default(),
     );
     let mut began = std::time::Instant::now();
+    // The counts when the piece under way began: changed records, views made.
+    let views_made =
+        || victory_vk::desc::cache::VIEWS_MADE.load(std::sync::atomic::Ordering::Relaxed);
+    let mut counts = (0u64, views_made());
     let mut first = Some(first);
     while let Some(p) = first.take().or_else(&mut *next) {
         if done != 0 {
             let t = std::time::Instant::now();
             piece.write = (t - began).as_nanos() as u64;
+            let now = (chg_n, views_made());
+            (piece.changed, piece.views) = (now.0 - counts.0, now.1.wrapping_sub(counts.1));
+            counts = now;
             if longest.ns() < piece.ns() {
                 longest = piece;
             }
@@ -349,6 +356,7 @@ pub(super) fn sync_pages_from<'a>(next: &mut dyn FnMut() -> Option<&'a SyncPage>
     }
     let t = std::time::Instant::now();
     piece.write = (t - began).as_nanos() as u64;
+    (piece.changed, piece.views) = (chg_n - counts.0, views_made().wrapping_sub(counts.1));
     use std::sync::atomic::Ordering::Relaxed;
     SYNC_PAGE_SPLIT[0].fetch_add(read_ns, Relaxed);
     SYNC_PAGE_SPLIT[1].fetch_add(unch_ns, Relaxed);
