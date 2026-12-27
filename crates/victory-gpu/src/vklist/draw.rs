@@ -5,7 +5,10 @@ use super::*;
 
 mod facts;
 
+pub(crate) use facts::KeptFacts;
 pub(super) use facts::{FactsCache, draw_facts_on};
+#[cfg(test)]
+pub(super) use facts::{KEPT, kept_is_found};
 
 impl Side {
     /// `DrawInstanced`, `DrawIndexedInstanced`, `DispatchMesh`: the

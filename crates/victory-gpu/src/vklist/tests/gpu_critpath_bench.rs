@@ -183,3 +183,101 @@ fn gpu_vk_critpath_bench_binds() {
     assert_eq!(release(rt), 0);
     vvl_clean();
 }
+
+/// Prints what the first draw of a recording with a pipeline costs, as each of
+/// [`MOST`] is met once a list, by whether the pipelines keep their facts; asserts
+/// that what they keep is what would be found, and nothing about time.
+#[test]
+fn gpu_vk_critpath_bench_first_draws() {
+    use crate::vklist::draw::{KEPT, kept_is_found};
+    if !in_vk() {
+        return;
+    }
+    backend();
+    victory_vk::addr::epoch::enable();
+    let heap = make_heap(4096, title() + 16 * MIB);
+    let (tables, heap_of) = (heap.start, heap.this as usize);
+    let mut rtv_memory = Vec::new();
+    let rt = render_target(28);
+    let handle = make_rtv(rt, Some([28, 4, 0, 0, 0, 0]), &mut rtv_memory);
+    let before = counts();
+    let psos: Vec<usize> = (0..MOST).map(|n| scene_pso(n) as usize).collect();
+    let lists = lists(psos[0] as This);
+    // One list of a draw a pipeline: ns a draw. `lines`: other work, that takes
+    // the caches as the title's does.
+    let list = |t: usize, round: usize, lines: &mut [u64]| {
+        let (l, a) = (lists[t].0 as This, lists[t].1 as This);
+        lines.iter_mut().step_by(8).for_each(|x| *x += 1);
+        assert_eq!(reset(l, a, psos[0] as This), S_OK);
+        set_heaps(l, &[heap_of as This]);
+        set_targets(l, &handle);
+        set_viewport(l, [0.0, 0.0, 64.0, 64.0, 0.0, 1.0]);
+        set_scissor(l, [0, 0, 64, 64]);
+        set_topology(l, 4);
+        let from = Instant::now();
+        for i in 0..MOST {
+            // (Odd: each once.)
+            set_pipeline(l, psos[(i * 311 + round) % MOST] as This);
+            graphics_constants(l, 0, &[(i & 1) as u32]);
+            graphics_constants(l, 5, &[i as u32; 2]);
+            graphics_table(l, 6, tables + (i * 32) as u64);
+            graphics_table(l, 7, tables + (i * 64) as u64);
+            draw_plain(l, 3);
+        }
+        let ns = from.elapsed().as_nanos() as f64 / MOST as f64;
+        assert_eq!(close(l), S_OK);
+        ns
+    };
+    const LISTS: usize = 40;
+    for threads in THREADS {
+        let mut took = [const { Vec::new() }; 2];
+        for turn in 0..6 {
+            let how = turn % 2;
+            KEPT.store(1 + how as u8, Relaxed);
+            let list = &list;
+            took[how].extend(std::thread::scope(|s| {
+                let all: Vec<_> = (0..threads)
+                    .map(|t| {
+                        s.spawn(move || {
+                            use windows_sys::Win32::System::Threading as th;
+                            // SAFETY: the pseudo handle of the calling thread.
+                            // (As in `cost`.)
+                            unsafe {
+                                th::SetThreadPriority(
+                                    th::GetCurrentThread(),
+                                    victory_mem::ceiling::FLOOR,
+                                )
+                            };
+                            let mut lines = vec![1u64; (6 << 20) / 8];
+                            (0..LISTS)
+                                .map(|r| list(t, r, &mut lines))
+                                .collect::<Vec<_>>()
+                        })
+                    })
+                    .collect();
+                all.into_iter()
+                    .flat_map(|t| t.join().unwrap())
+                    .collect::<Vec<_>>()
+            }));
+        }
+        let ns = took.map(|mut t| {
+            t.sort_unstable_by(f64::total_cmp);
+            t[t.len() / 4]
+        });
+        eprintln!(
+            "a pipeline's first draw of a recording, on {threads}: {:.0} ns found, {:.0} ns kept",
+            ns[0], ns[1]
+        );
+    }
+    KEPT.store(0, Relaxed);
+    assert!(psos.iter().all(|&p| kept_is_found(p as This)));
+    let after = counts();
+    assert_eq!(after.skipped, before.skipped, "nothing skipped");
+    let made = THREADS.iter().sum::<usize>() * 6 * LISTS * MOST;
+    assert_eq!(after.draws - before.draws, made as u64);
+    for o in lists.into_iter().flat_map(|(l, a)| [l, a]).chain(psos) {
+        assert_eq!(release(o as This), 0);
+    }
+    assert_eq!(release(rt), 0);
+    vvl_clean();
+}
