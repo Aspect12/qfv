@@ -95,6 +95,8 @@ struct StageBatch {
     engine: usize,
     jobs: usize,
     wanted: usize,
+    /// The places in `wanted`, in the order they are taken.
+    order: usize,
     results: usize,
     len: usize,
     next: AtomicUsize,
@@ -120,7 +122,7 @@ impl StageBatch {
             if idx >= self.len {
                 break;
             }
-            unsafe { self.run_one(idx) };
+            unsafe { self.run_one(*(self.order as *const usize).add(idx)) };
         }
     }
 }
@@ -136,6 +138,29 @@ struct StagePool {
     state: Mutex<StagePoolState>,
     wake: Condvar,
     done_cv: Condvar,
+}
+
+/// More jobs than this wake every worker (more than the pool ever has).
+const STAGE_WAKES: usize = 64;
+
+/// The title's bytes that a prepared job uploads.
+fn title_bytes(p: &Prepared) -> u64 {
+    let Some(src) = &p.new.desc.source else {
+        return 0;
+    };
+    (p.wanted.iter())
+        .filter_map(|&i| src.subresources.get(i as usize))
+        .map(|s| s.1)
+        .sum()
+}
+
+/// The places of `bytes`, the largest first: the caller sleeps until the last
+/// job is done ([`StagePool`]), and a large one begun last is a wait for all of
+/// it with the other threads idle. Equal ones stay in order.
+fn largest_first(bytes: &[u64]) -> Vec<usize> {
+    let mut order: Vec<usize> = (0..bytes.len()).collect();
+    order.sort_by_key(|&i| std::cmp::Reverse(bytes[i]));
+    order
 }
 
 fn stage_pool() -> &'static StagePool {
@@ -425,6 +450,10 @@ impl Residency {
         if wanted_indices.len() >= 2 {
             let mut results: Vec<Option<Result<PreparedUpload>>> =
                 (0..wanted_indices.len()).map(|_| None).collect();
+            let bytes: Vec<u64> = (wanted_indices.iter())
+                .map(|&ji| title_bytes(&jobs[ji].1))
+                .collect();
+            let order = largest_first(&bytes);
             let pool = ensure_stage_workers();
             let _call_guard = pool.call_lock.lock().unwrap_or_else(|e| e.into_inner());
             let batch = StageBatch {
@@ -432,6 +461,7 @@ impl Residency {
                 engine: cx.engine as *const victory_mem::Engine as usize,
                 jobs: jobs.as_ptr() as usize,
                 wanted: wanted_indices.as_ptr() as usize,
+                order: order.as_ptr() as usize,
                 results: results.as_mut_ptr() as usize,
                 len: wanted_indices.len(),
                 next: AtomicUsize::new(0),
@@ -440,7 +470,10 @@ impl Residency {
                 let mut st = pool.state.lock().unwrap_or_else(|e| e.into_inner());
                 st.batch = &batch as *const StageBatch as usize;
                 st.epoch = st.epoch.wrapping_add(1);
-                pool.wake.notify_all();
+                // The caller does one itself: no worker is woken for nothing.
+                for _ in 1..wanted_indices.len().min(STAGE_WAKES) {
+                    pool.wake.notify_one();
+                }
             }
             struct CallerCleanup(&'static StagePool);
             impl Drop for CallerCleanup {
@@ -705,4 +738,34 @@ fn record_batch(
         .dst_access_mask(vk::AccessFlags2::MEMORY_READ | vk::AccessFlags2::MEMORY_WRITE)];
     // SAFETY: `cb` is recording.
     unsafe { d.cmd_pipeline_barrier2(cb, &vk::DependencyInfo::default().memory_barriers(&after)) };
+}
+
+#[cfg(test)]
+mod order_tests {
+    use super::largest_first;
+
+    /// When the last of `bytes` is done, four threads taking them in `order`.
+    fn end(bytes: &[u64], order: &[usize]) -> u64 {
+        let mut busy = [0u64; 4];
+        for &i in order {
+            *busy.iter_mut().min().unwrap() += bytes[i];
+        }
+        busy.into_iter().max().unwrap()
+    }
+
+    #[test]
+    fn vk_cpu_stage_order_takes_the_largest_first_each_once() {
+        assert_eq!(largest_first(&[]), []);
+        assert_eq!(largest_first(&[1, 7, 3, 7]), [1, 3, 2, 0]);
+        // A 2048 texture's level behind small ones: it was begun last.
+        let mut bytes = vec![0x1_0000u64; 12];
+        bytes.push(0x40_0000);
+        let asked: Vec<usize> = (0..bytes.len()).collect();
+        let order = largest_first(&bytes);
+        let mut all = order.clone();
+        all.sort_unstable();
+        assert_eq!(all, asked);
+        assert_eq!(end(&bytes, &asked), 0x43_0000);
+        assert_eq!(end(&bytes, &order), 0x40_0000);
+    }
 }
