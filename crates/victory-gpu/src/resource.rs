@@ -131,9 +131,28 @@ impl ResourceDesc {
 pub(crate) use victory_decode::format::pc_format;
 pub(crate) use victory_decode::texture::{BUFFER, element};
 
+/// `VICTORY_VK_TEX_LAYOUT_MEMO` (on; `=0`: each worked out every time, as
+/// before): a texture description's size ([`footprint`]) and its layouts
+/// (`vk_tex::mips`) are worked out once. The title asks for them again at
+/// every texture it streams, some two to four times a texture.
+pub(crate) fn layout_memo_on() -> bool {
+    crate::toggled!("VICTORY_VK_TEX_LAYOUT_MEMO", on)
+}
+
 /// Bytes and alignment a resource takes ([`victory_decode::texture::footprint`]).
 fn footprint(desc: &ResourceDesc) -> Option<AllocationInfo> {
-    let a = victory_decode::texture::footprint(&desc.plain())?;
+    use victory_decode::texture::{Allocation, Desc, Memo};
+    static MEMO: std::sync::LazyLock<Memo<Desc, Option<Allocation>>> =
+        std::sync::LazyLock::new(|| Memo::new(4096));
+    let plain = desc.plain();
+    // (A buffer's is its width rounded, and buffers come in any length.)
+    let a = if plain.dimension != BUFFER && layout_memo_on() {
+        MEMO.get(plain.hash(), &plain, || {
+            victory_decode::texture::footprint(&plain)
+        })
+    } else {
+        victory_decode::texture::footprint(&plain)
+    }?;
     Some(AllocationInfo {
         size: a.size,
         alignment: a.alignment,

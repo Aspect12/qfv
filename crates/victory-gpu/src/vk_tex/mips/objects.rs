@@ -5,6 +5,57 @@ use super::*;
 
 // ---- views and objects --------------------------------------------------------
 
+/// `VICTORY_VK_MIPS_BATCH_VIEWS` (on; `=0`: as before): the image views the
+/// title's next view writes will need are made by the worker with the image
+/// ([`warm_views`]), and a view written again as it stands is left alone
+/// ([`stands`]).
+pub(super) fn batch_views() -> bool {
+    crate::toggled!("VICTORY_VK_MIPS_BATCH_VIEWS", on)
+}
+
+/// Views left alone because their slot held them already.
+pub(super) static VIEWS_STOOD: AtomicU64 = AtomicU64::new(0);
+
+/// A view [`view()`] wrote: the slot, the title's two descriptions, and the
+/// record they made there.
+struct Written {
+    slot: u64,
+    resource: [u32; 14],
+    desc: [u32; 16],
+    record: [u32; 3],
+}
+
+/// The views written last, by slot (direct mapped).
+static WRITTEN: std::sync::LazyLock<Box<[Mutex<Option<Written>>]>> =
+    std::sync::LazyLock::new(|| (0..WRITTEN_PLACES).map(|_| Mutex::new(None)).collect());
+const WRITTEN_PLACES: usize = 2048;
+
+fn written(slot: u64) -> MutexGuard<'static, Option<Written>> {
+    WRITTEN[(slot / 32) as usize % WRITTEN_PLACES]
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+}
+
+/// Whether `slot` holds the view of these descriptions already: this module
+/// wrote it there last, the slot's bytes are that record still (the title
+/// also writes slots itself), and the record still names its entry (an
+/// entry's generation moves on when its handle's views go, and a handle is
+/// given out once). The card's side of the slot follows the record without
+/// another write: the texture's key is in the reverse map since that write,
+/// and a new image, or a view left for a gate, is re-pointed by the key.
+///
+/// The title writes a view at the swap-in of a job and again at its release,
+/// the same one whenever the job brought no finer level.
+fn stands(slot: u64, resource: &[u32; 14], desc: &[u32; 16]) -> bool {
+    written(slot).as_ref().is_some_and(|w| {
+        w.slot == slot
+            && w.desc == *desc
+            && w.resource == *resource
+            && crate::descriptor::record_words(slot) == w.record
+            && crate::descriptor::record_still_names(w.record)
+    })
+}
+
 /// The title's view write for a texture whose memory field is a handle: the
 /// arguments of device method 0x230 as the title's view writer built them
 /// (the handle where the address was: words 10 and 11), and the slot. Waits
@@ -14,7 +65,10 @@ use super::*;
 /// # Safety
 /// `resource` and `desc` are readable for the call; `slot` is a descriptor
 /// slot the title owns, or 0.
-pub unsafe fn view(resource: *const [u32; 14], desc: *const [u32; 16], slot: u64) {
+///
+/// `rewrite`: the title moves the first level of a view it made before (what
+/// [`warm_views`] goes by).
+pub unsafe fn view(resource: *const [u32; 14], desc: *const [u32; 16], slot: u64, rewrite: bool) {
     let _t = timed(Spot::view);
     if resource.is_null() || desc.is_null() {
         premise(Premise::Unknown, || {
@@ -41,11 +95,31 @@ pub unsafe fn view(resource: *const [u32; 14], desc: *const [u32; 16], slot: u64
                     )
                 });
             }
+            if rewrite
+                && let Some(s) = &r.shape
+                && s.view.get().is_none()
+            {
+                let _ = s.view.set(view_words);
+            }
             true
         }
     });
-    if slot != 0 {
-        crate::descriptor::create_placed_srv(std::ptr::null_mut(), resource, desc, slot);
+    if slot == 0 {
+        return;
+    }
+    let keep = batch_views();
+    if keep && stands(slot, &words, &view_words) {
+        VIEWS_STOOD.fetch_add(1, Relaxed);
+        return;
+    }
+    crate::descriptor::create_placed_srv(std::ptr::null_mut(), resource, desc, slot);
+    if keep {
+        *written(slot) = Some(Written {
+            slot,
+            resource: words,
+            desc: view_words,
+            record: crate::descriptor::record_words(slot),
+        });
     }
 }
 

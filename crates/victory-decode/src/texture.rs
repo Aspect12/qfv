@@ -2,6 +2,8 @@
 //! resource description ([`Desc`]). Pure: the D3D12 path and the Vulkan path
 //! both size and place the console's textures with these.
 
+use std::sync::OnceLock;
+
 use victory_formats::texture::{self, Dimension, Swizzle, TextureDesc};
 
 /// Dimension code of a buffer.
@@ -40,6 +42,92 @@ pub struct Desc {
     pub layout: u32,
     /// Bit 1 depth, bit 0 render target (as the console's flags).
     pub flags: u32,
+}
+
+impl Desc {
+    /// A hash of every field, for a [`Memo`].
+    pub fn hash(&self) -> u64 {
+        [
+            u64::from(self.dimension) << 32 | u64::from(self.format),
+            self.alignment,
+            self.width,
+            u64::from(self.height) << 32
+                | u64::from(self.depth_or_array_size) << 16
+                | u64::from(self.mip_levels),
+            u64::from(self.sample_count) << 32 | u64::from(self.layout),
+            u64::from(self.flags),
+        ]
+        .into_iter()
+        .fold(0, mix)
+    }
+}
+
+/// One more word of a [`Memo`] key's hash.
+pub fn mix(hash: u64, word: u64) -> u64 {
+    (hash.rotate_left(5) ^ word).wrapping_mul(0x51_7c_c1_b7_27_22_0a_95)
+}
+
+/// What a pure function gave for the keys it was asked first: a fixed number
+/// of places, each filled once and never emptied, so a hit is a few loads and
+/// takes no lock. A key that finds its places taken is worked out each time,
+/// as without the memo. For keys a title has a few thousand of (the shapes of
+/// its textures), not for ones it makes up as it runs.
+pub struct Memo<K, V> {
+    /// A power of two of them.
+    places: Box<[OnceLock<(K, V)>]>,
+}
+
+/// Places a key may be in, one after the other.
+const PROBES: usize = 8;
+
+impl<K: PartialEq + Clone, V: Clone> Memo<K, V> {
+    /// A memo of `places` places (rounded up to a power of two).
+    pub fn new(places: usize) -> Self {
+        Memo {
+            places: (0..places.next_power_of_two())
+                .map(|_| OnceLock::new())
+                .collect(),
+        }
+    }
+
+    /// The value of `key`, whose hash is `hash`; `make` gives it the first
+    /// time. Two threads that ask for a new key at once may both make it: one
+    /// value is kept, and both are the same.
+    pub fn get(&self, hash: u64, key: &K, make: impl FnOnce() -> V) -> V {
+        self.get_if(hash, key, make, |_| true)
+    }
+
+    /// [`Memo::get`], keeping only a value that is worth it (`keep`).
+    pub fn get_if(
+        &self,
+        hash: u64,
+        key: &K,
+        make: impl FnOnce() -> V,
+        keep: impl FnOnce(&V) -> bool,
+    ) -> V {
+        let mask = self.places.len() - 1;
+        // The product's high bits depend on every bit of the key.
+        let at = (hash >> 32) as usize;
+        let mut free = None;
+        for place in (0..PROBES).map(|k| &self.places[(at + k) & mask]) {
+            match place.get() {
+                Some((k, v)) if k == key => return v.clone(),
+                Some(_) => {}
+                None => {
+                    free = Some(place);
+                    break;
+                }
+            }
+        }
+        let value = make();
+        if let Some(place) = free
+            && keep(&value)
+        {
+            // Taken meanwhile: not kept this time.
+            let _ = place.set((key.clone(), value.clone()));
+        }
+        value
+    }
 }
 
 /// Bytes per element and the element's width in texels (4 for block
@@ -369,6 +457,67 @@ pub fn host_rows(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A memo's answers are its function's, for every texture description
+    /// tried, from several threads, in one far too small as in one with room;
+    /// what `keep` refuses is worked out again.
+    #[test]
+    fn a_memo_gives_what_its_function_gives() {
+        let mut descs = Vec::new();
+        for dimension in 1..=5 {
+            for width in [0, 1, 60, 256, 1000, 16384, 16385, 1 << 33] {
+                for (height, depth, mips) in [(1, 1, 1), (60, 1, 0), (256, 6, 4), (512, 9, 12)] {
+                    for format in [0, 28, 71, 98, 118, 200] {
+                        for (layout, flags) in [(0, 0), (0, 2), (1, 0), (0x109, 0), (0x11b, 1)] {
+                            for (alignment, samples) in [(0, 1), (4 << 20, 0), (3, 1), (0, 4)] {
+                                descs.push(Desc {
+                                    dimension,
+                                    alignment,
+                                    width,
+                                    height,
+                                    depth_or_array_size: depth,
+                                    mip_levels: mips,
+                                    format,
+                                    sample_count: samples,
+                                    layout,
+                                    flags,
+                                });
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        let (small, large) = (Memo::new(16), Memo::new(1 << 16));
+        let made = std::sync::atomic::AtomicUsize::new(0);
+        std::thread::scope(|s| {
+            for _ in 0..4 {
+                s.spawn(|| {
+                    for d in &descs {
+                        let right = footprint(d);
+                        assert_eq!(small.get(d.hash(), d, || footprint(d)), right, "{d:?}");
+                        assert_eq!(large.get(d.hash(), d, || footprint(d)), right, "{d:?}");
+                    }
+                });
+            }
+        });
+        for d in &descs {
+            large.get(d.hash(), d, || {
+                made.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                footprint(d)
+            });
+        }
+        let made = made.into_inner();
+        assert!(
+            made * 50 < descs.len(),
+            "{made} of {} made again",
+            descs.len()
+        );
+        let memo = Memo::new(8);
+        assert_eq!(memo.get_if(1, &1, || 5, |_| false), 5);
+        assert_eq!(memo.get_if(1, &1, || 6, |_| true), 6);
+        assert_eq!(memo.get(1, &1, || 7), 6);
+    }
 
     /// The title's description with its defaults: a 2-D texture.
     fn tex(width: u64, height: u32, format: u32, mips: u16) -> Desc {

@@ -56,11 +56,10 @@ pub fn hand_out(range: &Range) -> u64 {
     let _t = timed(Spot::hand_out);
     HANDED.fetch_add(1, Relaxed);
     let key = desc_key(&range.desc);
-    let shape = shape_of(
+    let shape = shared_shape(
         &key,
         (range.kind == Kind::Whole && range.shifted).then_some(range.first),
-    )
-    .map(Arc::new);
+    );
     if shape.is_none() {
         let (texinfo, class) = (range.texinfo, range.class);
         premise(Premise::Place, || {

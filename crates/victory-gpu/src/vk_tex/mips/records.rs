@@ -65,6 +65,9 @@ pub(super) struct Shape {
     /// A shifted whole range: the description from `first` on, its layout
     /// and its source's subresources (offsets from 0).
     pub(super) shifted: Option<(victory_formats::texture::Layout, Vec<(u64, u64)>)>,
+    /// The words of the view the title last rewrote of such a texture, for
+    /// the worker to make the next ones by ([`warm_views`]).
+    pub(super) view: OnceLock<[u32; 16]>,
 }
 
 /// A loaded handle's own part.
@@ -332,15 +335,13 @@ pub(super) fn unlist(handle: u64, r: &Record) {
 }
 
 /// After [`unlist`], outside the handles' lock: the slots naming the handle
-/// are nulled, then its texture and images let go.
+/// are nulled, then its texture and images let go ([`retire()`]).
 pub(super) fn let_go(handle: u64, r: Record) {
     let _t = timed(Spot::let_go);
     if r.vk.is_some() {
         crate::vkdesc::forget_key(TexKey::Handle(handle));
     }
-    crate::descriptor::handle_gone(handle);
-    drop(r);
-    super::super::global().drain_dead();
+    retire(handle, r);
 }
 
 /// The description's shape: the host description, the console layout and,
@@ -366,6 +367,30 @@ pub(super) fn shape_of(key: &[u32; 14], shifted_from: Option<u32>) -> Option<Sha
         td,
         layout,
         shifted,
+        view: OnceLock::new(),
+    })
+}
+
+/// [`shape_of`], worked out once for a description and first level and shared
+/// by its handles (`VICTORY_VK_TEX_LAYOUT_MEMO`). One with something missing
+/// is not kept: it is said and counted each time.
+pub(super) fn shared_shape(key: &[u32; 14], shifted_from: Option<u32>) -> Option<Arc<Shape>> {
+    use victory_decode::texture::{Memo, mix};
+    type Key = ([u32; 14], u32);
+    static MEMO: std::sync::LazyLock<Memo<Key, Option<Arc<Shape>>>> =
+        std::sync::LazyLock::new(|| Memo::new(2048));
+    let make = || shape_of(key, shifted_from).map(Arc::new);
+    if !crate::resource::layout_memo_on() {
+        return make();
+    }
+    // (Level 0 on is not shifted: the same shape as with none.)
+    let from = shifted_from.unwrap_or(0);
+    let hash = key
+        .chunks_exact(2)
+        .map(|w| u64::from(w[0]) << 32 | u64::from(w[1]))
+        .fold(u64::from(from), mix);
+    MEMO.get_if(hash, &(*key, from), make, |s| {
+        s.as_ref().is_some_and(|s| from == 0 || s.shifted.is_some())
     })
 }
 

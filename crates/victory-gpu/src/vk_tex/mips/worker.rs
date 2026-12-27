@@ -25,6 +25,7 @@ pub(super) struct Job {
     pub(super) cpu_read: bool,
     pub(super) shifted: bool,
     range_first: u32,
+    view_from: u32,
 }
 
 fn run_worker() {
@@ -293,6 +294,7 @@ pub(super) fn take_round(
             cpu_read: r.range.cpu_read,
             shifted: r.range.shifted,
             range_first: r.range.first,
+            view_from: r.range.view_from,
         });
     }
     latency::round(jobs.len(), ROUND_CAP, m.work.len());
@@ -377,6 +379,7 @@ pub(super) fn round(jobs: Vec<Job>) {
         // vk-w16b: the views the show's re-point writes, made now (no
         // texel is read through them before the item has run).
         made += views_first(&*card, j.handle, &new);
+        warm_views(j.handle, &j.shape, (j.view_from, j.done.first), &new);
         // What the job's item reads from its old image: the levels the new
         // one keeps. With no old image, this one, which holds none (its
         // first level is past the last: no copy names it).
