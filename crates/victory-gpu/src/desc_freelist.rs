@@ -52,6 +52,15 @@
 //! frames, then the card). Push returns the head as it is. The title does not
 //! look for an empty list everywhere: with the list empty Pop takes the
 //! slots that rested longest, and no more than a quarter of all slots rest.
+//!
+//! **Slots gather first** ([`Pending`], `VICTORY_DESC_FREELIST_BATCH`, on
+//! unless `0` / `off`). Putting a slot aside takes two locks that job threads
+//! want too, so the title's streaming thread, which frees slots below them, was
+//! raised for each, twice: some 850 changes of priority a frame (run 2971). Push
+//! now leaves the slot on a stack without a lock, and one push in [`BATCH`] takes
+//! the stack and puts all of it aside under one raise. A slot that gathers is
+//! nobody's: its rest begins when it is put aside, and the pins of its handles go
+//! before that, so before the title can have it again.
 
 use std::sync::atomic::{AtomicPtr, AtomicU32, AtomicU64, AtomicUsize, Ordering::*};
 
@@ -66,6 +75,13 @@ const REST: &str = "VICTORY_DESC_FREELIST_REST";
 /// Frames a freed slot rests before the card is asked: those whose lists may
 /// be recorded when it is freed.
 const REST_FRAMES: u64 = 3;
+/// Whether freed slots gather (on unless `0` / `off`).
+const GATHER: &str = "VICTORY_DESC_FREELIST_BATCH";
+/// Slots that gather before a push puts them aside.
+const BATCH: u32 = 32;
+/// Frames after which [`tick`] puts aside what has gathered, however little.
+const GATHER_FRAMES: u64 = 2;
+
 /// Slots Pop takes from the resting ones when the list is empty.
 const EARLY: usize = 64;
 
@@ -155,6 +171,12 @@ fn resting_on() -> bool {
     *ON.get_or_init(|| on_unless_off(REST))
 }
 
+/// [`GATHER`], read once.
+fn gather_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| on_unless_off(GATHER))
+}
+
 /// The three replacements for the build of this hash (the full 64-digit
 /// BLAKE3), if there are any.
 pub fn sites(blake3_hex: &str) -> Option<Vec<Replace>> {
@@ -238,7 +260,7 @@ pub fn line() -> String {
     let take = |c: &AtomicU64| c.swap(0, Relaxed);
     format!(
         "desc freelist (10 s): init_n={} links={} pushes={} pops={} empty={} in_slot={} \
-         resting={} early={}",
+         resting={} early={} batches={}",
         INIT_N.load(Relaxed),
         LINKS_LEN.load(Relaxed),
         take(&PUSHES),
@@ -247,6 +269,7 @@ pub fn line() -> String {
         take(&IN_SLOT),
         RESTING.len(),
         take(&EARLY_N),
+        take(&BATCHES),
     )
 }
 
@@ -271,6 +294,99 @@ static RESTING: crate::late::Queue<u32> = crate::late::Queue::new();
 /// resting).
 static EARLY_N: AtomicU64 = AtomicU64::new(0);
 
+/// The slots that gather; null until [`Init`](init_hook) made the links.
+static PENDING: AtomicPtr<Pending> = AtomicPtr::new(std::ptr::null_mut());
+/// Times that gathered slots were put aside.
+static BATCHES: AtomicU64 = AtomicU64::new(0);
+
+/// A stack of slot indices that any thread pushes to, and that is only ever
+/// taken whole: so no index comes back while a push still looks at it as the
+/// top, and the top needs no tag.
+struct Pending {
+    /// The top's index ([`NONE`]: empty).
+    top: AtomicU32,
+    /// Per slot: the index under it; [`FREE`] for a slot that is not here.
+    under: Box<[AtomicU32]>,
+    /// The slots on the stack, or about to be.
+    n: AtomicU32,
+    /// The frame in which the first of them came.
+    since: AtomicU64,
+}
+
+const NONE: u32 = u32::MAX;
+const FREE: u32 = u32::MAX - 1;
+
+impl Pending {
+    fn new(slots: usize) -> Pending {
+        Pending {
+            top: AtomicU32::new(NONE),
+            under: (0..slots).map(|_| AtomicU32::new(FREE)).collect(),
+            n: AtomicU32::new(0),
+            since: AtomicU64::new(0),
+        }
+    }
+
+    fn len(&self) -> usize {
+        self.n.load(Acquire) as usize
+    }
+
+    /// Slot `idx` joins in `frame`. How many there are now; `None` if it is here
+    /// already (the title freed it twice).
+    fn push(&self, idx: u32, frame: u64) -> Option<u32> {
+        let under = &self.under[idx as usize];
+        under.compare_exchange(FREE, NONE, Acquire, Relaxed).ok()?;
+        let n = self.n.fetch_add(1, AcqRel) + 1;
+        if n == 1 {
+            self.since.store(frame, Relaxed);
+        }
+        let mut top = self.top.load(Relaxed);
+        loop {
+            under.store(top, Relaxed);
+            match self.top.compare_exchange_weak(top, idx, Release, Relaxed) {
+                Ok(_) => return Some(n),
+                Err(now) => top = now,
+            }
+        }
+    }
+
+    /// All slots that are here, in the order they came.
+    fn take(&self) -> Vec<u32> {
+        let mut out = Vec::new();
+        let mut at = self.top.swap(NONE, Acquire);
+        while at != NONE {
+            out.push(at);
+            // From here the slot may come again.
+            at = self.under[at as usize].swap(FREE, AcqRel);
+        }
+        self.n.fetch_sub(out.len() as u32, AcqRel);
+        out.reverse();
+        out
+    }
+}
+
+fn pending() -> Option<&'static Pending> {
+    // SAFETY: null, or leaked by `set_links` (published by its Release store).
+    unsafe { PENDING.load(Acquire).as_ref() }
+}
+
+/// Puts the slots that have gathered aside, each with its handles' pins let go
+/// first. The caller holds a raise.
+fn put_aside(p: &Pending) {
+    let slots = p.take();
+    if slots.is_empty() {
+        return;
+    }
+    let stride = stride(word(G_POOL).load(Relaxed));
+    let base = word(G_BASE).load(Relaxed);
+    let frame = crate::frame::current();
+    for idx in slots {
+        let at = u64::from(idx).wrapping_mul(stride).wrapping_add(base);
+        crate::create_pin::slot_freed(at, stride);
+        RESTING.push(idx, frame);
+    }
+    BATCHES.fetch_add(1, Relaxed);
+}
+
 /// The low half of the head: a slot index, `u32::MAX` for none.
 const LO: u64 = 0xffff_ffff;
 const TAG: u64 = 1 << 32;
@@ -291,6 +407,14 @@ fn links() -> &'static [AtomicU32] {
     // SAFETY: a leaked boxed slice of `LINKS_LEN` links, published by the
     // Release store of `LINKS` after its length.
     unsafe { std::slice::from_raw_parts(p, LINKS_LEN.load(Relaxed)) }
+}
+
+/// The links from now on (leaked, as is what else is kept a slot).
+fn set_links(links: Box<[AtomicU32]>) {
+    let p = Box::new(Pending::new(links.len()));
+    PENDING.store(Box::leak(p), Release);
+    LINKS_LEN.store(links.len(), Relaxed);
+    LINKS.store(Box::leak(links).as_mut_ptr(), Release);
 }
 
 /// The pool descriptor's slot stride.
@@ -323,7 +447,7 @@ extern "system" fn init_hook(n: u64) -> u64 {
     let len = n.max(1);
     let last = out.wrapping_add((len - 1).wrapping_mul(stride));
     if len < u64::from(u32::MAX) {
-        let links: Box<[AtomicU32]> = (0..len)
+        let links = (0..len)
             .map(|i| {
                 AtomicU32::new(if i + 1 == len {
                     u32::MAX
@@ -332,8 +456,7 @@ extern "system" fn init_hook(n: u64) -> u64 {
                 })
             })
             .collect();
-        LINKS_LEN.store(links.len(), Relaxed);
-        LINKS.store(Box::leak(links).as_mut_ptr(), Release);
+        set_links(links);
     } else {
         // Not for a sane run: the title's own links, in the slots.
         LINKS.store(std::ptr::null_mut(), Release);
@@ -366,6 +489,25 @@ extern "system" fn push_hook(slot: u64) -> u64 {
     let idx = slot.wrapping_sub(base).checked_div(stride).unwrap_or(0) as u32;
     PUSHES.fetch_add(1, Relaxed);
     let inside = (idx as usize) < links().len();
+    if inside
+        && resting_on()
+        && gather_on()
+        && let Some(p) = pending()
+        && let Some(n) = p.push(idx, crate::frame::current())
+    {
+        let most = links().len() / 4;
+        if n >= BATCH || p.len() + RESTING.len() > most {
+            // The title frees slots on its streaming thread, below the job
+            // threads, whose view creations take the same locks.
+            let _up = victory_mem::ceiling::raise();
+            put_aside(p);
+            let over = RESTING.len().saturating_sub(most);
+            if over > 0 {
+                give_back_early(over);
+            }
+        }
+        return word(G_HEAD).load(Relaxed);
+    }
     let head = if inside && resting_on() {
         // The title frees slots on its streaming thread, below the job threads,
         // whose view creations take the same lock.
@@ -414,6 +556,13 @@ fn put(idx: &[u32], slot: u64) -> u64 {
 /// The slots that have rested go on the list (the descriptor sync's start, at
 /// every submission; one load when none rests).
 pub(crate) fn tick() {
+    if let Some(p) = pending()
+        && p.len() != 0
+        && crate::frame::current() >= p.since.load(Relaxed) + GATHER_FRAMES
+    {
+        let _up = victory_mem::ceiling::raise();
+        put_aside(p);
+    }
     if RESTING.len() == 0 {
         return;
     }
@@ -450,6 +599,12 @@ extern "system" fn pop_hook(out: *mut u64) -> u64 {
     loop {
         let idx = cur as u32;
         if idx == u32::MAX {
+            if let Some(p) = pending()
+                && p.len() != 0
+            {
+                let _up = victory_mem::ceiling::raise();
+                put_aside(p);
+            }
             if RESTING.len() != 0 && give_back_early(EARLY) {
                 cur = head.load(Acquire);
                 continue;
@@ -512,8 +667,7 @@ mod tests {
         let own: Box<[AtomicU32]> = (0..N as u32)
             .map(|i| AtomicU32::new(if i + 1 == N as u32 { u32::MAX } else { i + 1 }))
             .collect();
-        LINKS_LEN.store(own.len(), Relaxed);
-        LINKS.store(Box::leak(own).as_mut_ptr(), Release);
+        set_links(own);
         let slot = |i: u64| slots + i * STRIDE;
         let mut out = 0u64;
         // Pops in order 0, 1, 2; the head keeps its tag; rax is the head
@@ -572,6 +726,8 @@ mod tests {
         assert_eq!(links()[0].load(SeqCst), 1, "no link of its own yet");
         assert_eq!(pop_hook(&mut out), (3 * TAG) | 4);
         assert_eq!(out, slot(4));
+        assert_eq!((pending().unwrap().len(), RESTING.len()), (1, 0));
+        put_aside(pending().unwrap());
         // Rested, it is on top. (Far ahead of the frame clock it was put
         // aside with, which other tests may move.)
         assert_eq!(give(0, 9), []);
@@ -596,6 +752,88 @@ mod tests {
         assert_eq!(out, slot(2));
         pop_hook(&mut out);
         assert_eq!(out, 0, "none left");
+    }
+
+    /// Every slot comes out once for each time it went in, whoever pushes and
+    /// takes, and one that is here already is refused.
+    #[test]
+    fn gathered_slots_come_out_once_each_with_threads_pushing_and_taking() {
+        const SLOTS: u32 = 257;
+        const THREADS: u32 = 4;
+        const ROUNDS: usize = 200_000;
+        let p = Pending::new(SLOTS as usize);
+        // Who holds a slot: a pusher may only push what it holds.
+        let held: Vec<AtomicU32> = (0..SLOTS).map(|_| AtomicU32::new(1)).collect();
+        let pushed = AtomicU64::new(0);
+        let taken = AtomicU64::new(0);
+        let give = |slots: Vec<u32>| {
+            taken.fetch_add(slots.len() as u64, Relaxed);
+            for s in slots {
+                assert_eq!(held[s as usize].swap(1, AcqRel), 0, "slot {s} came twice");
+            }
+        };
+        std::thread::scope(|s| {
+            for t in 0..THREADS {
+                let (p, held, pushed, give) = (&p, &held, &pushed, &give);
+                s.spawn(move || {
+                    let mut x = 0x2545_F491u32.wrapping_mul(t + 1);
+                    for _ in 0..ROUNDS {
+                        x ^= x << 13;
+                        x ^= x >> 17;
+                        x ^= x << 5;
+                        let i = x % SLOTS;
+                        if held[i as usize].swap(0, AcqRel) == 1 {
+                            let n = p.push(i, 0).expect("it is not here");
+                            pushed.fetch_add(1, Relaxed);
+                            if n >= 32 {
+                                give(p.take());
+                            }
+                        }
+                    }
+                });
+            }
+        });
+        give(p.take());
+        assert_eq!(pushed.load(Relaxed), taken.load(Relaxed));
+        assert!(pushed.load(Relaxed) > ROUNDS as u64);
+        assert_eq!(p.len(), 0);
+        assert_eq!(
+            (p.push(5, 0), p.push(6, 0), p.push(5, 0)),
+            (Some(1), Some(2), None)
+        );
+        assert_eq!(p.take(), [5, 6], "in the order they came");
+        assert_eq!(p.push(5, 0), Some(1));
+    }
+
+    /// What a push costs its thread, locks and raise against gathering. Prints.
+    #[test]
+    fn serial_bench_gather_against_a_raise_a_push() {
+        const N: u32 = 6_400;
+        let q: crate::late::Queue<u32> = crate::late::Queue::new();
+        let t = std::time::Instant::now();
+        for i in 0..N {
+            // Once for the queue, once for the pins.
+            drop(victory_mem::ceiling::raise());
+            let _up = victory_mem::ceiling::raise();
+            q.push(i, 0);
+        }
+        let each = t.elapsed();
+        let p = Pending::new(N as usize);
+        let t = std::time::Instant::now();
+        for i in 0..N {
+            if p.push(i, 0).unwrap() >= BATCH {
+                let _up = victory_mem::ceiling::raise();
+                for i in p.take() {
+                    q.push(i, 0);
+                }
+            }
+        }
+        let batched = t.elapsed();
+        eprintln!(
+            "a push: {:.2} us with 2 raises each, {:.3} us gathered",
+            each.as_secs_f64() * 1e6 / f64::from(N),
+            batched.as_secs_f64() * 1e6 / f64::from(N)
+        );
     }
 
     #[test]
