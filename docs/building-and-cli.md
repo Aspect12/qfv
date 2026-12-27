@@ -129,6 +129,10 @@ Common switches:
 | `VICTORY_VK_ROOT_HOMES=0` | Look every root view, vertex and index buffer up in the whole address table |
 | `VICTORY_VK_REC_TALLY=0` | One set of the recorder's barrier and pass counters for all recording threads |
 | `VICTORY_VK_REC_LEAN=0` | The recorder looks at every part of a pipeline and at the whole push block at each draw and dispatch, and binds all vertex buffers again when one changed |
+| `VICTORY_VK_STAGE_PLAN=0` | Each bind of a shader stage reads the pipeline, its shader and the shader's facts, not a list of the stage's root words and views that all shaders with the same one share |
+| `VICTORY_VK_DYNAMIC_PSO=0` | Bake every state into each pipeline. Else pipelines that differ only in culling, winding, depth bias, depth and stencil tests or strip cut share one, and the recorder sets those states. `vk dynamic pso (600 frames)` counts binds (`binds=`), binds saved (`shared=`) and commands that set state (`sets=`). Each setting has a warm of its own |
+| `VICTORY_VK_TIC_SPIN=0` | A recording thread that finds the lock of the texture header flush held sleeps at once, not after looking again for up to 20 µs |
+| `VICTORY_SHARED_TABLE_WAIT=0` | A thread that waits for another to fill a descriptor table they share yields, then sleeps 100 µs at a time. Else it sleeps until it is woken |
 | `VICTORY_VK_RING_KICK_ECL=0` | The ring's write watch is asked for a flush once its descriptor sync is done, not when it begins |
 | `VICTORY_VK_RING_WW_UNLOCKED=0` | `vk-ring-ww` holds the lock of the ring's dirty pages while it asks the write watch |
 | `VICTORY_VK_RING_WW_COALESCE=0` | Ask the ring's write watch for every flush, also when the card is far ahead and the next flush will likely share the release. The ring's line counts them (`left=`: left to the next flush, `left_asked=`: asked for by the release after all) |
