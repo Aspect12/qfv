@@ -14,7 +14,11 @@ use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
 use std::time::Duration;
 
-use victory_loader::title_hooks::{self, vram_budget};
+use victory_loader::title_hooks::{
+    self,
+    fixes::{season, weather},
+    vram_budget,
+};
 use victory_loader::{ImportResolver, Provenance, Resolution, UnimplementedPolicy, prepare};
 use victory_pe::ImportSymbol;
 use windows_sys::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryA};
@@ -26,8 +30,23 @@ extern "system" fn fill(at: *mut u8, byte: i32, len: usize) -> *mut u8 {
     at
 }
 
-/// Kernel functions from this PC and `memset`; anything else is a stub that
-/// traps.
+extern "system" fn copy(to: *mut u8, from: *const u8, len: usize) -> *mut u8 {
+    // SAFETY: the C function's contract.
+    unsafe { std::ptr::copy_nonoverlapping(from, to, len) };
+    to
+}
+
+/// The weather's schedule needs these two.
+extern "system" fn cosine(x: f32) -> f32 {
+    x.cos()
+}
+
+extern "system" fn sine(x: f32) -> f32 {
+    x.sin()
+}
+
+/// Kernel functions from this PC and a few of the C library; anything else is a
+/// stub that traps.
 struct Host;
 
 impl ImportResolver for Host {
@@ -35,9 +54,16 @@ impl ImportResolver for Host {
         let ImportSymbol::Name { name, .. } = symbol else {
             return Resolution::Missing;
         };
-        if name == "memset" {
+        let own = match name.as_str() {
+            "memset" => Some(fill as *const () as usize),
+            "memcpy" => Some(copy as *const () as usize),
+            "cosf" => Some(cosine as *const () as usize),
+            "sinf" => Some(sine as *const () as usize),
+            _ => None,
+        };
+        if let Some(address) = own {
             return Resolution::Found {
-                address: fill as *const () as usize,
+                address,
                 provenance: Provenance::Host,
             };
         }
@@ -98,6 +124,8 @@ fn each_fault_is_survived() {
         std::env::set_var("VICTORY_TITLE_FIXES", "1");
         std::env::set_var("VICTORY_HOOK_VRAM_BUDGET", "1");
         std::env::set_var("VICTORY_LOG_BLOCK_ARENA", "1");
+        // A benchmark goes without two of them.
+        std::env::remove_var("VICTORY_BENCH");
     }
     let prepared = prepare(&std::fs::read(path).unwrap()).unwrap();
     let hash = prepared.original_hash.to_hex();
@@ -119,11 +147,15 @@ fn each_fault_is_survived() {
             "frame-pool-init",
             "reflect-double-free",
             "range-lock",
-            "element-pool"
+            "element-pool",
+            "weather",
+            "rain",
+            "rain-range",
+            "season-sync"
         ]
     );
     let t = Title(base);
-    let faults: [(&str, fn(Title)); 9] = [
+    let faults: [(&str, fn(Title)); 16] = [
         (
             "the mixer gives its lock back",
             the_mixer_gives_its_lock_back,
@@ -151,6 +183,28 @@ fn each_fault_is_survived() {
             the_streaming_hears_of_a_full_card,
         ),
         ("the arena is read", the_arena_is_read),
+        (
+            "the day before the first is the last",
+            the_day_before_the_first_is_the_last,
+        ),
+        (
+            "a clear ends a timed change's lock",
+            a_clear_ends_a_timed_changes_lock,
+        ),
+        (
+            "a hold ends by the shifted clock",
+            a_hold_ends_by_the_shifted_clock,
+        ),
+        (
+            "a lock left behind is given back",
+            a_lock_left_behind_is_given_back,
+        ),
+        ("a season's rain falls", a_seasons_rain_falls),
+        (
+            "a height map keeps its frame's range",
+            a_height_map_keeps_its_frames_range,
+        ),
+        ("the season follows the story", the_season_follows_the_story),
     ];
     for (what, check) in faults {
         println!("{what}");
@@ -470,4 +524,494 @@ fn the_arena_is_read(t: Title) {
         report("block-arena"),
         "used_mb=0 size_mb=2199 peak_mb=600 never_used_mb=1599"
     );
+}
+
+/// Weather data of our own in the title's places: five days with two types a
+/// day, SUNNY until noon and WET until midnight, and types that no day has.
+struct Weather {
+    title: Title,
+    presets: usize,
+    patterns: usize,
+}
+
+const TYPES: usize = 20;
+const HURRICANE: i32 = 11;
+const LOCKED: i32 = 16;
+const SUNNY: i32 = 17;
+const WET: i32 = 18;
+const DAYS: usize = 5;
+
+/// The title's globals (see `title_hooks::fixes::{weather, weather_update}`).
+const PREV: usize = 0xAB4_6190;
+const TIMED: usize = 0xAB4_61B0;
+const STAYS: usize = 0xAB4_61C5;
+const HOLD: usize = 0xAB4_61C8;
+const FORCED: usize = 0xAB4_61CC;
+const FROZEN: usize = 0xAB4_61D0;
+const BLEND: usize = 0xAB4_61E8;
+const OVERRIDE: usize = 0xAB4_6418;
+const CLOCK: usize = 0xAB5_CDC0;
+const DAY_OFFSET: usize = 0xAB4_6140;
+const TIME_OFFSET: usize = 0xAB4_6144;
+const ON_MISSION: usize = 0x9E4_0E38;
+const FALLING: usize = 0x9E6_FFD0;
+const SCRIPT_LOCK: usize = 0xAAD_44E0;
+const WEATHER_LOCK: usize = 0xAB4_5E60;
+/// Not 0: the title's update has nothing to do.
+const NO_UPDATE: usize = 0x751_B110;
+
+impl Weather {
+    fn new(t: Title) -> Weather {
+        // The title's globals point there from now on: never freed.
+        let memory = Box::leak(vec![0u64; 0x800].into_boxed_slice());
+        let base = memory.as_mut_ptr() as usize;
+        let put = |at: usize, v: u32| {
+            // SAFETY: an aligned word of that memory.
+            unsafe { ((base + at) as *mut u32).write(v) }
+        };
+        let point = |at: usize, to: usize| {
+            put(at, (base + to) as u32);
+            put(at + 4, ((base + to) >> 32) as u32);
+        };
+        // The kinds' names, then two presets: dry, and with rain.
+        let (sunny, rain, hurricane) = (0x2000, 0x2004, 0x2008);
+        put(sunny, 0x614A_1F91);
+        put(rain, 0x54A6_9840);
+        put(hurricane, 0x320D_0951);
+        let (dry, rainy) = (0x2100, 0x2200);
+        put(rainy + 0x18, 0.75f32.to_bits());
+        for i in 0..TYPES {
+            let at = i * 0x38;
+            let base_with_rain = [7, 8, 10, 11, 12].contains(&i);
+            put(at + 4, 0x100 + i as u32);
+            point(at + 0x28, if base_with_rain { rainy } else { dry });
+            point(
+                at + 0x30,
+                match i as i32 {
+                    HURRICANE => hurricane,
+                    WET => rain,
+                    _ => sunny,
+                },
+            );
+        }
+        // A set of two halves of a season, each with the same days; a day is
+        // the number of its pattern.
+        let (set, halves, days, patterns) = (0x2400, 0x2500, 0x2600, 0x2800);
+        point(set + 8, halves);
+        put(set + 0x10, 2);
+        for half in [halves, halves + 40] {
+            point(half + 8, days);
+            put(half + 0x10, DAYS as u32);
+        }
+        let (types, until) = (0x2700, 0x2710);
+        put(types, SUNNY as u32);
+        put(types + 4, WET as u32);
+        put(until, 0.5f32.to_bits());
+        put(until + 4, 1.0f32.to_bits());
+        for day in 0..DAYS {
+            put(days + 4 * day, day as u32);
+            let at = patterns + 80 * day;
+            for (list, to) in [(0x10, types), (0x20, types), (0x30, until)] {
+                point(at + list, to);
+                put(at + list + 8, 2);
+            }
+        }
+        t.set(0xAB4_5E80, TYPES as u32);
+        t.set(0xAB4_5EB8, base);
+        t.set(0xAB4_6538, base + set);
+        t.set(0xAB4_6540, 1u16);
+        t.set(0xAB4_6528, base + patterns);
+        t.set(0xAB4_6530, DAYS as u16);
+        t.set(0xAB4_6548, [0u32, 0]);
+        // Half of a type's time is the way to it.
+        t.set(0xAB4_651C, 0.5f32);
+        t.set(0x856_E340, 0usize);
+        t.set(ON_MISSION, 0u8);
+        t.set(OVERRIDE, -1i32);
+        t.set(SCRIPT_LOCK, FREE);
+        t.set(WEATHER_LOCK, FREE);
+        let w = Weather {
+            title: t,
+            presets: base + dry,
+            patterns: base + patterns,
+        };
+        w.quiet();
+        w
+    }
+
+    /// Nothing forced, nothing under way; 10 June 2026, 12:10.
+    fn quiet(&self) {
+        let t = self.title;
+        t.set(PREV, [SUNNY, -1]);
+        t.set(PREV + 8, 0f32);
+        t.set(TIMED, -1i32);
+        t.set(HOLD, 0i32);
+        t.set(FORCED, -1i32);
+        t.set(FROZEN, 0u8);
+        t.set(BLEND, [-1i32; 2]);
+        t.set(CLOCK, [3i32, 10, 5, 2026, 12, 10, 0, 0]);
+        t.set(DAY_OFFSET, 0i32);
+        t.set(TIME_OFFSET, 0f32);
+        t.set(FALLING, -1f32);
+        t.set(NO_UPDATE, 1u32);
+    }
+
+    /// The title's update, with ours around it.
+    fn update(&self) {
+        // SAFETY: the title's function, which finds nothing to do.
+        unsafe { self.title.function::<extern "system" fn()>(0x237_0F50)() }
+    }
+
+    fn locks(&self) -> [[u32; 2]; 2] {
+        [SCRIPT_LOCK, WEATHER_LOCK].map(|at| self.title.get(at))
+    }
+}
+
+impl Title {
+    /// The title's function at `at`.
+    ///
+    /// # Safety
+    /// `F` is that function's type.
+    unsafe fn function<F: Copy>(self, at: usize) -> F {
+        let at = self.0 + at;
+        assert_eq!(size_of::<F>(), size_of::<usize>());
+        // SAFETY: the caller's promise; a function pointer is an address.
+        unsafe { std::mem::transmute_copy(&at) }
+    }
+}
+
+fn the_day_before_the_first_is_the_last(t: Title) {
+    let w = Weather::new(t);
+    for day in 0..DAYS {
+        // SAFETY: the title's `day_before([set, half, day]) -> pattern`.
+        let before: extern "system" fn(*const [u32; 3]) -> usize =
+            unsafe { t.function(0x237_0F00) };
+        let got = before(&[0, 1, day as u32]);
+        assert_eq!(got, w.patterns + 80 * ((day + DAYS - 1) % DAYS), "{day}");
+    }
+}
+
+fn a_clear_ends_a_timed_changes_lock(t: Title) {
+    let w = Weather::new(t);
+    // SAFETY: what a script's "clear" runs.
+    let clear: extern "system" fn() = unsafe { t.function(0x3EB_8510) };
+    // A change that would force its type at its end.
+    t.set(TIMED, WET);
+    t.set(STAYS, 1u8);
+    clear();
+    assert_eq!((t.get::<u8>(STAYS), t.get::<i32>(TIMED)), (0, WET));
+    // A forced type goes back to the schedule, as before.
+    w.quiet();
+    t.set(FORCED, WET);
+    clear();
+    assert_eq!(t.get::<i32>(FORCED), -1);
+}
+
+fn a_hold_ends_by_the_shifted_clock(t: Title) {
+    let w = Weather::new(t);
+    // SAFETY: the title's functions of a date.
+    let (add_days, seconds): (
+        extern "system" fn(*mut [i32; 8], i32) -> u64,
+        extern "system" fn(*const [i32; 8], u32) -> i32,
+    ) = unsafe { (t.function(0x51A_D0A0), t.function(0x535_1DC0)) };
+    // The type is forced at the end of its change, and the schedule asked for.
+    let release = || {
+        t.set(TIMED, LOCKED);
+        t.set(TIMED + 4, [1f32, 0.0]);
+        t.set(STAYS, [1u8, 1]);
+        t.set(0xAB4_61C0, 45f32);
+        // The clock's speed: a minute in five seconds.
+        t.set(0xAB4_9E78, 1f32);
+        t.set(0x7F0_28E4, 5_000i32);
+        t.set(0xABB_EF4C, 0.1f32);
+        // SAFETY: the title's `forced(this is the frame's last) -> ended`.
+        let forced: extern "system" fn(u8) -> u8 = unsafe { t.function(0x237_1B40) };
+        assert_eq!(forced(1), 1);
+        assert_eq!(t.get::<i32>(FORCED), LOCKED);
+        // On the way to the schedule's type.
+        assert_eq!(t.get::<i32>(TIMED), WET);
+    };
+    for days in [-3, 0, 4] {
+        w.quiet();
+        t.set(DAY_OFFSET, days);
+        // 12:10 and 2:24 are 14:34. The type lasts from noon to midnight, so
+        // the way to it ends at 18:00.
+        t.set(TIME_OFFSET, 0.1f32);
+        release();
+        let mut end: [i32; 8] = t.get(CLOCK);
+        end[4..].copy_from_slice(&[18, 0, 0, 0]);
+        add_days(&mut end, days);
+        let late = t.get::<i32>(HOLD) - seconds(&end, 1970);
+        assert!(late.abs() <= 2, "{days} days: {late} s late");
+        // Its end is ahead: it stays, and ends once it is past, though the
+        // type is still forced.
+        w.update();
+        assert_ne!(t.get::<i32>(HOLD), 0);
+        t.set(CLOCK + 16, 15i32); // 17:34 in all
+        w.update();
+        assert_ne!(t.get::<i32>(HOLD), 0);
+        t.set(CLOCK + 16, 16i32);
+        w.update();
+        assert_eq!(t.get::<i32>(HOLD), 0, "{days} days");
+    }
+    println!("{}", report("weather"));
+}
+
+fn a_lock_left_behind_is_given_back(t: Title) {
+    let w = Weather::new(t);
+    let free = [[0, u32::MAX]; 2];
+    let state = || {
+        (
+            t.get::<i32>(FORCED),
+            t.get::<u8>(FROZEN),
+            t.get::<i32>(TIMED),
+        )
+    };
+    // A type of the schedule's goes at once, a freeze with it.
+    t.set(FORCED, WET);
+    t.set(FROZEN, 1u8);
+    assert_eq!(weather::let_go_now(), Some(true));
+    assert_eq!((state(), w.locks()), ((-1, 0, -1), free));
+    // A freeze alone.
+    t.set(FROZEN, 1u8);
+    assert_eq!(weather::let_go_now(), Some(true));
+    assert_eq!((state(), w.locks()), ((-1, 0, -1), free));
+    // A type that no day has: over time to one that a day has.
+    w.quiet();
+    t.set(FORCED, LOCKED);
+    assert_eq!(weather::let_go_now(), Some(true));
+    let (forced, _, timed) = state();
+    assert!(forced == LOCKED && [SUNNY, WET].contains(&timed));
+    assert_eq!(w.locks(), free);
+    // The story's: a hurricane; anything in a mission; a change under way.
+    w.quiet();
+    let stays = |what| {
+        let before = state();
+        assert_eq!(weather::let_go_now(), Some(false), "{what}");
+        assert_eq!((state(), w.locks()), (before, free), "{what}");
+    };
+    t.set(FORCED, HURRICANE);
+    stays("a hurricane");
+    t.set(FORCED, WET);
+    t.set(ON_MISSION, 1u8);
+    stays("in a mission");
+    t.set(ON_MISSION, 0u8);
+    let presets = Box::leak(Box::new([0u32, 1]));
+    t.set(0x856_E340, &raw const *presets as usize);
+    stays("in a cutscene");
+    t.set(0x856_E340, 0usize);
+    t.set(TIMED, SUNNY);
+    stays("a timed change");
+    t.set(TIMED, -1i32);
+    // Somebody has one of the locks: not now, without a wait.
+    // SAFETY: the title's own lock and unlock.
+    let (take, give): (extern "system" fn(usize), extern "system" fn(usize)) =
+        unsafe { (t.function(0x4B40), t.function(0x4D9_DAB0)) };
+    for lock in [SCRIPT_LOCK, WEATHER_LOCK] {
+        take(t.0 + lock);
+        let other = std::thread::spawn(weather::let_go_now);
+        assert_eq!(other.join().unwrap(), None);
+        assert_eq!(state(), (WET, 0, -1));
+        // This thread has it already: once more, and it still has it.
+        let count = |lock| t.get::<u32>(lock + 0x10);
+        assert_eq!(count(lock), 1);
+        assert_eq!(weather::let_go_now(), Some(true));
+        assert_eq!(count(lock), 1);
+        give(t.0 + lock);
+        assert_eq!(w.locks(), free);
+        w.quiet();
+        t.set(FORCED, WET);
+    }
+}
+
+fn a_seasons_rain_falls(t: Title) {
+    let w = Weather::new(t);
+    let types: usize = t.get(0xAB4_5EB8);
+    let record = types + WET as usize * 0x38;
+    let now = || {
+        // SAFETY: a type's record of ours: its preset and its atmosphere.
+        let (preset, atmosphere) = unsafe {
+            (
+                ((record + 0x28) as *const usize).read_volatile(),
+                ((record + 4) as *const u32).read_volatile(),
+            )
+        };
+        (t.get::<f32>(FALLING), preset - w.presets, atmosphere)
+    };
+    let (dry, wet) = ((-1.0, 0, 0x112), (0.75, 0x100, 0x108));
+    w.update();
+    assert_eq!(now(), dry);
+    // By the schedule; forced, as by a benchmark's hold; in a mission, not.
+    t.set(PREV, [WET, -1]);
+    w.update();
+    assert_eq!(now(), wet);
+    t.set(PREV, [SUNNY, -1]);
+    w.update();
+    assert_eq!(now(), dry);
+    t.set(FORCED, WET);
+    w.update();
+    assert_eq!(now(), wet);
+    println!("{}", report("rain"));
+    t.set(ON_MISSION, 1u8);
+    w.update();
+    assert_eq!(now(), dry);
+}
+
+fn a_height_map_keeps_its_frames_range(t: Title) {
+    // Both calls of the pass get the phase until there is a copy.
+    let phase = vec![0u64; 0x400];
+    let phase = phase.leak().as_mut_ptr() as usize;
+    t.set(0x852_7BC0, phase);
+    let range = |v: [f32; 2]| {
+        // SAFETY: the phase of ours.
+        unsafe { ((phase + 0xF50) as *mut [f32; 2]).write_volatile(v) }
+    };
+    let read = || {
+        [(0x359_DEFD, 0xF50), (0x359_DF10, 0xF54)].map(|(at, field)| {
+            // SAFETY: what the title calls there, and the read behind it.
+            unsafe {
+                let phase: extern "system" fn() -> usize = std::mem::transmute(t.called(at));
+                (phase().wrapping_add(field) as *const f32).read_volatile()
+            }
+        })
+    };
+    range([300.0, -20.0]);
+    assert_eq!(read(), [300.0, -20.0]);
+    // The way to the renderer. (It reads the size of a table first.)
+    let table = vec![0u64; 16].leak().as_ptr() as usize;
+    let object = [table; 8];
+    t.set(0x8FD_C520, object.as_ptr() as usize);
+    // SAFETY: the title's `prepare(phase)`.
+    let prepare: extern "system" fn(usize) -> u64 = unsafe { t.function(0x200_E050) };
+    prepare(phase);
+    range([310.0, -10.0]);
+    assert_eq!(read(), [300.0, -20.0]);
+    println!("{}", report("rain-range"));
+}
+
+/// The seasons in the title's places, by the names that it has for them, and
+/// the title's own list of the story, save and load.
+fn the_season_follows_the_story(t: Title) {
+    const WINTER: [u32; 3] = [0x3EAC_282A, 0xB0DC_B669, 0xD74C_17E3];
+    const SPRING: [u32; 3] = [0x6A4F_DBC9, 0x011C_FBC6, 0x6F9D_6D8A];
+    const SUMMER: [u32; 3] = [0x91F6_D955, 0xE402_EEEA, 0x968B_63D3];
+    const AUTUMN: [u32; 3] = [0x6C51_F409, 0xB0F3_4E0C, 0x2F8A_57A0];
+    const SEASON: usize = 0xAB4_6548;
+    const SLOTS: usize = 8;
+    let w = Weather::new(t);
+    // Four seasons with two halves each.
+    let sets = vec![0u64; 3 * 4].leak().as_mut_ptr() as usize;
+    let halves = vec![0u64; 5 * 8].leak().as_mut_ptr() as usize;
+    for (i, [season, early, late]) in [WINTER, SPRING, SUMMER, AUTUMN].into_iter().enumerate() {
+        // SAFETY: the memory of the two lists above.
+        unsafe {
+            let set = sets + 24 * i;
+            (set as *mut u32).write(season);
+            ((set + 8) as *mut usize).write(halves + 80 * i);
+            ((set + 16) as *mut u16).write(2);
+            for (j, name) in [early, late].into_iter().enumerate() {
+                let half = halves + 80 * i + 40 * j;
+                (half as *mut [u32; 2]).write([name, 100 + (i * 2 + j) as u32]);
+            }
+        }
+    }
+    t.set(0xAB4_6538, sets);
+    t.set(0xAB4_6540, 4u16);
+    // The list, as the title probes it: by the low bits, then the next.
+    let list = vec![0u32; 3 * SLOTS].leak().as_mut_ptr() as usize;
+    let story = |facts: &[u32]| {
+        // SAFETY: the memory of the list above.
+        let list = unsafe { std::slice::from_raw_parts_mut(list as *mut [u32; 3], SLOTS) };
+        list.fill([0; 3]);
+        for fact in facts {
+            let mut at = *fact as usize % SLOTS;
+            while list[at][0] != 0 {
+                at = (at + 1) % SLOTS;
+            }
+            list[at] = [*fact, 0xFFFF, 0];
+        }
+        t.set(0x9DF_7A2C, facts.len() as u32);
+    };
+    t.set(0x9DF_7A30, list);
+    t.set(0x9DF_7A28, SLOTS as u32);
+    let chapters = [
+        (0x0161_2DBB, [WINTER[0], WINTER[2]], [0u32, 1]),
+        (0x63F7_F2EB, [SPRING[0], SPRING[1]], [1, 0]),
+        (0x35C1_167E, [SPRING[0], SPRING[2]], [1, 1]),
+        (0x47B0_3A5C, [SUMMER[0], SUMMER[1]], [2, 0]),
+        (0x9817_5B29, [AUTUMN[0], AUTUMN[1]], [3, 0]),
+    ];
+    let facts: Vec<u32> = chapters.iter().map(|c| c.0).collect();
+    let free = [[0, u32::MAX]; 2];
+    let sync = || season::sync_now().expect("no lock is busy");
+    // The start, before the first chapter.
+    story(&[]);
+    t.set(SEASON, [0u32, 0]);
+    let start = (WINTER[0], WINTER[1]);
+    assert_eq!(sync(), (0, start, start));
+    let mut before = start;
+    for (i, (_, [season, half], place)) in chapters.into_iter().enumerate() {
+        // All chapters up to this one are in the list.
+        story(&facts[..=i]);
+        t.set(DAY_OFFSET, 3i32);
+        assert_eq!(sync(), (i + 1, before, (season, half)));
+        assert_eq!(t.get::<[u32; 2]>(SEASON), place);
+        // The title's own part of it: the schedule's offset goes.
+        assert_eq!(t.get::<i32>(DAY_OFFSET), 0);
+        assert_eq!(w.locks(), free);
+        before = (season, half);
+        // Not again, and not back.
+        assert_eq!(sync(), (i + 1, before, before));
+        story(&facts[..i]);
+        assert_eq!(sync(), (i, before, before));
+    }
+    // From the start to the last at once. Not in a mission; not a season that
+    // no chapter has.
+    story(&facts);
+    t.set(SEASON, [0u32, 0]);
+    t.set(0x98F_84A8, 1u8);
+    assert_eq!(sync(), (5, start, start));
+    t.set(0x98F_84A8, 0u8);
+    t.set(SEASON, [2u32, 1]);
+    let late_summer = (SUMMER[0], SUMMER[2]);
+    assert_eq!(sync(), (5, late_summer, late_summer));
+    t.set(SEASON, [0u32, 0]);
+    assert_eq!(sync().2, (AUTUMN[0], AUTUMN[1]));
+
+    // What the title puts into a save is the two names, and it takes them back.
+    let save = [0u32; 16].map(std::cell::Cell::new);
+    // SAFETY: the title's save and load of the clock and the season.
+    let (keep, load): (
+        extern "system" fn(*const std::cell::Cell<u32>),
+        extern "system" fn(*const std::cell::Cell<u32>) -> u64,
+    ) = unsafe { (t.function(0x288_0CB0), t.function(0x288_0D50)) };
+    // The save notes the session's number too.
+    const SESSION: usize = 0x9E2_4D98;
+    let mut session = [0u64; 0x40];
+    session[0x178 / 8] = 1;
+    t.set(SESSION, session.as_ptr() as usize);
+    keep(save.as_ptr());
+    t.set(SESSION, 0usize);
+    assert_eq!([save[10].get(), save[11].get()], [AUTUMN[0], AUTUMN[1]]);
+    t.set(SEASON, [0u32, 0]);
+    load(save.as_ptr());
+    assert_eq!(t.get::<[u32; 2]>(SEASON), [3, 0]);
+    // A save of the first chapter after play in the last. The title clears the
+    // list before a load: believed. If it did not, the save keeps its season.
+    save[10].set(WINTER[0]);
+    save[11].set(WINTER[1]);
+    let winter_after = |clear: bool| {
+        story(&facts);
+        season::played();
+        if clear {
+            // SAFETY: the title's own clear, with nothing registered.
+            unsafe { t.function::<extern "system" fn()>(0x3B2_6250)() };
+            assert_eq!(t.get::<u32>(0x9DF_7A2C), 0, "the list is not empty");
+            story(&facts[..1]);
+        }
+        load(save.as_ptr());
+        sync()
+    };
+    assert_eq!(winter_after(false), (5, start, start));
+    assert_eq!(winter_after(true), (1, start, (WINTER[0], WINTER[2])));
 }

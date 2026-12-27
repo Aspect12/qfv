@@ -120,6 +120,7 @@ To customize keys, mouse buttons, the scroll wheel, or look sensitivity, copy [`
 | **[NVIDIA DLSS Setup](docs/dlss.md)** | Enabling DLSS Super Resolution, Ray Reconstruction, Frame Generation, and Streamline SDK notes. |
 | **[Output Sizes & Ultrawide](docs/ultrawide.md)** | `21:9` and `32:9` outputs, Series X below 4K, and Series S above 1080p. |
 | **[Asset Policy](docs/asset-policy.md)** | Rules for what may and may not be stored in this repository. |
+| **[Fixes & Hooks in the Game's Own Code](docs/title-hooks.md)** | What QFV changes in the game's code, with the switch for each: crash fixes, weather and rain fixes, speed. |
 | **[Credits & Attributions](CREDITS.md)** | The base project, community forks, libraries, and tools used here. |
 
 ---
@@ -127,3 +128,5 @@ To customize keys, mouse buttons, the scroll wheel, or look sensitivity, copy [`
 ## License
 
 Licensed under **GPL-3.0-or-later**. See [LICENSE](LICENSE). The license does not cover the constant tables for the BCPack format noted in [docs/asset-policy.md](docs/asset-policy.md). Full attributions for the base project, forks, and third-party libraries are listed in [CREDITS.md](CREDITS.md). The support for other output sizes ([docs/ultrawide.md](docs/ultrawide.md)) is ported from [VI-Ultrawide](https://github.com/outcome/VI-Ultrawide) `9f5c60f` (MIT), with the output memory sizing from [tequila](https://github.com/recompdev/tequila) `207a096` (GPL-3.0-or-later). The render memory for a native 4K scene follows tequila `207a096` and [Darner](https://codeberg.org/TrustNo1-Coder/VIctory-NVIDIA) `70ad47f92` (GPL-3.0-or-later).
+
+The weather, rain, season, and rain height range fixes are ported from [PengVIn](https://git.gtahub.st/Panzanella/PengVIn) (`868b0c8`, by way of VODKA `v0.9.0-rc.4`), [Tequila](https://github.com/recompdev/tequila) (`be81e62`, `207a096`), [LarpCity's larp](https://git.gtahub.st/github/git.larpcity.xyz--larpcity--larp) (`507b0b8b`), [sov87/larp-weather-fix](https://github.com/sov87/larp-weather-fix) (`4a675df`), and [Clancy](https://github.com/ka1qux/clancy-larp) (`1409975`), all GPL-3.0. The season of each chapter was found by the authors of VI-Patch's "Weather fix" (ZiZc3, TaPiOn-, idarius). The idea behind the rain fix is from [KetcappDev/Larp-Universal-Rain-Fix](https://github.com/KetcappDev/Larp-Universal-Rain-Fix) (`ec173d9`, MIT).

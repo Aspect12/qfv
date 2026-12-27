@@ -293,6 +293,27 @@ impl<'a> Draft<'a> {
         self.replace(what, at, old, hook)?;
         Ok(original)
     }
+
+    /// As [`Draft::detour`], for a function whose one detour serves several
+    /// hooks. The first to ask places it and gets the original's address. For
+    /// every other the same edit is taken in again (it writes the same bytes)
+    /// and `None` comes back: whichever of them is asked for alone still has
+    /// its detour, and none refuses the other. `what` names the detour.
+    pub fn shared_detour(
+        &mut self,
+        what: &'static str,
+        at: usize,
+        old: &[u8],
+        hook: usize,
+    ) -> Result<Option<usize>, Refused> {
+        let same = |e: &&Edit| e.what == what && e.at == at && e.old == old;
+        if let Some(there) = self.taken.iter().find(same) {
+            self.relies_on(what, at, old)?;
+            self.edits.push(there.clone());
+            return Ok(None);
+        }
+        self.detour(what, at, old, hook).map(Some)
+    }
 }
 
 /// Whether control never runs off the end of `code`.
@@ -369,6 +390,29 @@ mod tests {
         // The jump at the entry reaches the hook's far jump.
         let hook = rel(&edits[0].new, 0x15) - ARENA;
         assert_eq!(arena[hook..hook + 14], far_jump(0x7777));
+    }
+
+    #[test]
+    fn plan_shares_a_detour_only_by_its_name() {
+        let bytes = image();
+        let old = bytes[0x10..0x1B].to_vec();
+        let mut plan = Plan::default();
+        let mut d = Draft::new(Image::copy(BASE, &bytes), ARENA, &plan);
+        assert!(matches!(
+            d.shared_detour("f", 0x10, &old, 0x7777),
+            Ok(Some(_))
+        ));
+        let (edits, arena) = d.done();
+        plan = Plan { edits, arena };
+        let mut d = Draft::new(Image::copy(BASE, &bytes), ARENA, &plan);
+        assert_eq!(d.shared_detour("f", 0x10, &old, 0x7777), Ok(None));
+        let (edits, arena) = d.done();
+        assert_eq!((&edits, &arena), (&plan.edits, &plan.arena));
+        let mut d = Draft::new(Image::copy(BASE, &bytes), ARENA, &plan);
+        assert_eq!(
+            d.shared_detour("g", 0x10, &old, 0x7777),
+            Err(Refused::Overlaps("g", 0x10))
+        );
     }
 
     #[test]
