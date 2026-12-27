@@ -147,8 +147,8 @@ pub fn w18b_opt() -> bool {
 }
 
 /// `VICTORY_DSTORAGE_LATE` (on; `=0`: off; flips by bench lap): victory-hle
-/// has DirectStorage workers at the level of the title's job threads for
-/// reads that have waited too long (`modules::dstorage::late`).
+/// has DirectStorage workers above the others for reads that have waited too
+/// long (`modules::dstorage::late`; their level: `VICTORY_DSTORAGE_LATE_PRIO`).
 pub fn dstorage_late() -> bool {
     toggled!("VICTORY_DSTORAGE_LATE", on)
 }

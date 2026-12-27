@@ -13,16 +13,22 @@
 //! four processors from the title at once, and p90 of the frames rose by
 //! 2 ms.
 //!
-//! **What.** These workers run at the level of the title's job threads and
-//! sleep until a read has waited for a while, each one longer than the one
+//! **What.** These workers run above the others and sleep until a read has waited for a while, each one longer than the one
 //! before ([`LATE_MS`]). Then they run reads, in the scheduler's order like
-//! the others, until none waits that long. So a burst always gets a
-//! processor, a second one if that is not enough, and only a long queue
-//! takes as many from the title as the workers may use; a read that comes
-//! alone never meets them. They count against the bound on decodes
+//! the others, until none waits that long. So a long queue gets more
+//! processors than a short one, and a read that comes alone never meets
+//! them. They count against the bound on decodes
 //! (`super::active_max`) but do not wait for it: the workers that fill the
 //! bound may be the ones without a processor.
+//!
+//! **Their level** (`VICTORY_DSTORAGE_LATE_PRIO`, `1` unless set; an in-run
+//! comparison flips between 1, on, and 2, off). Up to v0.4.1 it was that of
+//! the title's job threads and of the threads that record its command lists
+//! (`THREAD_PRIORITY_HIGHEST`, `2`): a burst was sure of a processor, and took
+//! it from the recording that the frame waits for. One below, it goes before
+//! all but those.
 
+use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::time::{Duration, Instant};
 
@@ -38,15 +44,36 @@ const MOST: usize = 4;
 /// in the staging buffer.
 const AGAIN: Duration = Duration::from_millis(2);
 
+/// Their level relative to the process's (`VICTORY_DSTORAGE_LATE_PRIO`).
+const PRIO: &str = "VICTORY_DSTORAGE_LATE_PRIO";
+
+/// [`PRIO`]'s reading: `THREAD_PRIORITY_NORMAL` to `THREAD_PRIORITY_HIGHEST`,
+/// `THREAD_PRIORITY_ABOVE_NORMAL` unless it is one of them.
+fn level_from(value: Option<&str>) -> i32 {
+    match value.map(str::trim) {
+        Some("0") => 0,
+        Some("2") => 2,
+        _ => 1,
+    }
+}
+
+/// The workers' level now.
+fn level() -> i32 {
+    static ASKED: OnceLock<i32> = OnceLock::new();
+    match victory_gpu::ab_switched(PRIO) {
+        Some(on) => level_from(Some(if on { "1" } else { "2" })),
+        None => *ASKED.get_or_init(|| level_from(std::env::var(PRIO).ok().as_deref())),
+    }
+}
+
 /// Reads each worker ran since the 10 s line.
 static TAKEN: [AtomicU64; MOST] = [const { AtomicU64::new(0) }; MOST];
 
-/// How many reads each worker ran since the last call, as `a/b/c/d`.
+/// How many reads each worker ran since the last call, as `a/b/c/d`, and the
+/// workers' level.
 pub(super) fn taken() -> String {
-    TAKEN
-        .each_ref()
-        .map(|t| t.swap(0, Relaxed).to_string())
-        .join("/")
+    let taken = TAKEN.each_ref().map(|t| t.swap(0, Relaxed).to_string());
+    format!("{} late_prio={:+}", taken.join("/"), level())
 }
 
 /// Starts them: as many as may decode at once.
@@ -85,19 +112,30 @@ impl Lanes {
     }
 }
 
-/// Worker `i`.
-fn work(scheduler: &'static Scheduler, i: usize) {
+/// The calling worker at `level`.
+fn set_level(level: i32) {
     #[cfg(windows)]
     {
-        use windows_sys::Win32::System::Threading::{
-            GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_HIGHEST,
-        };
+        use windows_sys::Win32::System::Threading::{GetCurrentThread, SetThreadPriority};
         // SAFETY: a plain call on our own thread's pseudo-handle.
-        unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST) };
+        unsafe { SetThreadPriority(GetCurrentThread(), level) };
     }
+    #[cfg(not(windows))]
+    let _ = level;
+}
+
+/// Worker `i`.
+fn work(scheduler: &'static Scheduler, i: usize) {
+    let mut at = None;
     prof::worker();
     let late = Duration::from_millis(LATE_MS[i]);
     loop {
+        // (Before the lock, which raises the thread while it is held.)
+        let want = level();
+        if at != Some(want) {
+            set_level(want);
+            at = Some(want);
+        }
         let mut lanes = scheduler.lock();
         let mut wait = late / 2;
         while victory_gpu::dstorage_late() {
@@ -119,6 +157,20 @@ fn work(scheduler: &'static Scheduler, i: usize) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_level_is_below_the_recording_threads_unless_asked() {
+        for (value, level) in [
+            (None, 1),
+            (Some(""), 1),
+            (Some("1"), 1),
+            (Some(" 2 "), 2),
+            (Some("0"), 0),
+            (Some("15"), 1),
+        ] {
+            assert_eq!(level_from(value), level, "{value:?}");
+        }
+    }
 
     #[test]
     fn a_read_is_late_after_its_workers_time() {
