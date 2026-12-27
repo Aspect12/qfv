@@ -212,34 +212,39 @@ pub(super) fn step(
             let (fill, over) = card(dev, marks);
             if let Some(rule) = rule(fill, over, pool_free, cold, compact_on() && ordered(dev)) {
                 let engine = engine.clone();
+                let tight = VramPressure::from_permille(fill) >= VramPressure::High;
                 FOUND.start(super::scan::on(), move |walk| {
                     let (pages, blocks) = engine.shrink_scan(frame, rule, walk);
+                    let found = pages.len();
                     Found {
                         pages,
                         blocks,
                         frame,
                         frames: rule.frames,
+                        rest: super::scan::rest_ms(found, rule.limit, tight),
                     }
                 });
                 found = FOUND.take();
             }
         }
-        let any = match found {
+        let rest = match found {
             Taken::Running => return Vec::new(),
-            Taken::Idle => false,
+            Taken::Idle => 1000,
             Taken::Done(f) => scan.keep(f),
         };
-        NEXT_MS.store(now + if any { 250 } else { 1000 }, Ordering::Relaxed);
+        NEXT_MS.store(now + rest, Ordering::Relaxed);
     }
     scan.take(engine, frame)
 }
 
-/// What a scan found, with its frame and its cold age.
+/// What a scan found, with its frame, its cold age and how long the next one
+/// waits (ms).
 struct Found {
     pages: Vec<PhysPage>,
     blocks: ShrinkBlocks,
     frame: u32,
     frames: u32,
+    rest: u64,
 }
 
 static FOUND: Slot<Found> = Slot::new();
@@ -406,15 +411,15 @@ impl Packing {
 }
 
 impl Scan {
-    /// Keeps what a scan found; whether there is a page to take.
-    fn keep(&mut self, f: Found) -> bool {
+    /// Keeps what a scan found; how long the next one waits (ms).
+    fn keep(&mut self, f: Found) -> u64 {
         *BLOCKS.lock().unwrap_or_else(PoisonError::into_inner) = Some(f.blocks);
         STATS[0].fetch_add(1, Ordering::Relaxed);
         STATS[1].fetch_add(f.pages.len() as u64, Ordering::Relaxed);
         self.pages = f.pages.into();
         self.frame = f.frame;
         self.frames = f.frames;
-        !self.pages.is_empty()
+        f.rest
     }
 
     /// The next chunk, at most one a frame, with a release whose binds wait
