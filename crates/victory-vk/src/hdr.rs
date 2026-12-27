@@ -285,9 +285,22 @@ impl OverlayPq {
         v
     }
 
+    /// [`OverlayPq::texel`], for texels in the order they lie in: `last` is
+    /// the texel before (`u64::MAX`: none) and what it became. Most of a box
+    /// is runs of one colour, and a run is looked up once.
+    #[inline]
+    fn next(&mut self, last: &mut (u64, u32), bgra: [u8; 4]) -> u32 {
+        let key = u64::from(u32::from_le_bytes(bgra));
+        if key != last.0 {
+            *last = (key, self.texel(bgra));
+        }
+        last.1
+    }
+
     /// [`OverlayPq::convert`] in place: each BGRA8 texel of the box
     /// replaced by its swapchain texel.
     pub fn convert_in_place(&mut self, bytes: &mut [u8], pitch: usize, width: usize, rows: usize) {
+        let mut last = (u64::MAX, 0);
         for row in 0..rows {
             let at = row * pitch;
             let end = at + width * 4;
@@ -295,7 +308,7 @@ impl OverlayPq {
                 break;
             }
             for t in bytes[at..end].chunks_exact_mut(4) {
-                let v = self.texel([t[0], t[1], t[2], t[3]]);
+                let v = self.next(&mut last, [t[0], t[1], t[2], t[3]]);
                 t.copy_from_slice(&v.to_le_bytes());
             }
         }
@@ -319,6 +332,7 @@ impl OverlayPq {
     /// `src` (BGRA8) into `dst` (the swapchain's 10-bit texels, same layout).
     /// Rows or texels past either slice's end are left out.
     pub fn convert(&mut self, src: &[u8], dst: &mut [u8], pitch: usize, width: usize, rows: usize) {
+        let mut last = (u64::MAX, 0);
         for row in 0..rows {
             let at = row * pitch;
             let end = at + width * 4;
@@ -329,7 +343,7 @@ impl OverlayPq {
                 .chunks_exact(4)
                 .zip(dst[at..end].chunks_exact_mut(4))
             {
-                let v = self.texel([s[0], s[1], s[2], s[3]]);
+                let v = self.next(&mut last, [s[0], s[1], s[2], s[3]]);
                 d.copy_from_slice(&v.to_le_bytes());
             }
         }
@@ -537,6 +551,60 @@ mod tests {
                 );
             }
             assert_eq!(&dst[row * 12 + 8..row * 12 + 12], &[0xaa; 4], "the gap");
+        }
+    }
+
+    /// Runs of a colour, single texels and texels that share a cache slot:
+    /// both conversions give what [`OverlayPq::texel`] gives texel by texel,
+    /// and leave the bytes past a row's width alone.
+    #[test]
+    fn vk_cpu_overlay_runs_convert_as_single_texels() {
+        const PITCH: usize = 68 * 4;
+        const WIDTH: usize = 61;
+        const ROWS: usize = 40;
+        for format in [
+            vk::Format::A2B10G10R10_UNORM_PACK32,
+            vk::Format::A2R10G10B10_UNORM_PACK32,
+        ] {
+            let mut n = 0x2545_f491u32;
+            let mut rand = || {
+                n ^= n << 13;
+                n ^= n >> 17;
+                n ^= n << 5;
+                n
+            };
+            // Black without alpha and white (keys 0 and `u32::MAX`) too.
+            let mut src = Vec::new();
+            while src.len() < PITCH * ROWS {
+                let colour = match rand() % 4 {
+                    0 => 0,
+                    1 => u32::MAX,
+                    _ => rand(),
+                };
+                let run = if rand() % 3 == 0 { 1 } else { rand() % 90 + 1 };
+                for _ in 0..run {
+                    src.extend_from_slice(&colour.to_le_bytes());
+                }
+            }
+            src.truncate(PITCH * ROWS);
+            let mut one = OverlayPq::new(format, 203.0).unwrap();
+            let mut want = src.clone();
+            for (i, t) in want.chunks_exact_mut(4).enumerate() {
+                if i % (PITCH / 4) < WIDTH {
+                    let v = one.texel([t[0], t[1], t[2], t[3]]);
+                    t.copy_from_slice(&v.to_le_bytes());
+                }
+            }
+            let mut c = OverlayPq::new(format, 203.0).unwrap();
+            // Twice: with an empty cache and with a full one.
+            for _ in 0..2 {
+                let mut place = src.clone();
+                c.convert_in_place(&mut place, PITCH, WIDTH, ROWS);
+                assert!(place == want, "in place, {format:?}");
+                let mut dst = src.clone();
+                c.convert(&src, &mut dst, PITCH, WIDTH, ROWS);
+                assert!(dst == want, "copied, {format:?}");
+            }
         }
     }
 
