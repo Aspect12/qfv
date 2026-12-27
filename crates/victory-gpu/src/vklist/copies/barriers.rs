@@ -113,32 +113,45 @@ impl Side {
 
 /// A texture that a barrier call names, if it is on the alias pool.
 struct Pooled {
-    tex: Arc<VkTexture>,
+    /// `None`: a [`Held`](super::super::Held) of the list has it.
+    tex: Option<Arc<VkTexture>>,
+    id: victory_mem::TextureId,
     snap: Arc<TexImage>,
 }
 
 impl Pooled {
     /// `Textures::aliased_target`, with its image asked for once.
     fn of(resource: usize) -> Option<Pooled> {
-        let tex = crate::vk_tex::global().lookup(&TexKey::Resource(resource))?;
-        let snap = tex.texture();
-        (snap.place.block == victory_vk::mem::image_arena::ALIAS_BLOCK)
-            .then_some(Pooled { tex, snap })
+        let (tex, snap) = crate::vk_tex::global().pooled(resource)?;
+        Some(Pooled {
+            id: tex.texture_id(),
+            tex: Some(tex),
+            snap,
+        })
     }
 
-    /// `Held::new` of it.
-    fn held(&self) -> super::super::Held {
-        crate::vk_tex::note_use(self.tex.texture_id(), crate::frame::current() as u32);
-        super::super::Held {
-            _tex: self.tex.clone(),
+    /// Holds it with the list (`Held::new` of it), by the reference that the look
+    /// took. Asked for again, it is in `holds` already, and is held by another.
+    fn hold_again(&mut self, holds: &mut Vec<super::super::Held>) {
+        let ours = |h: &&super::super::Held| Arc::ptr_eq(&h.snap, &self.snap);
+        let tex = match self.tex.take() {
+            Some(tex) => tex,
+            None => match holds.iter().find(ours) {
+                Some(h) => h._tex.clone(),
+                None => return,
+            },
+        };
+        crate::vk_tex::note_use(self.id, crate::frame::current() as u32);
+        holds.push(super::super::Held {
+            _tex: tex,
             snap: self.snap.clone(),
-        }
+        });
     }
 
     /// Holds it with the list, once an image.
-    fn hold(&self, holds: &mut Vec<super::super::Held>) {
+    fn hold(&mut self, holds: &mut Vec<super::super::Held>) {
         if !holds.iter().any(|h| Arc::ptr_eq(&h.snap, &self.snap)) {
-            holds.push(self.held());
+            self.hold_again(holds);
         }
     }
 }
@@ -167,7 +180,7 @@ impl Looked {
         }
     }
 
-    fn at(&mut self, resource: usize) -> Option<&Pooled> {
+    fn at(&mut self, resource: usize) -> Option<&mut Pooled> {
         /// Entries looked at: one not found among them is looked up again.
         const NEAR: usize = 4;
         let near = self.all.iter().skip(self.next).take(NEAR);
@@ -181,7 +194,7 @@ impl Looked {
                 self.all.len() - 1
             }
         };
-        self.all[i].1.as_ref()
+        self.all[i].1.as_mut()
     }
 
     /// The next look starts at the call's first texture again.
@@ -217,7 +230,7 @@ impl Open<'_> {
                 };
                 images.push((p.snap.image, aspect));
                 discarded.push(p.snap.clone());
-                self.holds.push(p.held());
+                p.hold_again(self.holds);
             }
         }
         if !images.is_empty() {
