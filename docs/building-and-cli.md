@@ -150,7 +150,6 @@ Common switches:
 | `VICTORY_VK_SIGNAL_FOLD=0` | Each signal of the game's gets a command buffer and submit info of its own. Else signals in a row share one, with the barriers around them |
 | `VICTORY_VK_SKIP_EMPTY_PRELUDE=0` | Submit a prelude also when nothing was recorded into it, and let the queues wait for it |
 | `VICTORY_VK_BUSY_STAMPS_SAMPLE=<n>` | Stamp one frame in `n` for the card's executing time (16); `1`: every frame, `0`: none |
-| `VICTORY_VK_WATCH_COALESCE=0` | Wake `vk-submit-watch` for every value the card completes. Else, with no work held, it sleeps until the next one that stores to a fence of the game's, or the last that a queue was given |
 | `VICTORY_VK_TEX_SAFE_COPY=0` | Ask whether the pages of a small texture (256 KiB at most) in the game's heap are there before the CPU detiles it. Else its bytes are copied by a routine that stops at a missing page, and only a copy cut short asks |
 | `VICTORY_VK_TABLE_UAV_MEMO=0` | Read and plan every view of a dispatch's UAV tables anew. Else each recording thread keeps what a view's record names |
 | `VICTORY_VK_OVERLAY_FAST=0` | With HDR, convert and write every texel of the overlay at each present, not only the rows that changed |

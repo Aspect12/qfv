@@ -391,13 +391,6 @@ impl Stamps {
         })
     }
 
-    /// Whether a sampled window is open: it takes the card's idle time and the
-    /// clocks' offset from the watcher's looks, which must be close then.
-    pub(crate) fn measuring(&self) -> bool {
-        let g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        g.sampler.as_ref().is_some_and(Sampler::open)
-    }
-
     /// A present was handed out: the next frame's infos follow.
     pub(crate) fn frame(&self) {
         self.frames.fetch_add(1, Relaxed);

@@ -164,11 +164,6 @@ impl Sampler {
         (which, i == 0 && w.marked != Some(now))
     }
 
-    /// Whether a window is open, stamping or waiting for its last pairs.
-    pub(super) fn open(&self) -> bool {
-        self.win.is_some()
-    }
-
     /// The info of a call that got its frame's mark went out.
     pub(super) fn mark_sent(&mut self) {
         let now = self.frame + self.extra;

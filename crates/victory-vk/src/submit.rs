@@ -105,7 +105,6 @@ use crate::submit_scratch::{Scratch, ScratchPools};
 use crate::sync::Prelude;
 
 pub mod fold;
-mod wakes;
 
 /// Which queue (index into [`GpuEpoch`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -1429,7 +1428,6 @@ fn maybe_log_submit_sub() {
                 pump_hold = %crate::submit_hold::report(),
                 busy_stamps = %crate::submit_busy::report(),
                 signal_fold = %fold::report(),
-                watch = %wakes::report(),
                 "vk submit split outside release_before (10 s totals)"
             );
         }
@@ -2138,8 +2136,6 @@ struct Shared {
     /// Ranked `St` (T2.3 v2; see [`lock`]).
     st: crate::lockrank::Ranked<State>,
     cv: Condvar,
-    /// What the watcher sleeps for.
-    wakes: wakes::Wakes,
     retire: Retire,
     mem: Option<MemRelease>,
     prelude: Arc<Prelude>,
@@ -3375,7 +3371,6 @@ impl Shared {
         if !waited_signal && !sig_words.is_empty() {
             waited_signal = crate::submit_hold::title_sleeps_on(&sig_words);
         }
-        self.look_done();
         let done: [u64; 3] = std::array::from_fn(|q| self.done[q].load(Ordering::Acquire));
         let look = Look {
             backlog_ns: crate::submit_hold::backlog_ns(&st.sent, &done),
@@ -3408,7 +3403,6 @@ impl Shared {
         crate::pipe::phase(crate::pipe::Phase::Pump);
         // Whoever pumps hands out what a hold kept back.
         st.hold_until = None;
-        self.look_done();
         if let Some(from) = st.hold_from.take() {
             crate::submit_hold::note_latency(from.elapsed().as_nanos() as u64);
         }
@@ -3629,33 +3623,6 @@ impl Shared {
             f.store(st.core.held(qi) > 0, Ordering::Release);
             self.sent_now[qi].store(st.sent[qi], Ordering::Release);
         }
-        if st.core.any_held() {
-            self.wakes.held(&self.dev);
-        }
-    }
-
-    /// The values of `b` that store to a title fence: its `Signal`s, and
-    /// segments that write to a fence's slot themselves.
-    fn fence_values<'a>(&'a self, st: &'a State, b: &'a Batch) -> impl Iterator<Item = u64> + 'a {
-        let stores = |w: &Work| match *w {
-            Work::Signal { .. } => true,
-            Work::Segment { list, seg } => st.lists[&list].rec.rec().segments[seg]
-                .writes
-                .iter()
-                .any(|w| self.slab.read_at(w.address, &mut [0; 4])),
-            _ => false,
-        };
-        let items = b.items.iter().filter(move |p| stores(&p.item.work));
-        items.map(|p| p.item.value)
-    }
-
-    /// Brings [`Shared::done`] up to date for who is about to decide by it: the
-    /// watcher may sleep past values. (A failure is the device's loss, which
-    /// the watcher finds.)
-    fn look_done(&self) {
-        if self.wakes.on() {
-            let _ = self.completed();
-        }
     }
 
     /// [`given`] for bind value `v`.
@@ -3727,8 +3694,6 @@ impl Shared {
                 seen.push(list);
             }
         }
-        // (Before Vulkan has them.)
-        self.wakes.note(qi, self.fence_values(st, &b));
         // The lists the memory half runs for: this batch's, every list of the
         // pump for its lead, none for a follower (the lead ran it).
         let mem_lists: &[u64] = match mode {
@@ -4756,15 +4721,6 @@ impl Shared {
 const BUSY_POLL: std::time::Duration = std::time::Duration::from_millis(1);
 const IDLE_POLL: std::time::Duration = std::time::Duration::from_millis(20);
 
-/// Calls the [`COMPLETED_HOOK`] if a value has moved since `was`.
-fn tell_completed(was: &mut [u64; 3], done: &GpuEpoch) {
-    if std::mem::replace(was, done.0) != done.0
-        && let Some(hook) = COMPLETED_HOOK.get()
-    {
-        hook();
-    }
-}
-
 /// The watcher thread: retires what passed, wakes completion waiters, and
 /// releases held items whose values arrived. It waits on the timelines'
 /// next values (any), or on the condition variable when nothing is in
@@ -4783,13 +4739,6 @@ fn watch(sh: Arc<Shared>) {
         crate::feed_prio::apply_shared(crate::submit_thread_priority());
         let done = match sh.completed() {
             Ok(done) => {
-                wakes::looked(done.0 != was_done);
-                // Fewer looks have more to put away each, and a closure may free
-                // card memory: who sleeps on a fence goes before that.
-                if sh.wakes.on() {
-                    tell_completed(&mut was_done, &done);
-                    sh.fire_waiters();
-                }
                 sh.retire.reached(done);
                 done
             }
@@ -4808,9 +4757,12 @@ fn watch(sh: Arc<Shared>) {
         };
         // The binds' landing times.
         let _ = sh.binds_done();
-        if !sh.wakes.on() {
-            sh.fire_waiters();
-            tell_completed(&mut was_done, &done);
+        sh.fire_waiters();
+        if done.0 != was_done {
+            was_done = done.0;
+            if let Some(hook) = COMPLETED_HOOK.get() {
+                hook();
+            }
         }
         if let Some(ring) = sh.staging.get() {
             ring.recycle(done);
@@ -4819,8 +4771,7 @@ fn watch(sh: Arc<Shared>) {
         if let Some(b) = &sh.busy {
             b.harvest(&done.0);
         }
-        let measuring = sh.busy.as_ref().is_some_and(|b| b.measuring());
-        let (busy, handed, blocked, flips, failed, past) = {
+        let (busy, handed, blocked, flips, failed) = {
             let mut st = lock(&sh.st);
             if let Some(pq) = &sh.present_q
                 && let Some(e) = pq.take_failed()
@@ -4849,7 +4800,6 @@ fn watch(sh: Arc<Shared>) {
                 st.core.blocked_heads(),
                 flips,
                 st.failed.clone(),
-                sh.wakes.sleep_past(st.core.any_held() || measuring),
             )
         };
         if let Some(err) = failed {
@@ -4911,17 +4861,6 @@ fn watch(sh: Arc<Shared>) {
             .filter(|&i| handed[i] > done.0[i])
             .map(|i| (sh.tl[i].semaphore, done.0[i] + 1))
             .unzip();
-        // Nothing held or measured: until the next fence, or a queue's end
-        // ([`wakes`]).
-        let (sems, values, timeout) = match past.filter(|_| !sems.is_empty()) {
-            Some((bell, rings)) => {
-                let next =
-                    |i: usize| (sh.tl[i].semaphore, sh.wakes.target(i, handed[i], done.0[i]));
-                let (sems, values) = (0..3).map(next).chain([(bell, rings)]).unzip();
-                (sems, values, wakes::MOST)
-            }
-            None => (sems, values, timeout),
-        };
         if !sems.is_empty() {
             let info = vk::SemaphoreWaitInfo::default()
                 .flags(vk::SemaphoreWaitFlags::ANY)
@@ -5048,7 +4987,6 @@ impl Submitter {
         crate::list::card_gap::init(&dev);
         let busy = crate::submit_busy::Stamps::new(&dev);
         let scratch = ScratchPools::new(dev.clone());
-        let wakes = wakes::Wakes::new(&dev);
         let sh = Arc::new(Shared {
             queues: dev.queues,
             dev,
@@ -5058,7 +4996,6 @@ impl Submitter {
             bind_tl,
             st: crate::lockrank::Ranked::new(crate::lockrank::Rank::St, State::default()),
             cv: Condvar::new(),
-            wakes,
             retire: Retire::new(),
             mem: deps.mem,
             prelude: deps.prelude,
@@ -5919,7 +5856,6 @@ impl Submitter {
             // SAFETY: ours; idle.
             unsafe { dev.device.destroy_semaphore(t.semaphore, None) };
         }
-        sh.wakes.destroy(dev);
         // H28: the card timeline's clock (every queue idle, waited above).
         crate::list::card_gap::shutdown(&dev.device);
         // `submit_busy`'s stamps (idle, waited above).
@@ -7838,7 +7774,6 @@ mod tests {
     }
 
     mod fold_tests;
-    mod wake_tests;
 
     /// Forces [`merge_infos`] on for the merged-run test (card tests run one
     /// at a time, `--test-threads=1`).
