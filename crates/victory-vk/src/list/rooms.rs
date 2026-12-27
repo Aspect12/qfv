@@ -81,7 +81,8 @@ pub(super) struct Rooms {
 }
 
 impl Rooms {
-    fn new() -> Rooms {
+    /// (Not the default, which is what is left of rooms given back.)
+    fn made() -> Rooms {
         Rooms {
             args: ArgsTable::new(),
             named: NamedPages::new(),
@@ -112,7 +113,7 @@ std::thread_local! {
 /// Rooms as new.
 pub(super) fn take() -> Rooms {
     let kept = SPARE.try_with(|s| s.try_borrow_mut().ok()?.pop());
-    kept.ok().flatten().unwrap_or_else(Rooms::new)
+    kept.ok().flatten().unwrap_or_else(Rooms::made)
 }
 
 /// The rooms of a recorder that ends.

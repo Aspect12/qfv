@@ -67,8 +67,10 @@ impl NamedPages {
                 for page in first..=last {
                     let place = &mut self.seen[page as usize % PLACES];
                     let key = u64::from(self.stamp) << 32 | page;
-                    new |= *place != key;
-                    *place = key;
+                    if *place != key {
+                        *place = key;
+                        new = true;
+                    }
                 }
                 if !new {
                     return;
@@ -143,7 +145,7 @@ mod tests {
         let draws: Vec<[Range; 5]> = (0..DRAWS)
             .map(|i| {
                 let mut one = |base: u64, pages: u64, len: u64| {
-                    let at = base + next(&mut x) % (pages * PAGE) & !255;
+                    let at = (base + next(&mut x) % (pages * PAGE)) & !255;
                     Range::new(at, len)
                 };
                 [
