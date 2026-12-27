@@ -50,6 +50,7 @@ const MAX_PUSH: u32 = 256;
 
 mod age;
 pub(crate) mod fixed;
+pub use fixed::switch_on as dynamic_pso_on;
 #[cfg(test)]
 mod get_bench;
 #[cfg(test)]

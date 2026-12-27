@@ -72,9 +72,10 @@ pub const VERSION: u32 = 2;
 /// (`victory_shader::emit::translation_switches`), that change the pipelines
 /// a run asks for: the root layouts (W30 BDA roots, W33 one layout), ray
 /// tracing, early depth, the converter's options, forced anisotropy (the
-/// samplers baked into a pipeline), and the backend. Version 1 stamped them
-/// raw; [`effective_switches`] reads each through its effective value (the
-/// host's wave and view limits stay raw, [`RAW_SWITCHES`]).
+/// samplers baked into a pipeline), the states left dynamic, and the backend.
+/// Version 1 stamped them raw; [`effective_switches`] reads each through its
+/// effective value (the host's wave and view limits stay raw,
+/// [`RAW_SWITCHES`]).
 pub const KEY_SWITCHES: &[&str] = &[
     "VICTORY_BACKEND",
     "VICTORY_VK_W30_BDA_ROOTS",
@@ -91,6 +92,7 @@ pub const KEY_SWITCHES: &[&str] = &[
     "VICTORY_SHADER_LOOP_LIMIT",
     "VICTORY_SHADER_OVERRIDES",
     "VICTORY_VK_FORCE_AF",
+    "VICTORY_VK_DYNAMIC_PSO",
     "VICTORY_VK_ROBUST_NARROW",
     "VICTORY_SHADER_F16_NATIVE",
     "VICTORY_HOST_WAVE",
@@ -227,6 +229,10 @@ pub fn effective_switches(
         get("VICTORY_SHADER_GUARD_SIMPLIFY").as_deref(),
     ) {
         parts.push("guard-simplify=0".into());
+    }
+    // `VICTORY_VK_DYNAMIC_PSO` (on by default) makes other pipelines: the same.
+    if !victory_vk::shader::pipeline::dynamic_pso_on(get("VICTORY_VK_DYNAMIC_PSO").as_deref()) {
+        parts.push("dynamic-pso=0".into());
     }
     let raw = switches_line(RAW_SWITCHES, get);
     if !raw.is_empty() {
@@ -661,6 +667,13 @@ mod tests {
         assert_ne!(effective_switches(bare, 1, true, 0, "other", &none), a);
         let wave = |n: &str| (n == "VICTORY_HOST_WAVE").then(|| "32".to_owned());
         assert_ne!(effective_switches(bare, 1, true, 0, "vk", &wave), a);
+        // Dynamic state is on by default: only its off value is another stamp.
+        let pso = |v: &'static str| {
+            let get = move |n: &str| (n == "VICTORY_VK_DYNAMIC_PSO").then(|| v.to_owned());
+            effective_switches(bare, 1, true, 0, "vk", &get)
+        };
+        assert_eq!(pso("1"), a);
+        assert_eq!(pso("0"), format!("{a} dynamic-pso=0"));
         // The anisotropy as its reader takes it.
         assert_eq!(force_af(None), 0);
         assert_eq!(force_af(Some("1")), 0);

@@ -30,10 +30,11 @@ use crate::shader::layout::Stage;
 /// `VICTORY_VK_DYNAMIC_PSO`, read once.
 pub fn on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| on_from(std::env::var("VICTORY_VK_DYNAMIC_PSO").ok().as_deref()))
+    *ON.get_or_init(|| switch_on(std::env::var("VICTORY_VK_DYNAMIC_PSO").ok().as_deref()))
 }
 
-fn on_from(v: Option<&str>) -> bool {
+/// What the switch's value `v` says (the warm stamp asks too).
+pub fn switch_on(v: Option<&str>) -> bool {
     v.is_none_or(|v| v.trim() != "0")
 }
 
@@ -375,8 +376,8 @@ mod tests {
 
     #[test]
     fn vk_cpu_the_switch_is_on_unless_turned_off() {
-        assert!(on_from(None) && on_from(Some("1")) && on_from(Some("")));
-        assert!(!on_from(Some("0")) && !on_from(Some(" 0 ")));
+        assert!(switch_on(None) && switch_on(Some("1")) && switch_on(Some("")));
+        assert!(!switch_on(Some("0")) && !switch_on(Some(" 0 ")));
     }
 
     #[test]
