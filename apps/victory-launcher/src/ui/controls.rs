@@ -1,14 +1,17 @@
-//! The Controls tab: generic HID pads, and the keyboard and mouse bindings
+//! The Controls tab: generic HID pads, the button prompts shown, and the
+//! keyboard and mouse bindings
 //! file (opened in Notepad to change; shown here as it is).
 
 use rune::{El, col, row, text};
 
 use crate::app::{self, App, Tone};
+use crate::config::PromptGlyphs;
 use crate::theme::ty;
 
 use super::icons;
 use super::widgets::{
-    Btn, Look, act, badge, button, path_line, section, setting, slab, toggle_row, well,
+    Btn, Look, act, badge, button, enum_segments, path_line, section, setting, slab, toggle_row,
+    well,
 };
 
 pub fn page(s: &App, l: &Look) -> El {
@@ -23,6 +26,21 @@ fn devices(s: &App, l: &Look) -> El {
             "Enables non-XInput controllers, flight sticks, and wheels. Turn off if a device interferes with keyboard input.",
             s.s.generic_hid_pads,
             |s| s.s.generic_hid_pads = !s.s.generic_hid_pads,
+        ),
+        setting(
+            "prompts-row",
+            "Control glyph override",
+            "Button prompts to be shown in game. Leave on Automatic to detect them from the connected controller.",
+            enum_segments(
+                "prompts",
+                "Control glyph override",
+                300.0,
+                &PromptGlyphs::ALL,
+                |g| g.label().to_owned(),
+                s.s.prompt_glyphs,
+                true,
+                |s, g| s.s.prompt_glyphs = g,
+            ),
         ),
         setting(
             "bindings-row",

@@ -229,6 +229,43 @@ impl PresentMode {
     }
 }
 
+/// The button prompts the title shows (`VICTORY_PROMPTS`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum PromptGlyphs {
+    /// PlayStation prompts with a PlayStation pad connected, else Xbox.
+    #[default]
+    Auto,
+    /// The title's own prompts.
+    Xbox,
+    /// PlayStation prompts, whatever is connected.
+    #[serde(rename = "playstation")]
+    PlayStation,
+}
+
+impl PromptGlyphs {
+    pub const ALL: [PromptGlyphs; 3] = [
+        PromptGlyphs::Auto,
+        PromptGlyphs::Xbox,
+        PromptGlyphs::PlayStation,
+    ];
+    /// `VICTORY_PROMPTS`'s value; `None` for the engine's default (auto).
+    pub fn env(self) -> Option<&'static str> {
+        match self {
+            PromptGlyphs::Auto => None,
+            PromptGlyphs::Xbox => Some("xbox"),
+            PromptGlyphs::PlayStation => Some("playstation"),
+        }
+    }
+    pub fn label(self) -> &'static str {
+        match self {
+            PromptGlyphs::Auto => "Automatic",
+            PromptGlyphs::Xbox => "Xbox",
+            PromptGlyphs::PlayStation => "PlayStation",
+        }
+    }
+}
+
 /// HDR10 output (`VICTORY_HDR`): native HDR10 (ST.2084 PQ) on an HDR
 /// desktop by default, SDR otherwise.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -375,6 +412,10 @@ pub struct Settings {
     /// (`VICTORY_GENERIC_PADS=0` turns it off).
     #[serde(default = "yes")]
     pub generic_hid_pads: bool,
+    /// `VICTORY_PROMPTS`: the button prompts shown (auto: by the pad
+    /// connected).
+    #[serde(default)]
+    pub prompt_glyphs: PromptGlyphs,
     /// `VICTORY_HOOK_STREAM_LATE=1`: the title's streaming thread is not left
     /// waiting behind its other work. Off by default: on six cores it costs
     /// frame rate.
@@ -434,6 +475,7 @@ impl Default for Settings {
             hdr: HdrMode::Auto,
             fps_limit: FpsLimit::default(),
             generic_hid_pads: true,
+            prompt_glyphs: PromptGlyphs::Auto,
             stream_boost: false,
             fault_dump: true,
             lock_pages_session: String::new(),
@@ -672,6 +714,7 @@ mod tests {
             hdr: HdrMode::Off,
             fps_limit: FpsLimit::Fps90,
             generic_hid_pads: false,
+            prompt_glyphs: PromptGlyphs::PlayStation,
             stream_boost: true,
             fault_dump: false,
             lock_pages_session: "0:3e7a1".into(),
