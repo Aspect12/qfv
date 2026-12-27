@@ -66,6 +66,10 @@ hashes in those comments identify the exact revisions.
   Dastano) and the normalizing of resource and view descriptions (`4eead678b`,
   `144aca0fa`), the first of which cites **JMAN730/project-flamingo**
   (`b1e0cd1d`).
+- **Aspect12**'s build, which has it from **NitricAcidDev**: which render
+  target the phone camera draws its photo into, and that the title encodes the
+  photo from that texture's memory (`VICTORY_PHOTO_BACK`). No code was taken:
+  the copy back here is `texback`'s own.
 - **Leslie-d-a/VIctory-NVIDIA-HWRT**, the **sandbar** fork (`hwrt-direct`), and
   **dakisback2/VIctory-Nvidia-Linux** (original author): the lifting of the
   console's ray-traversal loops to DXR ray queries, the replacement for
