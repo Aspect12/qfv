@@ -84,6 +84,42 @@ fn the_scene_stays_inside_the_titles_memory() {
 }
 
 #[test]
+fn a_larger_scene_needs_the_grown_pools() {
+    const FOUR_K: (u32, u32) = (3840, 2160);
+    // The stock 2/3, also as 0.67, is no larger scene; 0.75 is.
+    assert!(!larger_scene(scene_size(FOUR_K, STOCK_SCALE)));
+    assert!(!larger_scene(scene_size(FOUR_K, 0.67)));
+    assert!(larger_scene(scene_size(FOUR_K, 0.75)));
+    assert!(larger_scene((3440, 1440)));
+    for (size, scale) in [(FOUR_K, 1.0), (FOUR_K, 0.75), ((3440, 1440), 1.0)] {
+        assert_eq!(asked_scale(size, scale, true), scale);
+        let kept = asked_scale(size, scale, false);
+        assert!(!larger_scene(scene_size(size, kept)), "{size:?} {kept}");
+    }
+    assert_eq!(asked_scale(FOUR_K, 0.67, false), 0.67);
+    assert_eq!(asked_scale((2560, 1440), 1.0, false), 1.0);
+    // Past 4K's pixels the grown heap is not large enough either.
+    assert!(at_most_4k(FOUR_K) && at_most_4k((5120, 1440)));
+    assert!(!at_most_4k((5120, 2160)));
+}
+
+#[test]
+fn dlss_scales() {
+    const FOUR_K: (u32, u32) = (3840, 2160);
+    // DLAA: full size with room for it, else Quality.
+    assert_eq!(dlss_scale(FOUR_K, 0, 1.0, true), (0, 1.0));
+    assert_eq!(dlss_scale(FOUR_K, 0, 1.0, false), (1, STOCK_SCALE));
+    assert_eq!(dlss_scale((2560, 1440), 0, 1.0, false), (0, 1.0));
+    // The other modes never ask for more memory.
+    for large in [false, true] {
+        assert_eq!(dlss_scale(FOUR_K, 1, STOCK_SCALE, large), (1, STOCK_SCALE));
+        assert_eq!(dlss_scale((3440, 1440), 1, STOCK_SCALE, large).0, 1);
+        assert_eq!(dlss_scale((5120, 1440), 1, STOCK_SCALE, large), (2, 0.5));
+    }
+    assert_eq!(dlss_scale((5120, 1440), 0, 1.0, false), (2, 0.5));
+}
+
+#[test]
 fn the_interface_is_at_least_4k_in_the_outputs_shape() {
     for (out, ui) in [
         ((3840, 2160), (3840, 2160)),

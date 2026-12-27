@@ -1237,6 +1237,7 @@ impl Arenas {
         let id = self.lock().ids.next();
         // The slow part (the driver's first squeeze stalls for seconds) runs
         // outside the lock.
+        let started = std::time::Instant::now();
         let made = match card.place_bar(id, at, len) {
             Ok(m) => m,
             Err(e) => {
@@ -1248,8 +1249,9 @@ impl Arenas {
                 if logged_in_full(n) {
                     tracing::warn!(
                         at = format_args!("{at:#x}"),
+                        mb = len >> 20,
                         refusals = n,
-                        "vk arenas: class C not placed: {e}"
+                        "vk arenas: class C not placed, it stays in the PC's memory (slower): {e}"
                     );
                 }
                 return None;
@@ -1294,6 +1296,13 @@ impl Arenas {
         st.counters.bar_arenas += 1;
         st.counters.bar_bytes += len;
         st.counters.class_c_placed += 1;
+        drop(st);
+        tracing::info!(
+            at = format_args!("{at:#x}"),
+            mb = len >> 20,
+            ms = started.elapsed().as_millis() as u64,
+            "vk arenas: class C placed on the card"
+        );
         Some(at as usize)
     }
 

@@ -28,10 +28,27 @@ The switches are in [switches.md](switches.md).
 
 ## Render scale without DLSS
 
-The title has memory for a scene of 2560x1440 at most. A larger one stops it at
-`title+0x2219650`. The launcher's render scale ends where that limit does: 67%
-at 4K, 74% at 3440x1440, 50% at 5120x1440. DLSS quality modes render below it.
-At a size the title has no mode for, the loader keeps every scale inside it.
+The title has memory for a scene of 2560x1440: 67% at 4K, 74% at 3440x1440, 50%
+at 5120x1440. A larger one used to stop it at `title+0x2219650`. If a larger one
+is asked for, with `VICTORY_RENDER_SCALE` or DLAA, at an output of up to 4K's
+pixels, the title's render target heap and alias pool are made larger before it
+starts. At any other scale they are left as they are and cost nothing.
+
+| Scene | Render target heap | Most used | Alias pool's most used |
+|---|---|---|---|
+| 2560x1440 | 2199 MB (stock) | 2068 MB | 669 MB |
+| 3440x1440 | 2511 MB | | |
+| 3840x2160 | 3200 MB | 2748 MB | 1293 MB |
+
+The heap is card memory from the start. The alias pool takes memory only as
+targets are put in it. The rest of the renderer's targets grow as well, so a card
+with 24 GB or more is recommended: a 16 GB card runs a 3840x2160 scene with its
+memory full, and may stutter or show blurry textures. If the card has no room for
+the heap, it stays in the PC's memory, which is slower, and the log says
+`class C not placed`.
+
+`VICTORY_LARGE_RENDER_POOLS=0`, an output above 4K or another build of the title
+leave the title's memory alone. The scene is then kept to 2560x1440.
 
 ## What is changed
 
@@ -42,7 +59,7 @@ Another build of the title is left alone, and the log says so.
 | Group | Places | Applied at |
 |---|---|---|
 | Output arena (`output_memory.rs`) | `+0x247ad45`, `+0x247af25` | every size |
-| Render target heap, alias pool (`output_memory.rs`) | `+0x6186268`, `+0x61862b8`, `+0x1d488ac` and the pool's page table | Series S above 1080p, either console above 4K |
+| Render target heap, alias pool (`output_memory.rs`) | `+0x6186268`, `+0x61862b8`, `+0x1d488ac` and the pool's page table (`+0x2473fa1`, `+0x2474079`, `+0x24740ec`, `+0x5eb278d`) | Series S above 1080p, either console above 4K or with a scene above 2560x1440 |
 | Display modes | the table at `+0x615c0c0` | sizes the title has no mode for |
 | Interface: layout size, composite, pause map and its cursor, pause submenus | `+0x1de410a`, `+0x4fa3227`, `+0x5eb2614` and 26 more | Series X except at 4K, Series S at other shapes than 16:9 |
 | Cameras: aspect, five camera calls, field-of-view divisor | `+0x5e13216`, `+0x4163225`, `+0x4163240` and 6 more | shapes other than 16:9 |
@@ -85,4 +102,7 @@ bars on a monitor of another shape.
   interface, camera, prompt, loading-art and safe-zone patches, and the pool
   sizes. Its licence is in `crates/victory-loader/src/ultrawide/ui.rs`.
 - [tequila](https://github.com/recompdev/tequila) `207a096` (GPL-3.0-or-later):
-  the output arena's sum.
+  the output arena's sum; which pools a full-size 4K scene needs
+  (`enlarge_render_pools`).
+- [Darner](https://codeberg.org/TrustNo1-Coder/VIctory-NVIDIA) `70ad47f92`
+  (GPL-3.0-or-later): the same (`heap_budget.rs`).

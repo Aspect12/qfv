@@ -457,27 +457,81 @@ fn fidelityfx_runs(series_s: bool, output: Option<(u32, u32)>) -> bool {
     !series_s || output.is_none_or(|o| o == (1920, 1080))
 }
 
-/// Applies this run's output size ([`output`]) and what the switches ask for;
+/// The title's upscaler and the scales of its two paths; `None` leaves the
+/// title's own.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Scaling {
+    upscaler: Option<u32>,
+    own: Option<f32>,
+    ffx: Option<f32>,
+}
+
+impl Scaling {
+    /// What `VICTORY_UPSCALER`, `VICTORY_RENDER_SCALE` and `VICTORY_FFX_SCALE`
+    /// ask for.
+    pub fn from_env() -> Self {
+        Self {
+            upscaler: asked_upscaler(),
+            own: asked_render_scale(),
+            ffx: asked_ffx_scale(),
+        }
+    }
+
+    /// The same for an output of `size`, the scene kept in what memory there
+    /// is: a scale asked for may use the grown pools (`large`), the title's
+    /// own (2/3 for its upscaler, 1.0 for FidelityFX on Series X) are lowered
+    /// instead.
+    pub fn fitted(self, size: (u32, u32), series_s: bool, large: bool) -> Self {
+        use crate::ultrawide::{STOCK_SCALE, asked_scale};
+        let upscaler = if self.upscaler != Some(6) && !fidelityfx_runs(series_s, Some(size)) {
+            Some(6)
+        } else {
+            self.upscaler
+        };
+        let fit = |asked: Option<f32>, own: f32| match asked {
+            Some(s) => Some(asked_scale(size, s, large)),
+            None => Some(asked_scale(size, own, false)).filter(|&s| s < own),
+        };
+        Self {
+            upscaler,
+            own: fit(self.own, STOCK_SCALE),
+            ffx: if upscaler == Some(7) {
+                fit(self.ffx, if series_s { STOCK_SCALE } else { 1.0 })
+            } else {
+                self.ffx
+            },
+        }
+    }
+
+    /// The scene at an output of `size`, of what [`Scaling::fitted`] gave.
+    pub fn scene(self, size: (u32, u32), series_s: bool) -> (u32, u32) {
+        use crate::ultrawide::{STOCK_SCALE, scene_size};
+        let scale = match (self.upscaler, series_s) {
+            (Some(7), false) => self.ffx.unwrap_or(1.0),
+            (Some(7), true) => self.ffx.unwrap_or(STOCK_SCALE),
+            _ => self.own.unwrap_or(STOCK_SCALE),
+        };
+        scene_size(size, scale)
+    }
+}
+
+/// Applies this run's output size ([`output`]) and `scaling`;
 /// a line each in the log and on standard output.
 ///
-/// With `dlss` (DLSS on, [`apply_dlss`] sets the renderer and scale) only
-/// the output size is applied: `VICTORY_RENDER_SCALE`, `VICTORY_FFX_SCALE`
+/// Without a `scaling` (DLSS on, [`apply_dlss`] sets the renderer and scale)
+/// only the output size is applied: `VICTORY_RENDER_SCALE`, `VICTORY_FFX_SCALE`
 /// and `VICTORY_UPSCALER` are said to be ignored.
 ///
 /// # Safety
 /// The image of `size` bytes at `base` stays mapped and no thread runs its
 /// code yet.
 #[cfg(windows)]
-pub unsafe fn apply_asked(base: usize, size: usize, dlss: bool, series_s: bool) {
+pub unsafe fn apply_asked(base: usize, size: usize, scaling: Option<Scaling>) {
     let mut asked: Vec<(&Site, Vec<u8>, String)> = Vec::new();
-    let output = output();
-    if let Some((w, h)) = output {
+    if let Some((w, h)) = output() {
         asked.push((&OUTPUT, output_code(w, h), format!("{w}x{h}")));
     }
-    // A wide output (not one of the title's modes): its scene is kept inside
-    // the 2560x1440 the title's memory is laid out for ([`crate::ultrawide`]).
-    let wide = output.filter(|s| !MODES.contains(s));
-    if dlss {
+    let Some(fitted) = scaling else {
         for name in [
             "VICTORY_RENDER_SCALE",
             "VICTORY_FFX_SCALE",
@@ -491,44 +545,52 @@ pub unsafe fn apply_asked(base: usize, size: usize, dlss: bool, series_s: bool) 
                 println!("resolution: {name} ignored with VICTORY_DLSS=1");
             }
         }
-    } else {
-        let mut upscaler = asked_upscaler();
-        if upscaler != Some(6) && !fidelityfx_runs(series_s, output) {
-            if upscaler.is_some() {
-                eprintln!(
-                    "VIctory: VICTORY_UPSCALER: FidelityFX on Series S only runs at 1920x1080; the title's own upscaler is used"
-                );
-            }
-            upscaler = Some(6);
-        }
-        let mut own = asked_render_scale();
-        let mut ffx = asked_ffx_scale();
-        if let Some(size) = wide {
-            // The title's own upscaler renders at 2/3 unless asked (it fits
-            // at 21:9 1440p; 32:9 needs less); FidelityFX at 1.0 on Series X.
-            let want_own = own.unwrap_or(crate::ultrawide::STOCK_SCALE);
-            let cap = crate::ultrawide::capped(size, want_own);
-            if cap < want_own {
-                own = Some(cap);
-            }
-            if upscaler == Some(7) {
-                let want_ffx = ffx.unwrap_or(1.0);
-                let cap = crate::ultrawide::capped(size, want_ffx);
-                if cap < want_ffx {
-                    ffx = Some(cap);
-                }
-            }
-        }
-        if let Some(s) = own {
-            asked.push((&OWN_SCALE, own_scale_code(s), format!("{s}")));
-        }
-        if let Some(s) = ffx {
-            asked.push((&FFX_SCALE, ffx_scale_code(s), format!("{s}")));
-        }
-        if let Some(kind) = upscaler {
-            asked.push((&PICKER, picker_code(kind), format!("returns {kind}")));
+        // SAFETY: the caller's promise.
+        return unsafe { write_all(base, size, asked) };
+    };
+    let given = Scaling::from_env();
+    if given.upscaler.is_some() && fitted.upscaler != given.upscaler {
+        eprintln!(
+            "VIctory: VICTORY_UPSCALER: FidelityFX on Series S only runs at 1920x1080; the title's own upscaler is used"
+        );
+    }
+    for (name, given, fitted) in [
+        ("VICTORY_RENDER_SCALE", given.own, fitted.own),
+        ("VICTORY_FFX_SCALE", given.ffx, fitted.ffx),
+    ] {
+        if let (Some(asked), Some(scale)) = (given, fitted)
+            && scale < asked
+        {
+            tracing::warn!(
+                name,
+                asked,
+                scale,
+                "resolution: the title's memory does not take a scene of that size, a smaller scale is used"
+            );
+            println!(
+                "resolution: {name}={asked}: the title's memory does not take that scene, {scale:.4} is used"
+            );
         }
     }
+    if let Some(s) = fitted.own {
+        asked.push((&OWN_SCALE, own_scale_code(s), format!("{s}")));
+    }
+    if let Some(s) = fitted.ffx {
+        asked.push((&FFX_SCALE, ffx_scale_code(s), format!("{s}")));
+    }
+    if let Some(kind) = fitted.upscaler {
+        asked.push((&PICKER, picker_code(kind), format!("returns {kind}")));
+    }
+    // SAFETY: the caller's promise.
+    unsafe { write_all(base, size, asked) }
+}
+
+/// Writes each place that holds the title's own bytes; a line each.
+///
+/// # Safety
+/// As [`write`].
+#[cfg(windows)]
+unsafe fn write_all(base: usize, size: usize, asked: Vec<(&Site, Vec<u8>, String)>) {
     for (site, code, value) in asked {
         // SAFETY: the caller's promise.
         let done = unsafe { write(base, size, site, &code) };
@@ -709,6 +771,38 @@ mod tests {
         assert!(!fidelityfx_runs(true, Some((2560, 1440))));
         assert!(!fidelityfx_runs(true, Some((3440, 1440))));
         assert!(fidelityfx_runs(false, Some((3440, 1440))));
+    }
+
+    #[test]
+    fn scales_are_kept_in_the_memory_there_is() {
+        const FOUR_K: (u32, u32) = (3840, 2160);
+        let own = |s| Scaling {
+            upscaler: Some(6),
+            own: s,
+            ffx: None,
+        };
+        // Nothing asked: nothing written at 4K, and the stock scene.
+        let f = own(None).fitted(FOUR_K, false, true);
+        assert_eq!((f, f.scene(FOUR_K, false)), (own(None), (2560, 1440)));
+        // Native 4K: kept with the grown pools, 2/3 without.
+        let f = own(Some(1.0)).fitted(FOUR_K, false, true);
+        assert_eq!(f.scene(FOUR_K, false), FOUR_K);
+        let f = own(Some(1.0)).fitted(FOUR_K, false, false);
+        assert_eq!(f.scene(FOUR_K, false), (2560, 1440));
+        // 32:9 unasked stays below its 2/3 whatever there is.
+        let f = own(None).fitted((5120, 1440), false, true);
+        assert_eq!(f.own, Some(0.5));
+        // FidelityFX's own 1.0 on Series X is lowered, not made room for.
+        let ffx = Scaling {
+            upscaler: Some(7),
+            ..Scaling::default()
+        };
+        let f = ffx.fitted(FOUR_K, false, true);
+        assert_eq!(f.scene(FOUR_K, false), (2560, 1440));
+        assert_eq!(ffx.fitted((2560, 1440), false, true), ffx);
+        // Series S at 1920x1080 as it was, elsewhere the title's upscaler.
+        assert_eq!(ffx.fitted((1920, 1080), true, true), ffx);
+        assert_eq!(ffx.fitted((2560, 1440), true, true).upscaler, Some(6));
     }
 
     #[test]

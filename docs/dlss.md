@@ -49,8 +49,10 @@ once and the title's own upscaling runs as before.
 | `VICTORY_STREAMLINE_LOG` | a folder for Streamline's own verbose log | none |
 | `VICTORY_CUDA_PRELOAD` | `0`: CUDA starts with DLSS, not before the title | before |
 
-DLAA needs a full-size scene: it falls back to quality on Series S and on
-Series X above a 2560x1440 output (`VICTORY_OUTPUT`). With DLSS on,
+DLAA needs a full-size scene: it falls back to quality on Series S and at
+outputs above 4K (`VICTORY_OUTPUT`). Between 2560x1440 and 4K it needs more card
+memory ([why](ultrawide.md#render-scale-without-dlss)); with
+`VICTORY_LARGE_RENDER_POOLS=0` it falls back there too. With DLSS on,
 `VICTORY_RENDER_SCALE`, `VICTORY_FFX_SCALE` and `VICTORY_UPSCALER` are ignored
 (said in the log).
 

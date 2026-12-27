@@ -118,8 +118,9 @@ pub fn is_output(w: u32, h: u32) -> bool {
         && (1.25..=4.0).contains(&(f64::from(w) / f64::from(h)))
 }
 
-/// The largest scene the title's memory takes; a larger one needs DLSS, which
-/// renders below it.
+/// The largest scene the title's own memory takes. Above it `victory` grows
+/// the title's render pools (`VICTORY_LARGE_RENDER_POOLS`), which costs video
+/// memory.
 pub const SCENE_MAX: (u32, u32) = (2560, 1440);
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -359,6 +360,11 @@ pub struct Settings {
     /// The render size as a share of the output size, 50 to 100 per cent;
     /// 67 is the title's own 2/3 (`VICTORY_RENDER_SCALE` is left unset).
     pub render_scale_pct: u32,
+    /// Written by a launcher whose render scale and DLAA go above
+    /// [`SCENE_MAX`]. In an older file such a choice did nothing (or stopped
+    /// the game), so [`Settings::load`] puts it back to what ran.
+    #[serde(default)]
+    pub large_scenes: bool,
     /// `VICTORY_UPSCALER`.
     pub upscaler: Upscaler,
     /// Write the graphics switches to the game's `settings.xml` before a
@@ -444,6 +450,7 @@ impl Default for Settings {
             present: PresentMode::Immediate,
             ray_tracing: true,
             render_scale_pct: DEFAULT_RENDER_SCALE_PCT,
+            large_scenes: true,
             upscaler: Upscaler::default(),
             apply_game_settings: true,
             fps_overlay: true,
@@ -508,14 +515,34 @@ impl Settings {
         *fits.unwrap_or(&OUTPUT_MODES[0])
     }
 
-    /// The highest render scale the title's memory takes at this output
-    /// without DLSS (its scene inside [`SCENE_MAX`]), within
-    /// [`RENDER_SCALE_PCT`]; 67 is 2/3, which fits at 3840 x 2160.
-    pub fn render_scale_pct_max(&self) -> u32 {
+    /// Whether `victory` makes room for a full-size scene at this output: up
+    /// to 3840 x 2160's pixels, `VICTORY_LARGE_RENDER_POOLS` not turned off.
+    pub fn large_pools(&self) -> bool {
         let (w, h) = self.output_size();
-        if self.dlss {
-            return *RENDER_SCALE_PCT.end();
+        let off = crate::dlss::extra_env_value(&self.extra_env, "VICTORY_LARGE_RENDER_POOLS")
+            .is_some_and(|v| {
+                matches!(
+                    v.trim().to_ascii_lowercase().as_str(),
+                    "0" | "off" | "false" | "no"
+                )
+            });
+        w * h <= 3840 * 2160 && !off
+    }
+
+    /// The highest render scale the game takes at this output, within
+    /// [`RENDER_SCALE_PCT`].
+    pub fn render_scale_pct_max(&self) -> u32 {
+        if self.dlss || self.large_pools() {
+            *RENDER_SCALE_PCT.end()
+        } else {
+            self.stock_scale_pct_max()
         }
+    }
+
+    /// The highest render scale the title's own memory takes at this output
+    /// (its scene inside [`SCENE_MAX`]); 67 is 2/3, which fits at 3840 x 2160.
+    pub fn stock_scale_pct_max(&self) -> u32 {
+        let (w, h) = self.output_size();
         let fit = (f64::from(SCENE_MAX.0) / f64::from(w))
             .min(f64::from(SCENE_MAX.1) / f64::from(h))
             .min(1.0);
@@ -580,6 +607,14 @@ impl Settings {
                     toml::from_str(&text).map_err(|e| format!("{}: {e}", path.display()))?;
                 if toml::from_str::<Retired>(&text).unwrap_or_default().vsync {
                     s.present = PresentMode::Fifo;
+                }
+                if !s.large_scenes {
+                    let stock = s.stock_scale_pct_max();
+                    s.render_scale_pct = s.render_scale_pct.min(stock);
+                    if stock < *RENDER_SCALE_PCT.end() && s.dlss_mode == DlssMode::Dlaa {
+                        s.dlss_mode = DlssMode::Quality;
+                    }
+                    s.large_scenes = true;
                 }
                 Ok(s)
             }
@@ -713,6 +748,7 @@ mod tests {
             present: PresentMode::Mailbox,
             ray_tracing: false,
             render_scale_pct: 80,
+            large_scenes: true,
             upscaler: Upscaler::FidelityFx,
             apply_game_settings: false,
             fps_overlay: false,
@@ -882,8 +918,29 @@ mod tests {
         assert_eq!(s.graphics.vehicle_hd_count, 2);
         std::fs::write(&path, "upscaler = \"dlss\"\n").unwrap();
         assert!(Settings::load(&path).is_err());
-        std::fs::write(&path, "render_scale_pct = 80\n").unwrap();
+        std::fs::write(&path, "render_scale_pct = 80\nlarge_scenes = true\n").unwrap();
         assert_eq!(Settings::load(&path).unwrap().render_scale_pct, 80);
+    }
+
+    /// An older launcher's Ultra preset saved 100% at 4K, and DLAA there ran
+    /// at Quality's size: neither starts to cost video memory by itself.
+    #[test]
+    fn an_older_files_native_4k_loads_as_what_it_ran() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(FILE);
+        let load = |text: &str| {
+            std::fs::write(&path, text).unwrap();
+            Settings::load(&path).unwrap()
+        };
+        let old = "render_scale_pct = 100\ndlss_mode = \"dlaa\"\n";
+        let s = load(old);
+        assert_eq!((s.render_scale_pct, s.dlss_mode), (67, DlssMode::Quality));
+        assert!(s.large_scenes);
+        // It fits at 1440p, and a newer file means it.
+        let s = load(&format!("resolution = \"r1440\"\n{old}"));
+        assert_eq!((s.render_scale_pct, s.dlss_mode), (100, DlssMode::Dlaa));
+        let s = load(&format!("large_scenes = true\n{old}"));
+        assert_eq!((s.render_scale_pct, s.dlss_mode), (100, DlssMode::Dlaa));
     }
 
     #[test]
@@ -1043,8 +1100,9 @@ mod tests {
         }
     }
 
-    /// Without DLSS no slider position gives a scene the title has no memory
-    /// for; with it the slider does nothing and is left alone.
+    /// The slider goes to 100% where `victory` grows the title's memory, and
+    /// elsewhere no position gives a scene there is no memory for; with DLSS
+    /// it does nothing and is left alone.
     #[test]
     fn the_render_scale_stops_where_the_titles_memory_does() {
         for (r, max) in [
@@ -1061,6 +1119,10 @@ mod tests {
                 render_scale_pct: 100,
                 ..Settings::default()
             };
+            assert_eq!(s.stock_scale_pct_max(), max, "{r:?}");
+            assert_eq!(s.render_scale_pct_max(), 100, "{r:?}");
+            assert_eq!(s.internal_size(), s.output_size(), "{r:?}");
+            s.extra_env = "VICTORY_LARGE_RENDER_POOLS=0".into();
             assert_eq!(s.render_scale_pct_max(), max, "{r:?}");
             assert_eq!(s.render_scale_pct(), max, "{r:?}");
             let (w, h) = s.internal_size();
@@ -1068,6 +1130,14 @@ mod tests {
             s.dlss = true;
             assert_eq!(s.render_scale_pct_max(), 100);
         }
+        // Above 4K the title's memory is not grown for the scene.
+        let s = Settings {
+            resolution: Resolution::Custom,
+            custom_width: 5120,
+            custom_height: 2160,
+            ..Settings::default()
+        };
+        assert_eq!(s.render_scale_pct_max(), 50);
     }
 
     #[test]

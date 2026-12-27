@@ -1456,6 +1456,22 @@ fn map_changes_nothing(physical: &Physical, base: usize, n: usize, pages: *const
     })
 }
 
+/// How many of the `n` physical pages numbered at `pages` have been mapped or
+/// written since they were allocated (a report's).
+///
+/// # Safety
+/// `n` page numbers are readable at `pages`.
+pub unsafe fn pages_touched(pages: *const usize, n: usize) -> usize {
+    // SAFETY: the caller's promise.
+    let pages = unsafe { std::slice::from_raw_parts(pages, n) };
+    let physical = physical();
+    pages
+        .iter()
+        .filter_map(|p| physical.pages.get(p))
+        .filter(|s| s.section.2.is_set(s.index) || s.section.3.is_set(s.index))
+        .count()
+}
+
 /// The page table, its holder at the ceiling (`VICTORY_MEM_PROTECT_CEILING`):
 /// the title's mapping calls, DirectStorage's workers and the card's page
 /// mappings all take it.

@@ -10,11 +10,12 @@ All notable changes to QFV are documented in this file.
 - **Ultrawide is complete:** all cameras use the output's shape, and `32:9` no longer has a fisheye field of view. The HUD, pause map, pause submenus and button prompts keep their proportions, and loading art is shown whole. The safe zone setting can bring the HUD to the middle of a wide screen.
 - **Black bars instead of stretching** whenever the picture and the window differ in shape. `VICTORY_FIT_BARS=0` stretches as before.
 - **The output size no longer comes from the title's saved settings:** without `VICTORY_OUTPUT` it is the console's own. Any even size from `1280x720` to `7680x4320` is taken, including `16:9` sizes the title has no mode for.
+- **Native 4K no longer crashes at startup:** a scene above `2560x1440` (render scale above 67% at 4K, 4K DLAA, `3440x1440` at 100%) stopped the game at `title+0x2219650`. The game's render target heap and alias pool now grow for it, by up to 1 GB of video memory reserved at the start. 24 GB of video memory or more is recommended. Scenes up to `2560x1440` use the memory they did before. `VICTORY_LARGE_RENDER_POOLS=0` keeps the scene at `2560x1440` instead.
 - The ultrawide patches were rewritten from VI-Ultrawide (MIT), in place of the earlier set. `VICTORY_ULTRAWIDE_CURSOR` is gone: the pause-map cursor is part of `VICTORY_ULTRAWIDE_UI`.
 
 ### Launcher
 - Added `2560x1080`, `3440x1440`, `3840x1600`, `5120x1440` and "Match monitor" to the output resolutions.
-- **The Ultra preset no longer crashes without DLSS:** it renders at 67% of 4K. The render scale slider ends where the title runs out of memory at the chosen resolution.
+- **The Ultra preset no longer crashes without DLSS:** it renders at 67% of 4K, so that it fits a 16 GB card. The render scale goes up to 100% and DLAA works up to 4K, with a note where they need more video memory. Settings saved by an older launcher at such a scale, or with DLAA above 1440p, go back to 67% and Quality, which is what they ran at.
 
 ## v0.4.1 — 2026-12-26
 

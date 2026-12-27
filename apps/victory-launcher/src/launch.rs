@@ -1061,11 +1061,17 @@ mod tests {
                 "{p:?}"
             );
         }
-        // Native 4K without DLSS stops the title: kept at its own 2/3.
+        // Native 4K where asked for, and the title's own 2/3 with its memory
+        // left as it is.
         let mut s = Settings {
             render_scale_pct: 100,
             ..Settings::default()
         };
+        assert_eq!(
+            get(&environment(&s, 12), "VICTORY_RENDER_SCALE"),
+            Some("1.00")
+        );
+        s.extra_env = "VICTORY_LARGE_RENDER_POOLS=0".into();
         assert_eq!(get(&environment(&s, 12), "VICTORY_RENDER_SCALE"), None);
         s.resolution = Resolution::W5120x1440;
         assert_eq!(
