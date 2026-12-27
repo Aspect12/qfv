@@ -46,9 +46,18 @@ pub(crate) fn landed(at: u64, len: u64, tiled: &[u8], runs: &[(usize, usize)]) {
 fn kinds() -> &'static [(u64, u32, u32)] {
     static KINDS: OnceLock<Vec<(u64, u32, u32)>> = OnceLock::new();
     KINDS.get_or_init(|| {
-        let kinds = parse_kinds(std::env::var("VICTORY_TEXTURE_BACK").ok().as_deref(), !cfg!(test));
+        let mut kinds = parse_kinds(std::env::var("VICTORY_TEXTURE_BACK").ok().as_deref(), !cfg!(test));
         if !kinds.is_empty() {
             tracing::info!(?kinds, "textures of these kinds that shaders write are copied back into title memory (VICTORY_TEXTURE_BACK)");
+        }
+        let photo = parse_photo_kinds(std::env::var("VICTORY_PHOTO_BACK").ok().as_deref(), !cfg!(test));
+        if !photo.is_empty() {
+            tracing::info!(kinds = ?photo, "render targets of these kinds are copied back into title memory when drawn (VICTORY_PHOTO_BACK)");
+        }
+        for kind in photo {
+            if !kinds.contains(&kind) {
+                kinds.push(kind);
+            }
         }
         kinds
     })
@@ -59,9 +68,36 @@ fn kinds() -> &'static [(u64, u32, u32)] {
 /// (`<width>x<height>f<format>`, comma-separated; malformed entries dropped).
 fn parse_kinds(spec: Option<&str>, default_on: bool) -> Vec<(u64, u32, u32)> {
     const DEFAULT: &str = "256x256f41,256x256f16,64x64f16,128x128f36";
+    parse_list(spec, DEFAULT, default_on)
+}
+
+/// `VICTORY_PHOTO_BACK`'s value as kinds, read as `VICTORY_TEXTURE_BACK`'s
+/// is: `1` or unset the phone camera's photo target, `0` none, else a list.
+///
+/// The camera draws its picture into a 960x536 `R8G8B8A8_UNORM` render
+/// target (Series X profile), and the title's CPU then encodes the photo and
+/// its thumbnail straight from that texture's title memory. On the console
+/// the GPU's writes are in that memory; here they stay in the image, the
+/// title encodes what the memory held, and photos come out black. As a kind
+/// copied back, a list that draws into it reads it back at its close
+/// (`crate::vk_texback`: a draw into a texback texture as a colour target).
+/// While the camera is up that is a copy of about 2 MB for each list that
+/// draws it. The target's size may differ on another profile: another list
+/// can be tried without a build.
+///
+/// The target and that the title reads it: from Aspect12's build
+/// (`VICTORY_PHOTO_BACK` there), which has it from NitricAcidDev.
+fn parse_photo_kinds(spec: Option<&str>, default_on: bool) -> Vec<(u64, u32, u32)> {
+    const DEFAULT: &str = "960x536f28";
+    parse_list(spec, DEFAULT, default_on)
+}
+
+/// A switch's value (`None`: unset) as kinds: `1`, or unset when
+/// `default_on`, `default`'s; `0` none; else the list.
+fn parse_list(spec: Option<&str>, default: &str, default_on: bool) -> Vec<(u64, u32, u32)> {
     let list = match spec {
-        Some("1") => DEFAULT,
-        None if default_on => DEFAULT,
+        Some("1") => default,
+        None if default_on => default,
         Some("0") | None => "",
         Some(spec) => spec,
     };
@@ -275,6 +311,15 @@ mod tests {
         let water = vec![(256, 256, 41), (256, 256, 16), (64, 64, 16), (128, 128, 36)];
         assert_eq!(parse_kinds(None, true), water);
         assert_eq!(parse_kinds(None, false), vec![]);
+        // The phone camera's photo target: its own switch, read the same way.
+        assert_eq!(parse_photo_kinds(None, true), vec![(960, 536, 28)]);
+        assert_eq!(parse_photo_kinds(Some("1"), false), vec![(960, 536, 28)]);
+        assert_eq!(parse_photo_kinds(Some("0"), true), vec![]);
+        assert_eq!(parse_photo_kinds(None, false), vec![]);
+        assert_eq!(
+            parse_photo_kinds(Some("640x360f28"), true),
+            vec![(640, 360, 28)]
+        );
         assert_eq!(parse_kinds(Some("1"), false), water);
         assert_eq!(parse_kinds(Some("0"), true), vec![]);
         assert_eq!(
