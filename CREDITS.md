@@ -122,6 +122,8 @@ hashes in those comments identify the exact revisions.
   (`ec173d9`, MIT): the finding that the seasons' rain types can borrow a rainy
   sky preset. No code of it is used.
 - **yuriko**: the setting behind the `release-thin` profile.
+- **Aspect12**: root signatures on Windows 10 (`victory-gpu/src/root.rs`), pull
+  request [#13](https://github.com/lewisdoesstuff/QFV/pull/13) of this fork.
 - Pull requests merged into this fork earlier: #305 by Flyander, #648 and #670
   by Jonirulah, #747 by AscilCH, and #999 by cxy0072019-sketch, which ports a
   patch by Geckomacabre.

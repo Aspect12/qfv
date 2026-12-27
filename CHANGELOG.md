@@ -4,8 +4,24 @@ All notable changes to QFV are documented in this file.
 
 ## Unreleased
 
+Faster dense-city driving, complete ultrawide and native 4K support, fixes for the game's weather, and two startup crashes fixed (Windows 10, and slow card memory reads on some RTX 50-series systems).
+
+### Performance
+On the dense-city drive (Ryzen 5 5600X, RTX 5070 Ti, 4K with DLSS Performance and hardware ray tracing) the average rose from 31.7 to about 34.5 fps against v0.4.1. The median frame went from 30.4 to about 28.4 ms, and the 99th percentile from 49.5 to 42–44 ms.
+
+- **Recording:** a pipeline keeps what its draws ask of it, shader stages are bound by a plan that shaders share (`VICTORY_VK_STAGE_PLAN`, `VICTORY_VK_DRAW_FACTS_KEPT`), the game's graphics descriptor tables are filled by our own code in one walk (`VICTORY_DESC_RING_NATIVE`), lists that hold only barriers are cheap to open and close (`VICTORY_VK_BARRIER_LIST_FAST`), and each thread remembers what a view's record names (`VICTORY_VK_TABLE_UAV_MEMO`).
+- **Submission and presentation:** submissions for one queue share a call past other queues' work (`VICTORY_VK_QSUB_REGROUP`), signals in a row share a command buffer (`VICTORY_VK_SIGNAL_FOLD`), empty preludes are not submitted (`VICTORY_VK_SKIP_EMPTY_PRELUDE`), and more swapchain images are kept ready, so that a present that blocks holds up fewer frames (`VICTORY_VK_PRESENT_DEEP`).
+- **Waits:** a thread that holds a lock of the descriptor map is raised while a time-critical one waits for it (`VICTORY_VK_REV_SHARD_PI`), and threads that wait for a shared descriptor table are woken instead of polling (`VICTORY_SHARED_TABLE_WAIT`).
+- **Textures and streaming:** BCPack textures decode 2 to 2.6 times faster on the CPU, small textures are copied without asking Windows about their pages first (`VICTORY_VK_TEX_SAFE_COPY`), and more of a streamed texture's work is off the thread that coordinates the frame (`VICTORY_VK_MIPS_ASYNC_RETIRE`, `VICTORY_VK_MIPS_BATCH_VIEWS`).
+- **Audio:** long reverbs are convolved in partitions of two lengths (`VICTORY_DSP_TIERED`), the XMA transform works in lanes (`VICTORY_XMA_SIMD`), and Opus packets that are already decoded are answered at once (`VICTORY_APU_QUICK`).
 - **Duty-cycled, starvation-aware `VICTORY_HOOK_STREAM_LATE` + lower late DirectStorage worker priority (`VICTORY_DSTORAGE_LATE_PRIO=1`):** Moves priority changes onto the watcher thread (lock-aware with `victory_mem::ceiling`), only boosts late passes (>80 ms) whose CPU share fell below 30% in 12 ms / 24 ms bursts at `+2` (`VICTORY_HOOK_STREAM_LATE_PRIO=2`), and runs late DirectStorage workers at `+1`. Keeps roads and murals crisp on dense-city drives while gaining `+2.9 fps` (`−3.2 ms` mean, `−4.4 ms` p90, `−19%` disk I/O, `−146 MB` peak VRAM) over the v0.4.1 tune.
+
+All of these are on by default except `VICTORY_HOOK_STREAM_LATE`, and `=0` turns one off. [building-and-cli.md](docs/building-and-cli.md#diagnostics--debugging) has the full list.
+
+### Startup crashes
+- **Windows 10 starts:** its own Direct3D 12 refuses two root signature flags that the game sets on most of its root signatures. The game then dropped those shaders and crashed a few seconds after the start, at `image+0xb5a5f8`. The flags are now kept from Windows and written back into what it returns. Found and fixed by [@Aspect12](https://github.com/Aspect12) ([#13](https://github.com/lewisdoesstuff/QFV/pull/13)).
 - **Fixed the startup crash and 1–5 fps on some RTX 50-series + Intel systems (`VICTORY_VK_CLASS_C_GPU_DETILE`, on by default; `=0` turns it off):** Tiled textures in the title's card memory (Class C) were read back over PCIe by the CPU before every upload. Where such reads run at 30–100 MB/s, one texture walk could hold the submit thread for up to 29 s, and the title's watchdog then ended the process at `+0x2215c35`. A compute shader now untiles them on the card, straight from that memory, including small mips and rows that are not whole words. The `vk h31 tex_hook` log line shows how Class C textures went (`class_c=`). Found and fixed by [@Magn-coder](https://github.com/Magn-coder) ([#7](https://github.com/lewisdoesstuff/QFV/issues/7), also reported in [#6](https://github.com/lewisdoesstuff/QFV/issues/6)).
+
 ### Output sizes
 - **Series S above 1080p starts:** the title's output arena, render target heap and alias pool are sized for the output, which fixes the crash at `title+0x56a2afd`. Series X outputs above 4K, such as `5120x2160`, are sized the same way. The arena also allows for triple buffering (`VICTORY_TITLE_FRAMES`), which used to patch the same constants on its own.
 - **The interface has the right size on Series X below 4K:** it was 1.5 times too large at `2560x1440` and twice too large at `1920x1080`.
@@ -19,7 +35,7 @@ All notable changes to QFV are documented in this file.
 - Added `2560x1080`, `3440x1440`, `3840x1600`, `5120x1440` and "Match monitor" to the output resolutions.
 - **The Ultra preset no longer crashes without DLSS:** it renders at 67% of 4K, so that it fits a 16 GB card. The render scale goes up to 100% and DLAA works up to 4K, with a note where they need more video memory. Settings saved by an older launcher at such a scale, or with DLAA above 1440p, go back to 67% and Quality, which is what they ran at.
 
-### Weather & Rain Fixes
+### Weather, rain and seasons
 
 Four faults of the game's own weather, mended and on by default (`=0` turns one off):
 

@@ -85,6 +85,8 @@ rectangle. `VICTORY_FIT_BARS=0` stretches the picture to the window.
 
 ## Known limits
 
+- On Series X below 4K the art of the intro, before the loading screens, is
+  stretched sideways.
 - On outputs wider than 16:9 some title cards and the intro cutscene are
   stretched, as in VI-Ultrawide.
 - On a wide output the loading art is shown whole, with black at its sides.
@@ -101,6 +103,7 @@ On an RTX 5070 Ti with a 2560x1440 monitor:
 | Series X, 3440x1440 | scene, HUD, pause menu, a submenu, loading art |
 | Series X, 2560x1440 | scene, HUD, pause menu, pause map |
 | Series X, 3840x2160 | the same, for comparison |
+| Series X, 1920x1080, render scale 1.0 | scene, HUD, loading screen |
 
 Not run on the card: 32:9, outputs above 4K, and three copies
 (`VICTORY_TITLE_FRAMES`) with the new arena.
