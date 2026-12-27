@@ -59,7 +59,7 @@ impl Side {
             },
             slot,
             root,
-            bind_memo_on(),
+            self.bind_memo,
         );
     }
 
@@ -76,7 +76,7 @@ impl Side {
             slot,
             values,
             offset,
-            bind_memo_on(),
+            self.bind_memo,
         );
     }
 

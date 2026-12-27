@@ -33,17 +33,20 @@ fn on() -> bool {
     crate::toggled!("VICTORY_VK_MIRROR_CBV_CHECK", on)
 }
 
+/// Whether one of `shaders` is the mirror TAA.
+pub(super) fn is_mirror_taa(shaders: &[std::sync::Arc<crate::pipeline::Shader>]) -> bool {
+    shaders.iter().any(|s| s.hash.starts_with(MIRROR_TAA))
+}
+
 /// Whether pipeline `this` has a stage of the mirror TAA.
-fn is_mirror_taa(this: This) -> bool {
+fn runs_mirror_taa(this: This) -> bool {
     let key = this as usize;
     LAST.with(|l| {
         let (p, yes) = l.get();
         if p == key {
             return yes;
         }
-        let yes = crate::pipeline::shaders_of(this)
-            .iter()
-            .any(|s| s.hash.starts_with(MIRROR_TAA));
+        let yes = is_mirror_taa(crate::pipeline::shaders_of(this));
         l.set((key, yes));
         yes
     })
@@ -52,7 +55,7 @@ fn is_mirror_taa(this: This) -> bool {
 /// At a draw of pipeline `this` with graphics roots `roots` under the
 /// bound heaps `heaps`: checks entry 6 of root table 1.
 pub(crate) fn check(this: This, roots: &[Root], heaps: &[usize; 2]) {
-    if this.is_null() || !is_mirror_taa(this) || !on() {
+    if this.is_null() || !runs_mirror_taa(this) || !on() {
         return;
     }
     MIRROR_CBV[0].fetch_add(1, Ordering::Relaxed);

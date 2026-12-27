@@ -18,6 +18,9 @@ impl Side {
         self.gfx_pipes.clear();
         self.fade_pipes.clear();
         self.last_gfx_fast = None;
+        self.draw_facts = draw_facts_on();
+        self.facts.clear();
+        self.bind_memo = bind_memo_on();
         self.cmp_pipes.clear();
         self.stage_shaders = None;
         self.bake_pipe = None;

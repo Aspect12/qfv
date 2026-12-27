@@ -18,6 +18,7 @@ mod bind_memo;
 mod console;
 mod fixed_state;
 mod gpu_compute;
+mod gpu_dense_bench;
 mod gpu_draws;
 mod gpu_record_bench;
 mod graphics;
