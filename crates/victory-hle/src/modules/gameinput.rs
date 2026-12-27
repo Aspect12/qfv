@@ -31,6 +31,58 @@ use super::xasync::{E_INVALIDARG, E_NOTIMPL};
 use super::xgameruntime::{HRESULT, S_OK};
 use crate::{HleExport, HleModule};
 
+/// A HID device present: its vendor and product ids, and whether it is
+/// connected over Bluetooth ([`hid_devices`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct HidDevice {
+    pub(crate) vendor: u16,
+    pub(crate) product: u16,
+    pub(crate) bluetooth: bool,
+}
+
+/// The HID devices present now, listed and asked their ids on the calling
+/// thread, each opened with no access rights and shared reading and writing
+/// (a pad Steam Input or DS4Windows holds still answers). For the button
+/// prompts' choice (`super::prompts`), which cannot wait for the
+/// PlayStation pads' scan thread.
+#[cfg(windows)]
+pub(crate) fn hid_devices() -> Vec<HidDevice> {
+    playstation::devices()
+}
+
+/// No HID devices off Windows.
+#[cfg(not(windows))]
+pub(crate) fn hid_devices() -> Vec<HidDevice> {
+    Vec::new()
+}
+
+/// How many XInput pads are connected now, asked on the calling thread: for
+/// the button prompts' choice (`super::prompts`).
+#[cfg(windows)]
+pub(crate) fn xinput_pads() -> usize {
+    use windows_sys::Win32::UI::Input::XboxController::{XINPUT_STATE, XInputGetState};
+    (0..PADS as u32)
+        .filter(|&slot| {
+            let mut state = XINPUT_STATE::default();
+            // SAFETY: a slot number and room for its state.
+            unsafe { XInputGetState(slot, &mut state) == 0 }
+        })
+        .count()
+}
+
+/// No XInput off Windows.
+#[cfg(not(windows))]
+pub(crate) fn xinput_pads() -> usize {
+    0
+}
+
+/// The name of the PlayStation pad with these ids (`None`: not one): the
+/// pads read here, and the DualShock 3, which is read as a generic pad or
+/// through a driver that presents it as an Xbox one.
+pub(crate) fn playstation_model(vendor: u16, product: u16) -> Option<&'static str> {
+    playstation::model(vendor, product)
+}
+
 /// The documented errors.
 pub const DEVICE_DISCONNECTED: HRESULT = 0x838A_0001_u32 as i32;
 pub const DEVICE_NOT_FOUND: HRESULT = 0x838A_0002_u32 as i32;

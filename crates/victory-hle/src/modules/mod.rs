@@ -32,6 +32,7 @@ pub mod media;
 pub(crate) mod memory;
 #[cfg(windows)]
 pub mod net;
+mod prompts;
 pub mod speech;
 pub mod storage;
 #[cfg(windows)]
