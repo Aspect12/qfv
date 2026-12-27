@@ -3,6 +3,8 @@
 
 use super::*;
 
+mod memo;
+
 /// `VICTORY_VK_UAV_TARGETS=1` (main 12-03, run 1219: the lit target t30
 /// holds only the forward draws; the deferred lighting writes it through a
 /// UAV, which the target log does not see): each texture UAV a dispatch's
@@ -81,6 +83,7 @@ pub(super) fn claim_table_uavs_opt(
     let mut complete = shaders.iter().all(|s| s.translated().is_some());
     static CLAIMS: AtomicU64 = AtomicU64::new(0);
     let skip = table_uav_write_skip_on();
+    let memo = memo::on();
     let verify = victory_vk::mem::copyback::verify_on();
     for shader in shaders {
         // Wave H8e: skip shaders with zero table UAVs BEFORE checking
@@ -118,23 +121,21 @@ pub(super) fn claim_table_uavs_opt(
                 return;
             };
             let at = table + u64::from(offset) * 4;
-            if placed(at) == Some(PlacedKind::Texture) {
+            let kind = placed(at);
+            if kind == Some(PlacedKind::Texture) {
                 // No buffer to claim.
                 return;
             }
-            let Some(v) = crate::descriptor::view(at) else {
+            let written = if memo && kind == Some(PlacedKind::Buffer) {
+                memo::written(crate::descriptor::record_words(at))
+            } else {
+                crate::descriptor::view(at).map(|v| written_by(&v))
+            };
+            let Some(written) = written else {
                 complete = false;
                 return;
             };
-            if let crate::vkdesc::Plan::Buffer {
-                address,
-                len,
-                writable: true,
-                ..
-            } = crate::vkdesc::plan(&v, |r| {
-                crate::resource::buffer_bytes(r as This).map(|(base, _)| base as u64)
-            }) && len > 0
-            {
+            if let Some((address, len)) = written {
                 if table_uav_claim_max() != 0 && len > table_uav_claim_max() {
                     // Run 1248 (VICTORY_VK_CB_VERIFY=1): a 174 MB view over a
                     // pool of title CPU data, claimed whole, was copied back
@@ -192,6 +193,21 @@ pub(super) fn claim_table_uavs_opt(
     complete
 }
 
+/// The buffer range that a program writes through the unordered view `v`, if any.
+fn written_by(v: &crate::descriptor::View) -> Option<(u64, u64)> {
+    match crate::vkdesc::plan(v, |r| {
+        crate::resource::buffer_bytes(r as This).map(|(base, _)| base as u64)
+    }) {
+        crate::vkdesc::Plan::Buffer {
+            address,
+            len,
+            writable: true,
+            ..
+        } if len > 0 => Some((address, len)),
+        _ => None,
+    }
+}
+
 /// `VICTORY_VK_TABLE_UAV_WRITE_SKIP` (on; `=0`: every shader's table UAV
 /// buffers are claimed, as before; flips by bench lap). Run 2340: every hot
 /// zero-change copy-back stall (576 of 576 pages, 0 bytes changed) was a
@@ -238,6 +254,22 @@ pub(super) fn placed(handle: u64) -> Option<PlacedKind> {
     })
 }
 
+/// What [`table_uav_texture`] found: the view, or the record that names it whole.
+pub(super) enum Found {
+    View(crate::descriptor::View),
+    Record([u32; 3]),
+}
+
+impl Found {
+    /// The view. (Few of the walks need it, and it is 120 bytes.)
+    pub(super) fn view(self) -> Option<crate::descriptor::View> {
+        match self {
+            Found::View(v) => Some(v),
+            Found::Record(words) => crate::descriptor::view_of_words(words),
+        }
+    }
+}
+
 /// The view a table UAV at (root slot, table dword) names, if it is an
 /// unordered-access view of a texture (what the twin, alias and texback
 /// walks look at).
@@ -245,13 +277,19 @@ pub(super) fn table_uav_texture(
     roots: &[Root],
     slot: u8,
     offset: u32,
-) -> Option<(crate::descriptor::View, Arc<VkTexture>)> {
+) -> Option<(Found, Arc<VkTexture>)> {
     let Some(Root::Table(table)) = roots.get(usize::from(slot)) else {
         return None;
     };
     let at = table + u64::from(offset) * 4;
-    if placed(at) == Some(PlacedKind::Buffer) {
+    let kind = placed(at);
+    if kind == Some(PlacedKind::Buffer) {
         return None;
+    }
+    if kind.is_some() && memo::on() {
+        let words = crate::descriptor::record_words(at);
+        let tex = crate::vk_tex::global().lookup(&memo::texture(words)?)?;
+        return Some((Found::Record(words), tex));
     }
     let v = crate::descriptor::view(at)?;
     if !matches!(
@@ -261,7 +299,7 @@ pub(super) fn table_uav_texture(
         return None;
     }
     let tex = crate::vkdesc::texture_of(&v)?;
-    Some((v, tex))
+    Some((Found::View(v), tex))
 }
 
 /// The texback textures (`crate::vk_texback`) `shaders` name through table

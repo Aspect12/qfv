@@ -393,7 +393,7 @@ pub(super) fn twin_uses_into(
         return;
     }
     each_table_uav(shaders, opt, |slot, offset| {
-        let Some((v, tex)) = table_uav_texture(roots, slot, offset) else {
+        let Some((found, tex)) = table_uav_texture(roots, slot, offset) else {
             return;
         };
         crate::vk_texback::note(back, &tex);
@@ -408,6 +408,9 @@ pub(super) fn twin_uses_into(
         }
         let (planes, mask) = {
             let Some(tw) = tex.twin() else {
+                return;
+            };
+            let Some(v) = found.view() else {
                 return;
             };
             let format = crate::vkdesc::view_format_of(&v);
