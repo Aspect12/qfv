@@ -209,7 +209,7 @@ fn vk_gpu_flips_go_through_the_submitter_held_paced_and_after_a_remake() {
             most = most.max(b.submit.presents_unissued());
         }
         assert!(
-            most <= allowed + 2,
+            most <= allowed + 1 + u64::from(crate::device::present::next::spares()),
             "on {on}: {most} flips un-presented with a run-ahead of {allowed}"
         );
         assert!(flipped(last));
@@ -267,7 +267,8 @@ fn vk_gpu_flips_go_through_the_submitter_held_paced_and_after_a_remake() {
         let g = b.flip.lock().unwrap();
         g.as_ref().unwrap().acquire_semaphores()
     };
-    assert_eq!(sems(), 3);
+    let spare_sems = crate::device::present::next::spares() as usize;
+    assert_eq!(sems(), 2 + spare_sems);
     let mut n = flips0 + 8;
     let mut frame = 200;
     for (asked, gens) in [(true, 3u32), (true, 1), (true, 0), (false, 3), (true, 0)] {
@@ -297,7 +298,11 @@ fn vk_gpu_flips_go_through_the_submitter_held_paced_and_after_a_remake() {
             frame += 1;
             n += u64::from(gens) + 1;
         }
-        assert_eq!(sems(), 2 * (1 + gens as usize) + 1, "{gens} generated");
+        assert_eq!(
+            sems(),
+            2 * (1 + gens as usize) + spare_sems,
+            "{gens} generated"
+        );
         assert!(flipped(last));
         assert_eq!(presented(n), n, "{gens} generated: every flip presented");
         f.vvl_check()
