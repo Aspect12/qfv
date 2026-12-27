@@ -472,6 +472,9 @@ struct Pipeline {
     /// first asking.
     #[cfg(windows)]
     yz_fix: OnceLock<bool>,
+    /// What a draw asks of it, for every recording ([`draw_facts`]).
+    #[cfg(windows)]
+    draw_facts: OnceLock<Option<crate::vklist::KeptFacts>>,
     /// Its translated stages and compile-pool tickets (`vkpipe`).
     vk: Option<crate::vkpipe::VkPso>,
 }
@@ -495,6 +498,20 @@ pub(crate) fn shaders_of<'a>(this: This) -> &'a [Arc<Shader>] {
         return &[];
     }
     &pipeline(this).shaders
+}
+
+/// What `make` finds of pipeline `this`, found once and kept as long as it. (All
+/// that it is found from is made with the pipeline or once: its state, its
+/// shaders and their translations.)
+#[cfg(windows)]
+pub(crate) fn draw_facts<'a>(
+    this: This,
+    make: impl FnOnce() -> Option<crate::vklist::KeptFacts>,
+) -> Option<&'a crate::vklist::KeptFacts> {
+    if this.is_null() {
+        return None;
+    }
+    pipeline(this).draw_facts.get_or_init(make).as_ref()
 }
 
 /// Tests: the translation of a shader the title would pass as `bytes` of
@@ -564,6 +581,8 @@ fn hand_out(
         builder,
         #[cfg(windows)]
         yz_fix: OnceLock::new(),
+        #[cfg(windows)]
+        draw_facts: OnceLock::new(),
         vk,
         shaders,
         bound: std::sync::atomic::AtomicBool::new(false),

@@ -7,6 +7,9 @@
 //! facts and hash: a dozen lines that the processor no longer had. All that a
 //! draw needs of them is here, with the pipeline that was resolved, in three.
 //!
+//! The facts and the plans of a pipeline are kept with it, for the recordings after
+//! (`VICTORY_VK_DRAW_FACTS_KEPT`, on; `=0`: each recording finds them itself).
+//!
 //! Invariant: a pipeline that a recording drew with is alive until the list has
 //! run (as for [`PipeCache`]), so an entry holds for the recording it is of.
 
@@ -79,6 +82,61 @@ impl DrawFacts {
     }
 }
 
+/// The switch of the facts kept with the pipeline.
+fn kept_on() -> bool {
+    #[cfg(test)]
+    match KEPT.load(Relaxed) {
+        0 => {}
+        s => return s == 2,
+    }
+    crate::toggled!("VICTORY_VK_DRAW_FACTS_KEPT", on)
+}
+
+/// A test's A/B of it, 0: the environment decides; 1: off; 2: on.
+#[cfg(test)]
+pub(in crate::vklist) static KEPT: std::sync::atomic::AtomicU8 =
+    std::sync::atomic::AtomicU8::new(0);
+
+/// What a pipeline keeps of itself for the draws of every recording: two lines
+/// beside each other.
+#[repr(align(64))]
+pub(crate) struct KeptFacts {
+    facts: DrawFacts,
+    /// By the shaders, whatever [`stage_plan_on`] says.
+    plans: Plans,
+}
+
+/// The facts and the plans of `this`, as an entry holds them.
+fn facts_of(this: This) -> Option<(DrawFacts, Plans)> {
+    let planned = stage_plan_on() && !late_tables_on();
+    let find = || {
+        let facts = DrawFacts::of(this)?;
+        let plans = plans_of(this, &facts.shader);
+        Some(KeptFacts { facts, plans })
+    };
+    let (facts, plans) = if kept_on() {
+        let k = crate::pipeline::draw_facts(this, find)?;
+        (k.facts, k.plans)
+    } else {
+        let k = find()?;
+        (k.facts, k.plans)
+    };
+    // (The late tables' log reads the translation at every bind.)
+    Some((facts, if planned { plans } else { [None; PLANNED] }))
+}
+
+/// Whether what `this` keeps is what a recording would find now.
+#[cfg(test)]
+pub(in crate::vklist) fn kept_is_found(this: This) -> bool {
+    let found = DrawFacts::of(this).map(|f| (f, plans_of(this, &f.shader)));
+    let same = |(f, p): (DrawFacts, Plans)| {
+        let of = |p: Plans| p.map(|p| p.map(|(s, p)| (s, std::ptr::from_ref(p))));
+        crate::pipeline::draw_facts(this, || None)
+            .is_some_and(|k| k.facts == f && of(k.plans) == of(p))
+    };
+    found.is_some_and(same)
+}
+
 /// The pipeline last drawn with in one set of targets: their generation
 /// ([`Side::targets_gen`]), whether as rectangles, and it.
 type Drawn = (u64, bool, Pipeline);
@@ -105,10 +163,6 @@ fn plans_of(this: This, shader: &[u8; MEMO_STAGES]) -> Plans {
     let Some(vk) = crate::pipeline::vk_of(this) else {
         return plans;
     };
-    // (The late tables' log reads the translation at every bind.)
-    if !stage_plan_on() || late_tables_on() {
-        return plans;
-    }
     let shaders = crate::pipeline::shaders_of(this);
     for ((to, p), &at) in plans.iter_mut().zip(vk.stages()).zip(shader) {
         let facts = shaders.get(usize::from(at)).and_then(|s| s.vk_facts());
@@ -184,8 +238,8 @@ impl FactsCache {
             p = (p + 1) % PLACES;
         }
         let this = pipeline as This;
-        let facts = DrawFacts::of(this)?;
-        self.keep(pipeline, facts, plans_of(this, &facts.shader))
+        let (facts, plans) = facts_of(this)?;
+        self.keep(pipeline, facts, plans)
     }
 
     /// The plan of stage `i` of `pipeline`, which [`FactsCache::get`] was just

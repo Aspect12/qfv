@@ -255,6 +255,7 @@ mod evict;
 mod hook_stats;
 mod image;
 mod key;
+mod pooled;
 mod release;
 mod release_hook;
 mod residency;
