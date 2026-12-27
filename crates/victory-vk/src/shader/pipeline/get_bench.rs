@@ -12,12 +12,6 @@ const PIPELINES: u64 = 3000;
 /// Pipelines a thread asks for in a frame, each once.
 const ASKED: usize = 400;
 
-/// The number of some state.
-fn state_of() -> u64 {
-    let k = super::tests::key(false);
-    fixed::split(&k).map_or(0, |(_, id)| u64::from(id))
-}
-
 #[test]
 fn vk_gpu_p99_bench_pool_get() {
     let Some(k) = Kit::for_test() else { return };
@@ -48,12 +42,7 @@ fn vk_gpu_p99_bench_pool_get() {
     for &id in &ids {
         sh.publish_live(id, fake(id), None);
     }
-    for (what, cold, state) in [
-        ("in the caches", false, 0),
-        ("in the caches, with a state", false, state_of()),
-        ("after 8 MB of others", true, 0),
-        ("after 8 MB of others, with a state", true, state_of()),
-    ] {
+    for (what, cold) in [("in the caches", false), ("after 8 MB of others", true)] {
         for threads in [1usize, 6] {
             let gate = Barrier::new(threads);
             let one = |me: usize| {
@@ -67,7 +56,7 @@ fn vk_gpu_p99_bench_pool_get() {
                             s ^= s << 13;
                             s ^= s >> 7;
                             s ^= s << 17;
-                            Ticket(ids[(i * 7 + (s % 5) as usize * 7) % ids.len()] | state << 32)
+                            Ticket(ids[(i * 7 + (s % 5) as usize * 7) % ids.len()])
                         })
                         .collect();
                     if cold {

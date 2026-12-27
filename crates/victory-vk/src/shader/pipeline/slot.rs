@@ -12,7 +12,6 @@ use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 
 use ash::vk::{self, Handle};
 
-use super::fixed::state;
 use super::{Pipeline, RecreateSpec, Result, StagePush, WaitOnce};
 
 /// A pipeline in use is noted as used at least this often. (The eviction's
@@ -56,15 +55,10 @@ impl Facts {
         }
     }
 
-    /// The pipeline of `pipeline`, with the state numbered `fixed`.
+    /// The pipeline of `pipeline`.
     #[inline]
-    fn with(&self, pipeline: vk::Pipeline, fixed: u16) -> Pipeline {
+    fn with(&self, pipeline: vk::Pipeline) -> Pipeline {
         let [lo, hi] = self.layout;
-        let (mut push, mut strip_cut) = (self.push, self.flags & STRIP_CUT != 0);
-        if let Some(s) = state(fixed) {
-            push[Pipeline::FIXED_AT].rooms_at = fixed;
-            strip_cut = s.strip_cut();
-        }
         Pipeline {
             pipeline,
             layout: vk::PipelineLayout::from_raw(u64::from(lo) | u64::from(hi) << 32),
@@ -74,10 +68,10 @@ impl Facts {
                 vk::PipelineBindPoint::GRAPHICS
             },
             optimised: self.flags & OPTIMISED != 0,
-            push,
+            push: self.push,
             push_bytes: u32::from(self.push_bytes),
             robust: self.flags & ROBUST != 0,
-            strip_cut,
+            strip_cut: self.flags & STRIP_CUT != 0,
             uav_writes: self.flags & UAV_WRITES != 0,
         }
     }
@@ -104,10 +98,9 @@ pub(super) struct Made {
 const _: () = assert!(size_of::<Made>() == 128);
 
 impl Made {
-    /// The live pipeline, noted as used in `frame`, with the state numbered
-    /// `fixed` ([`super::Ticket`]).
+    /// The live pipeline, noted as used in `frame`.
     #[inline]
-    pub(super) fn get(&self, frame: u64, fixed: u16) -> Option<Pipeline> {
+    pub(super) fn get(&self, frame: u64) -> Option<Pipeline> {
         let raw = self.live.load(Ordering::Acquire);
         if raw == 0 {
             return None;
@@ -120,7 +113,7 @@ impl Made {
                 self.asked.store(true, Ordering::Relaxed);
             }
         }
-        Some(self.facts.get()?.with(vk::Pipeline::from_raw(raw), fixed))
+        Some(self.facts.get()?.with(vk::Pipeline::from_raw(raw)))
     }
 
     /// Takes `p` as the live pipeline; the one before it, if any.
@@ -265,16 +258,16 @@ mod tests {
         for n in 1..17 {
             for compute in [false, true] {
                 let m = Made::default();
-                assert!(m.get(1, 0).is_none() && !m.is_live());
+                assert!(m.get(1).is_none() && !m.is_live());
                 let mut p = pipeline(compute, n);
                 assert_eq!(m.publish(&p, n), None);
-                assert_eq!(m.get(n, 0), Some(p));
+                assert_eq!(m.get(n), Some(p));
                 // Evicted, and made again.
                 assert_eq!(m.take(), Some(p.pipeline));
-                assert!(m.get(20, 0).is_none() && m.take().is_none());
+                assert!(m.get(20).is_none() && m.take().is_none());
                 p.pipeline = vk::Pipeline::from_raw(99);
                 assert_eq!(m.publish(&p, n), None);
-                assert_eq!(m.get(n, 0), Some(p));
+                assert_eq!(m.get(n), Some(p));
             }
         }
     }
@@ -284,16 +277,16 @@ mod tests {
         let m = Made::default();
         m.publish(&pipeline(false, 1), 100);
         assert_eq!(m.used(), (100, false));
-        m.get(100, 0);
+        m.get(100);
         assert_eq!(m.used(), (100, true));
         for f in 101..1000 {
-            m.get(f, 0);
+            m.get(f);
             assert!(f - m.used().0 < u64::from(FRAMES), "frame {f}");
         }
         // Made in a frame and first asked for in it, or just after it.
         let m = Made::default();
         m.publish(&pipeline(false, 1), 100);
-        m.get(103, 0);
+        m.get(103);
         assert_eq!(m.used(), (103, true));
     }
 }

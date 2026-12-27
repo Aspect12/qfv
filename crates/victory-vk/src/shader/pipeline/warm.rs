@@ -31,7 +31,7 @@ pub(super) struct PrimeSeen {
     pre: std::collections::HashSet<PreLib>,
     frag: std::collections::HashSet<FragLib>,
     compute: std::collections::HashSet<[u8; 32]>,
-    graphics: std::collections::HashSet<(GraphicsKey, bool)>,
+    graphics: std::collections::HashSet<GraphicsKey>,
 }
 
 /// What became of one pipeline of a warm.
@@ -108,18 +108,13 @@ impl CompilePool {
         own: Option<&RootLayout>,
     ) -> Result<Warmed> {
         let sh = &self.shared;
-        // (As a run asks for it: PSOs that share a pipeline make it once.)
-        let split = sh.split(key, own);
-        let dynamic = split.is_some();
-        let key = split.map_or_else(|| key.clone(), |s| s.0);
-        if !lock(&sh.primed).graphics.insert((key.clone(), dynamic)) {
+        if !lock(&sh.primed).graphics.insert(key.clone()) {
             return Ok(Warmed::Seen);
         }
         let (push, push_bytes, layout) = sh.plan(&roots_with(programs, own))?;
         let j = GfxJob {
             ticket: NO_ROOM,
-            key,
-            dynamic,
+            key: key.clone(),
             programs: programs.iter().map(|(s, p, _)| (*s, p.clone())).collect(),
             push,
             push_bytes,
@@ -151,8 +146,6 @@ impl CompilePool {
         let (push, _, layout) = sh.plan(&roots)?;
         let spirv: Vec<(Stage, Arc<Spirv>)> =
             programs.iter().map(|(s, p, _)| (*s, p.clone())).collect();
-        let split = sh.split(key, None);
-        let key = split.as_ref().map_or((key, false), |s| (&s.0, true));
         let k = shader_lib_keys(&push, layout, key, &spirv)?;
         let (new_pre, new_frag) = {
             let mut seen = lock(&sh.primed);
