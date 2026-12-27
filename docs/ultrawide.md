@@ -10,7 +10,8 @@ interface are the title's own code.
   view stays and the sides show more. The HUD keeps its 4K proportions.
 - **Below 4K on Series X** the interface is laid out for 4K and scaled to the
   output. Without this it is 1.5 times too large at 2560x1440 and twice too
-  large at 1920x1080.
+  large at 1920x1080. The pause map draws its icons and place names straight
+  on the output, so they are scaled where they are drawn.
 - **Series S above 1080p** gets the memory it needs. Without it the title stops
   while it starts, at `title+0x56a2afd`.
 
@@ -63,6 +64,7 @@ Another build of the title is left alone, and the log says so.
 | Render target heap, alias pool (`output_memory.rs`) | `+0x6186268`, `+0x61862b8`, `+0x1d488ac` and the pool's page table (`+0x2473fa1`, `+0x2474079`, `+0x24740ec`, `+0x5eb278d`) | Series S above 1080p, either console above 4K or with a scene above 2560x1440 |
 | Display modes | the table at `+0x615c0c0` | sizes the title has no mode for |
 | Interface: layout size, composite, pause map and its cursor, pause submenus | `+0x1de410a`, `+0x4fa3227`, `+0x5eb2614` and 26 more | Series X except at 4K, Series S at other shapes than 16:9 |
+| Pause map icons and place names (in the interface group) | `+0x52f2d68`, `+0x52f2f33`, `+0x2a60519` | the same; they do nothing on Series S |
 | Cameras: aspect, five camera calls, field-of-view divisor | `+0x5e13216`, `+0x4163225`, `+0x4163240` and 6 more | shapes other than 16:9 |
 | Button prompts | `+0x12a5002` | shapes other than 16:9 |
 | Loading art | `+0x13cc090`, `+0x13cc16f` | shapes other than 16:9 |

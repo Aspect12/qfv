@@ -194,6 +194,71 @@ fn the_groups_are_well_formed() {
     }
 }
 
+/// The new code of the edit at `at`: where its `jmp` goes in `a`.
+fn stub<'a>(a: &'a Asm, g: &[Group], at: usize) -> Option<&'a [u8]> {
+    let e = g.iter().flat_map(|g| &g.edits).find(|e| e.at == at)?;
+    assert_eq!(e.new[0], 0xe9, "{at:#x}");
+    let to = at as i64 + 5 + i64::from(i32::from_le_bytes(e.new[1..5].try_into().unwrap()));
+    Some(&a.c[usize::try_from(to - a.at).unwrap()..])
+}
+
+const MAP_ART: [(usize, &str); 3] = [ui::MAP_ICONS[0], ui::MAP_ICONS[1], ui::MAP_PLACE_NAME];
+
+#[test]
+fn the_pause_maps_art_shrinks_with_the_output() {
+    for (out, k) in [
+        ((1280, 720), 1.0 / 3.0),
+        ((1920, 1080), 0.5),
+        ((2560, 1440), 2.0 / 3.0),
+        ((3440, 1440), 2.0 / 3.0),
+        ((5120, 1440), 2.0 / 3.0),
+        // The width decides the interface's size: 3840x2400.
+        ((2560, 1600), 2.0 / 3.0),
+    ] {
+        let (a, g) = made(out, false);
+        let f = |rva: i64| {
+            let at = usize::try_from(rva - a.at).unwrap();
+            f32::from_le_bytes(a.c[at..at + 4].try_into().unwrap())
+        };
+        let art = a.rva("map_art");
+        // Our memory starts a page (`near`: 64 KiB granules).
+        assert_eq!(art % 16, 0, "{out:?}");
+        for (i, want) in [k, k, 1.0, 1.0].into_iter().enumerate() {
+            let v = f(art + 4 * i as i64);
+            assert!((v - want).abs() < 1e-6, "{out:?} {i}: {v}");
+        }
+        let rest = f(a.rva("map_art_rest"));
+        assert!((rest - (1.0 - k) / 2.0).abs() < 1e-6, "{out:?}: {rest}");
+
+        for (at, stock) in MAP_ART {
+            let e = g.iter().flat_map(|g| &g.edits).find(|e| e.at == at);
+            let stock = asm::hex(stock);
+            assert!(matches!(&e.unwrap().old, Old::Bytes(b) if *b == stock));
+            let code = stub(&a, &g, at).unwrap();
+            assert!(code.starts_with(&stock), "{out:?} {at:#x}");
+            // Only the pause map's renderer: `cmp dword [reg+disp32], id`.
+            let cmp = &code[stock.len()..];
+            assert_eq!(cmp[0], 0x81);
+            assert_eq!(cmp[6..10], ui::PAUSE_MAP.to_le_bytes());
+        }
+    }
+}
+
+#[test]
+fn the_pause_maps_art_is_stock_where_it_fits() {
+    for (out, series_s) in [
+        ((3840, 2160), false),
+        ((3840, 2160), true),
+        ((2560, 1440), true),
+        ((1920, 1080), true),
+    ] {
+        let (a, g) = made(out, series_s);
+        for (at, _) in MAP_ART {
+            assert!(stub(&a, &g, at).is_none(), "{out:?} {series_s} {at:#x}");
+        }
+    }
+}
+
 #[test]
 fn the_mode_table_offers_the_size() {
     // Larger ones and the last give way, smaller ones stay.

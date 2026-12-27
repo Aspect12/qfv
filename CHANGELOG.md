@@ -24,7 +24,7 @@ All of these are on by default except `VICTORY_HOOK_STREAM_LATE`, and `=0` turns
 
 ### Output sizes
 - **Series S above 1080p starts:** the title's output arena, render target heap and alias pool are sized for the output, which fixes the crash at `title+0x56a2afd`. Series X outputs above 4K, such as `5120x2160`, are sized the same way. The arena also allows for triple buffering (`VICTORY_TITLE_FRAMES`), which used to patch the same constants on its own.
-- **The interface has the right size on Series X below 4K:** it was 1.5 times too large at `2560x1440` and twice too large at `1920x1080`.
+- **The interface has the right size on Series X below 4K:** it was 1.5 times too large at `2560x1440` and twice too large at `1920x1080`. That includes the pause map's icons and place names ([#16](https://github.com/lewisdoesstuff/QFV/issues/16)).
 - **Ultrawide is complete:** all cameras use the output's shape, and `32:9` no longer has a fisheye field of view. The HUD, pause map, pause submenus and button prompts keep their proportions, and loading art is shown whole. The safe zone setting can bring the HUD to the middle of a wide screen.
 - **Black bars instead of stretching** whenever the picture and the window differ in shape. `VICTORY_FIT_BARS=0` stretches as before.
 - **The output size no longer comes from the title's saved settings:** without `VICTORY_OUTPUT` it is the console's own. Any even size from `1280x720` to `7680x4320` is taken, including `16:9` sizes the title has no mode for.

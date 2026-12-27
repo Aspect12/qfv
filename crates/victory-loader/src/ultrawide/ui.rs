@@ -244,12 +244,27 @@ const MAP_CAM_SIZE: [(usize, &str, &str); 5] = [
     (0x22c76d2, "488b80449a0100", "488b8000ac0100"),
 ];
 
+/// The pause map's icons (one made, one updated: `vmulss xmm0, xmm0,
+/// [rsi+0x33d4]`, their size) and place names (`vmovsd xmm0, [rdi+0x18]`,
+/// their scale both ways).
+pub(super) const MAP_ICONS: [(usize, &str); 2] = [
+    (0x52f2d68, "c5fa5986d4330000"),
+    (0x52f2f33, "c5fa5986d4330000"),
+];
+pub(super) const MAP_PLACE_NAME: (usize, &str) = (0x2a60519, "c5fb104718");
+/// The id a map renderer keeps at +0x120 when it is the pause map's (the
+/// title compares with it at +0x427c7c, among others); the minimap's differs.
+pub(super) const PAUSE_MAP: u32 = 0x0d90a8d1;
+
 /// The pause map under a scaled interface. It is a view of the world with two
 /// movies over it, sized from the interface, and a cursor that lives in a
 /// 16:9 stage centred in the interface: the camera and the movies get the
 /// output's size, and every reader of the cursor gets it in the units it
 /// works in. (On Series S all of it is in the interface's plane already, so
 /// only the stage's own offset and scale count.)
+///
+/// Its icons and place names are drawn straight on a target of the output's
+/// size, in pixels meant for 2160 lines: made smaller by `out / ui`.
 fn pause_map(a: &mut Asm, e: &mut Vec<Edit>, l: &Layout) {
     let mut hook = |a: &Asm, (at, bytes): (usize, &str)| {
         e.push(edit(at, bytes, jmp(at, a.here(), bytes.len() / 2)));
@@ -325,6 +340,36 @@ fn pause_map(a: &mut Asm, e: &mut Vec<Edit>, l: &Layout) {
         }
         a.b("e9").to(at + bytes.len() / 2);
     }
+    for (site, done) in MAP_ICONS.into_iter().zip(["icon_new", "icon_upd"]) {
+        hook(a, site);
+        a.b(site.1)
+            .b("81be30090000") // cmp dword [rsi+0x930], PAUSE_MAP
+            .d(PAUSE_MAP)
+            .j("0f85", done)
+            .cmp0(UI_PLANE)
+            .j("0f85", done)
+            .j("c5fa5905", "map_art") // vmulss xmm0, xmm0, [k]
+            .l(done)
+            .b("e9")
+            .to(site.0 + site.1.len() / 2);
+    }
+    // Names stand on their point and are scaled about their middle: moved
+    // down by half of what they lose in height.
+    hook(a, MAP_PLACE_NAME);
+    a.b(MAP_PLACE_NAME.1)
+        .b("81bb20010000") // cmp dword [rbx+0x120], PAUSE_MAP
+        .d(PAUSE_MAP)
+        .j("0f85", "name_done")
+        .cmp0(UI_PLANE)
+        .j("0f85", "name_done")
+        .j("c5f85905", "map_art") // vmulps xmm0, xmm0, [k, k, 1, 1]
+        .b("c5fa104f0c") // vmovss xmm1, [rdi+0xc]: height
+        .j("c5f2590d", "map_art_rest") // vmulss xmm1, xmm1, [(1-k)/2]
+        .b("c4c172584e04") // vaddss xmm1, xmm1, [r14+4]
+        .b("c4c17a114e04") // vmovss [r14+4], xmm1
+        .l("name_done")
+        .b("e9")
+        .to(MAP_PLACE_NAME.0 + MAP_PLACE_NAME.1.len() / 2);
     // The movies are made of the interface's size before the map gets its
     // window: once it has one of that size, they get the output's.
     hook(a, MAP_WINDOW);
@@ -379,7 +424,15 @@ fn pause_map(a: &mut Asm, e: &mut Vec<Edit>, l: &Layout) {
         .f(1.0)
         .f(1.0)
         .l("map_unscale")
-        .f(1.0 / stage);
+        .f(1.0 / stage)
+        .align16()
+        .l("map_art")
+        .f(h / uh)
+        .f(h / uh)
+        .f(1.0)
+        .f(1.0)
+        .l("map_art_rest")
+        .f((1.0 - h / uh) / 2.0);
 }
 
 /// Pause submenus (settings, help, load ...) at the interface's proportions.
