@@ -153,6 +153,10 @@ pub fn environment(s: &Settings, cores: usize) -> Vec<(String, String)> {
     if !s.generic_hid_pads {
         set(&mut env, "VICTORY_GENERIC_PADS", "0");
     }
+    // The button prompts: the engine's default is auto too.
+    if let Some(prompts) = s.prompt_glyphs.env() {
+        set(&mut env, "VICTORY_PROMPTS", prompts);
+    }
     // Off in the engine too: unset unless chosen.
     if s.stream_boost {
         set(&mut env, "VICTORY_HOOK_STREAM_LATE", "1");
@@ -651,13 +655,14 @@ mod tests {
     }
 
     /// Set only when chosen. `VICTORY_VSYNC` never is: the present mode says it.
-    const NEW_SWITCHES: [&str; 7] = [
+    const NEW_SWITCHES: [&str; 8] = [
         "VICTORY_DLSS",
         "VICTORY_DLSS_MODE",
         "VICTORY_DLSS_PRESET",
         "VICTORY_VSYNC",
         "VICTORY_FPS_LIMIT",
         "VICTORY_GENERIC_PADS",
+        "VICTORY_PROMPTS",
         "VICTORY_HOOK_STREAM_LATE",
     ];
 
@@ -668,6 +673,32 @@ mod tests {
             assert_eq!(get(&env, k), None, "{k}");
         }
         assert_eq!(get(&env, "VICTORY_UPSCALER"), Some("6"));
+    }
+
+    #[test]
+    fn the_button_prompts_are_passed_only_when_chosen() {
+        use crate::config::PromptGlyphs;
+        for (glyphs, want) in [
+            (PromptGlyphs::Auto, None),
+            (PromptGlyphs::Xbox, Some("xbox")),
+            (PromptGlyphs::PlayStation, Some("playstation")),
+        ] {
+            let s = Settings {
+                prompt_glyphs: glyphs,
+                ..Settings::default()
+            };
+            assert_eq!(get(&environment(&s, 12), "VICTORY_PROMPTS"), want);
+        }
+        // The user's own line wins.
+        let s = Settings {
+            prompt_glyphs: PromptGlyphs::Xbox,
+            extra_env: "VICTORY_PROMPTS=playstation".into(),
+            ..Settings::default()
+        };
+        assert_eq!(
+            get(&environment(&s, 12), "VICTORY_PROMPTS"),
+            Some("playstation")
+        );
     }
 
     #[test]
