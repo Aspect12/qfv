@@ -1,5 +1,5 @@
-//! The title's fixed-size memory that the output size decides: the arena its
-//! back buffers (and on Series S its interface plane) are carved from, the
+//! The title's fixed-size memory that the output and scene sizes decide: the
+//! arena its back buffers (and on Series S its interface plane) are carved from, the
 //! render target heap and the alias pool.
 //!
 //! What the title does (game_scarlett_master.exe 1.0.2.1, image offsets):
@@ -16,15 +16,28 @@
 //!   only code that writes these constants.
 //! - **Render target heap.** The third of the sizes at +0x6186250 (Series S)
 //!   and +0x61862a0 (Series X): 1277 and 2199 MB. Full, it stops at +0x2219650.
+//!   The first number of each row, a total, is read by nothing (+0x1e1ced0
+//!   copies the nine after it), so it stays. The allocator over it (at
+//!   [`HEAP`], made by +0x5b1a7d0) keeps the size of a block in 32 bits
+//!   (+0x554f6d3): a heap of 4 GB or more loses its upper part.
 //! - **Alias pool.** 64 KiB pages, 0x1290 on Series S and 0x2c60 on Series X
 //!   (+0x1d488ac), their addresses in a table of 0x2c60 at +0x75eaee0. Too few
 //!   stop at +0x2473e88.
+//!
+//! Series X's own sizes hold a scene of 2560x1440. For a larger one
+//! (`ultrawide::larger_scene`, `VICTORY_LARGE_RENDER_POOLS`, on) both grow to
+//! [`scene_heap`] and [`SCENE_PAGES`]; at any other they are not touched. The
+//! heap is committed whole at the start, on the card, so its growth is card
+//! memory; the pool's pages cost nothing until a target is put in them.
 //!
 //! Sources: the arena sum is `backbuffer_budget_for` of tequila
 //! (<https://github.com/recompdev/tequila>, GPL-3.0-or-later, commit
 //! `207a096`, `apps/larp/src/hooks.rs`); the heap and pool sizes, and moving
 //! the pool's table, are VI-Ultrawide's (MIT, commit `9f5c60f`, notice in
-//! `ultrawide/ui.rs`).
+//! `ultrawide/ui.rs`). That a full-size 4K scene needs these two, and no other
+//! of the title's budgets, is from tequila's `enlarge_render_pools` (same
+//! commit) and Darner's `apps/darner/src/heap_budget.rs` (GPL-3.0-or-later,
+//! commit `70ad47f92`; its 8000 MB is 3904 MB to the allocator).
 
 use crate::resolution::{Patched, Site};
 
@@ -37,6 +50,8 @@ pub struct Need {
     pub out: (u32, u32),
     /// The interface's layout size (on Series S its plane's).
     pub ui: (u32, u32),
+    /// The scene's size, before upscaling.
+    pub scene: (u32, u32),
     pub series_s: bool,
     /// Copies of each target the title keeps: 2, or 3 with triple buffering.
     pub copies: u32,
@@ -152,6 +167,32 @@ const TABLE_PAGES: u32 = 0x2c60;
 /// The most pages asked for: 8 GB.
 const PAGES_MAX: u64 = 0x2_0000;
 
+/// The alias pool's pages for a scene above 2560x1440. It had 1293 MB in use
+/// with a 3840x2160 scene (669 of its 710 at 2560x1440).
+const SCENE_PAGES: u32 = 0xffff;
+/// The render target heap for a 3840x2160 scene. Measured on the house save
+/// (Series X, 4K output): 2068 MB in use of the stock 2199 with a 2560x1440
+/// scene (2018 once the title's start had made its targets), and 2748 with
+/// 3840x2160. The room left over is 2.5 times the stock's, as the scene is
+/// 2.25 times as large.
+const HEAP_4K: u64 = 3200 * MIB;
+
+/// The render target heap for `scene`: from the stock size at 2560x1440 to
+/// [`HEAP_4K`] at 3840x2160, by the tiles a target of that size takes.
+fn scene_heap(scene: (u32, u32)) -> u64 {
+    let (stock, four_k) = (surface(crate::ultrawide::SCENE_MAX), surface(FOUR_K));
+    let more = surface(scene).saturating_sub(stock);
+    HEAPS[1].1
+        + ((HEAP_4K - HEAPS[1].1) * more)
+            .div_ceil(four_k - stock)
+            .next_multiple_of(MIB)
+}
+
+/// The allocator of the render target heap: in it, its size (+0x60) and the
+/// bytes in use (+0x58), as the title's own "bytes free" (+0x78aff0) reads them.
+#[cfg_attr(not(windows), allow(dead_code))]
+const HEAP: usize = 0x71c2808;
+
 /// Pixels to size the pools by, as a 4K output's, when a 4K output's do not
 /// do: the output's, or an interface's that is far larger than 4K.
 fn pool_pixels(n: &Need) -> Option<u64> {
@@ -176,6 +217,11 @@ fn pools(n: &Need) -> (Option<u64>, Option<u32>) {
             (HEAPS[1].1, TABLE_PAGES)
         }
         None => (stock_heap, stock_pages),
+    };
+    let (heap, pages) = if crate::ultrawide::larger_scene(n.scene) {
+        (heap.max(scene_heap(n.scene)), pages.max(SCENE_PAGES))
+    } else {
+        (heap, pages)
     };
     (
         (heap > stock_heap).then_some(heap),
@@ -226,9 +272,9 @@ fn page_count_code(pages: u32) -> Vec<u8> {
 type Edit = (usize, Vec<u8>, Vec<u8>);
 
 /// Every place to write for the pools of `n`. `table`: the image offset of our
-/// own page table, for more pages than the title's holds; without one the
-/// alias pool stays as it is then.
-fn pool_edits(n: &Need, table: Option<i64>) -> Vec<Edit> {
+/// own page table, for more pages than the title's holds; `None` if that is
+/// needed and missing or out of reach.
+fn pool_edits(n: &Need, table: Option<i64>) -> Option<Vec<Edit>> {
     let (heap, pages) = pools(n);
     let mut e = Vec::new();
     if let Some(want) = heap {
@@ -243,76 +289,150 @@ fn pool_edits(n: &Need, table: Option<i64>) -> Vec<Edit> {
         }
     }
     let Some(pages) = pages else {
-        return e;
+        return Some(e);
     };
     if pages > TABLE_PAGES {
         let moved = |t: i64, at: usize| {
             let old = rel(PAGE_TABLE as i64, at + 4)?;
             Some((at, old.to_vec(), rel(t, at + 4)?.to_vec()))
         };
-        let Some(uses) = table.and_then(|t| {
-            PAGE_TABLE_USES
-                .iter()
-                .map(|&at| moved(t, at))
-                .collect::<Option<Vec<_>>>()
-        }) else {
-            return e;
-        };
-        e.extend(uses);
+        let t = table?;
+        for at in PAGE_TABLE_USES {
+            e.push(moved(t, at)?);
+        }
     }
     e.push((
         PAGE_COUNT.at,
         PAGE_COUNT.bytes.to_vec(),
         page_count_code(pages),
     ));
-    e
+    Some(e)
+}
+
+/// The first place of `edits` that does not hold the title's own bytes.
+fn not_stock(image: &[u8], edits: &[Edit]) -> Option<usize> {
+    edits
+        .iter()
+        .find(|(at, old, _)| image.get(*at..at + old.len()) != Some(&old[..]))
+        .map(|e| e.0)
+}
+
+/// Whether [`grow_pools`] will find the title's own bytes everywhere it writes
+/// for `n`. Nothing is written.
+///
+/// # Safety
+/// The image of `size` bytes at `base` is mapped.
+pub unsafe fn can_grow(base: usize, size: usize, n: &Need) -> bool {
+    // SAFETY: the caller's promise; read only here.
+    let image = unsafe { std::slice::from_raw_parts(base as *const u8, size) };
+    // (Any table within reach: only what is there now matters.)
+    pool_edits(n, Some(size as i64)).is_some_and(|e| not_stock(image, &e).is_none())
 }
 
 /// Grows the render target heap and the alias pool for `n` (nothing where the
-/// console's own do), all places or none; said either way.
+/// console's own do), all places or none; said either way. Whether the pools
+/// are what `n` needs.
 ///
 /// # Safety
 /// As [`size_arena`].
 #[cfg(windows)]
-pub unsafe fn grow_pools(base: usize, size: usize, n: &Need) {
+pub unsafe fn grow_pools(base: usize, size: usize, n: &Need) -> bool {
     let (heap, pages) = pools(n);
     if heap.is_none() && pages.is_none() {
-        return;
+        return true;
     }
     // Zeroed, writable, for the life of the process like the title's own.
     let table = pages
         .filter(|&p| p > TABLE_PAGES)
         .and_then(|p| near(base, size, p as usize * 8))
         .map(|t| t as i64 - base as i64);
-    let edits = pool_edits(n, table);
+    let Some(edits) = pool_edits(n, table) else {
+        tracing::warn!(
+            "output memory: the title's pools are not grown, no memory within reach of its image for the page table"
+        );
+        println!("output memory  pools not grown, no memory within reach of the title's image");
+        return false;
+    };
     // SAFETY: the caller's promise; read only here.
     let image = unsafe { std::slice::from_raw_parts(base as *const u8, size) };
-    if let Some((at, ..)) = edits
-        .iter()
-        .find(|(at, old, _)| image.get(*at..at + old.len()) != Some(&old[..]))
-    {
+    if let Some(at) = not_stock(image, &edits) {
         tracing::warn!(
             site = format_args!("{at:#x}"),
             "output memory: the title's pools are not grown, its bytes there are not the ones expected (another build?)"
         );
         println!("output memory  pools not grown, title+{at:#x} is not stock");
-        return;
+        return false;
     }
-    for (at, _, new) in &edits {
+    for (i, (at, _, new)) in edits.iter().enumerate() {
         // SAFETY: inside the image and stock (checked above), nothing runs
         // it yet.
         if let Patched::Failed(why) = unsafe { crate::resolution::poke(base + at, new) } {
             tracing::warn!(
                 site = format_args!("{at:#x}"),
                 why,
-                "output memory: not patched"
+                "output memory: the title's pools are not grown, not patched"
             );
+            println!("output memory  pools not grown, title+{at:#x}: {why}");
+            for (at, old, _) in &edits[..i] {
+                // SAFETY: as above; the bytes that were there.
+                let _ = unsafe { crate::resolution::poke(base + at, old) };
+            }
+            return false;
         }
     }
     let heap_mb = heap.map_or(0, |h| h.min(HEAP_MAX) / MIB);
     let pool_mb = pages.map_or(0, |p| u64::from(p) * 0x1_0000 / MIB);
     tracing::info!(heap_mb, pool_mb, "output memory: pools grown (0: stock)");
     println!("output memory  render target heap {heap_mb} MB, alias pool {pool_mb} MB (0: stock)");
+    true
+}
+
+/// How full the render target heap is: its size and the bytes in use, `None`
+/// before the title made it.
+///
+/// # Safety
+/// The title's image is mapped at `base`, and it is the build this module
+/// knows.
+#[cfg(windows)]
+pub unsafe fn heap_use(base: usize) -> Option<(u64, u64)> {
+    // SAFETY: aligned words of the image's writable data, the caller's promise.
+    let word = |at: usize| unsafe { ((base + HEAP + at) as *const u64).read_volatile() };
+    let size = word(0x60);
+    (size != 0).then(|| (size, word(0x58)))
+}
+
+/// The page numbers of the alias pool: how many, and where they are, `None`
+/// before the title made it.
+///
+/// # Safety
+/// As [`heap_use`].
+#[cfg(windows)]
+pub unsafe fn alias_pages(base: usize) -> Option<(usize, *const usize)> {
+    const COUNT: usize = 0x75eaeb8;
+    let operand = base + PAGE_TABLE_USES[0];
+    // SAFETY: as above; the operand of a `lea` in its code.
+    let (count, disp) = unsafe {
+        (
+            ((base + COUNT) as *const u64).read_volatile(),
+            (operand as *const i32).read_unaligned(),
+        )
+    };
+    let table = (operand + 4).wrapping_add_signed(disp as isize);
+    (1..=PAGES_MAX)
+        .contains(&count)
+        .then_some((count as usize, table as *const usize))
+}
+
+/// The report's line: the size and the most used so far of the render target
+/// heap and of the alias pool, in MB.
+pub fn say_used((heap_mb, heap_peak_mb): (u64, u64), (alias_mb, alias_peak_mb): (usize, usize)) {
+    tracing::info!(
+        heap_mb,
+        heap_peak_mb,
+        alias_mb,
+        alias_peak_mb,
+        "output memory: the title's render pools, most used so far"
+    );
 }
 
 /// Fresh zeroed read-write memory of `len` bytes that every instruction of
@@ -359,10 +479,13 @@ pub(crate) mod tests {
     use super::*;
     use crate::ultrawide::ui_size;
 
+    const STOCK_SCENE: (u32, u32) = (2560, 1440);
+
     fn need(out: (u32, u32), series_s: bool, copies: u32) -> Need {
         Need {
             out,
             ui: ui_size(out),
+            scene: STOCK_SCENE,
             series_s,
             copies,
         }
@@ -459,20 +582,78 @@ pub(crate) mod tests {
         for out in [(2560, 1080), (2560, 1440), (3440, 1440), (3840, 2160)] {
             let n = need(out, true, 2);
             assert_eq!(pools(&n), (Some(2199 * MIB), Some(0x2c60)), "{out:?}");
-            assert_eq!(pool_edits(&n, None).len(), 2);
+            assert_eq!(pool_edits(&n, None).unwrap().len(), 2);
         }
         // Past 4K both grow, with a table of our own.
         let n = need((5120, 2160), false, 2);
         let (heap, pages) = pools(&n);
         assert!(heap.unwrap() > 2199 * MIB && heap.unwrap() < HEAP_MAX);
         assert!(pages.unwrap() > TABLE_PAGES);
-        assert_eq!(pool_edits(&n, Some(0xb100000)).len(), 6);
-        // No table to be had: the pool stays as it is.
-        assert_eq!(pool_edits(&n, None).len(), 1);
+        assert_eq!(pool_edits(&n, Some(0xb100000)).unwrap().len(), 6);
+        // No table to be had, or one out of reach: nothing is written.
+        assert_eq!(pool_edits(&n, None), None);
+        assert_eq!(pool_edits(&n, Some(1 << 32)), None);
         // 8K: past what 32 bits hold, so targets go to title memory first.
         let n = need((7680, 4320), false, 2);
         assert!(pools(&n).0.unwrap() >= HEAP_MAX);
-        assert_eq!(pool_edits(&n, Some(0xb100000)).len(), 8);
+        assert_eq!(pool_edits(&n, Some(0xb100000)).unwrap().len(), 8);
+    }
+
+    /// Series X at 4K: no byte changes up to a 2560x1440 scene; above it the
+    /// heap, the table's four uses and the page count do.
+    #[test]
+    fn pools_grow_for_a_scene_above_1440p_only() {
+        let at = |scene| Need {
+            scene,
+            ..need(FOUR_K, false, 3)
+        };
+        for scene in [(1920, 1080), (2227, 1252), (2560, 1440), (2572, 1447)] {
+            assert_eq!(pools(&at(scene)), (None, None), "{scene:?}");
+            assert_eq!(pool_edits(&at(scene), None), Some(vec![]));
+        }
+        for (scene, mb) in [
+            ((2880, 1620), 2418),
+            ((3440, 1440), 2511),
+            ((5120, 1440), 3089),
+            (FOUR_K, 3200),
+        ] {
+            let n = at(scene);
+            assert_eq!(pools(&n), (Some(mb * MIB), Some(SCENE_PAGES)), "{scene:?}");
+            let e = pool_edits(&n, Some(0xb100000)).unwrap();
+            let places: Vec<usize> = e.iter().map(|e| e.0).collect();
+            assert_eq!(
+                places,
+                [
+                    0x61862b8, 0x2473fa4, 0x247407c, 0x24740ef, 0x5eb2790, 0x1d488ac
+                ]
+            );
+            assert_eq!(e[0].2, (mb * MIB).to_le_bytes());
+            assert_eq!(pool_edits(&n, None), None);
+        }
+        // Wider than 2560 but no larger: the title's own heap is enough.
+        assert_eq!(pools(&at((3440, 1000))), (None, Some(SCENE_PAGES)));
+    }
+
+    /// One byte off anywhere: nothing is grown.
+    #[test]
+    fn another_build_is_refused() {
+        let Some(mut image) = title_image() else {
+            return;
+        };
+        let n = Need {
+            scene: FOUR_K,
+            ..need(FOUR_K, false, 2)
+        };
+        let can = |i: &[u8]| {
+            // SAFETY: the slice's own bytes.
+            unsafe { can_grow(i.as_ptr() as usize, i.len(), &n) }
+        };
+        assert!(can(&image));
+        for (place, ..) in pool_edits(&n, Some(0xb100000)).unwrap() {
+            image[place] ^= 1;
+            assert!(!can(&image), "{place:#x}");
+            image[place] ^= 1;
+        }
     }
 
     #[test]
@@ -515,9 +696,15 @@ pub(crate) mod tests {
         }
         for out in [(3440, 1440), (5120, 2160), (7680, 4320)] {
             for series_s in [false, true] {
-                for (at, old, new) in pool_edits(&need(out, series_s, 2), Some(0xb100000)) {
-                    assert_eq!(image[at..at + old.len()], old, "{at:#x}");
-                    assert_eq!(old.len(), new.len(), "{at:#x}");
+                for scene in [STOCK_SCENE, FOUR_K] {
+                    let n = Need {
+                        scene,
+                        ..need(out, series_s, 2)
+                    };
+                    for (at, old, new) in pool_edits(&n, Some(0xb100000)).unwrap() {
+                        assert_eq!(image[at..at + old.len()], old, "{at:#x}");
+                        assert_eq!(old.len(), new.len(), "{at:#x}");
+                    }
                 }
             }
         }

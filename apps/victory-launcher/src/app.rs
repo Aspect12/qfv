@@ -1607,8 +1607,7 @@ fn open_in_editor(p: &Path) {
 /// The Upscaler choice that is DLSS.
 pub const DLSS_LABEL: &str = "NVIDIA DLSS Super Resolution";
 
-pub const DLAA_NOTE: &str =
-    "Runs at native resolution. Falls back to Quality on Series S, or on Series X above 1440p.";
+pub const DLAA_NOTE: &str = "Runs at native resolution. Above 1440p it needs more video memory: 24 GB or more recommended. Falls back to Quality on Series S and above 4K.";
 
 pub const RR_NOTE: &str =
     "Denoises and upscales in one pass. Falls back to Super Resolution where unsupported.";

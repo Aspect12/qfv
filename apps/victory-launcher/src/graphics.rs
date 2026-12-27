@@ -623,13 +623,13 @@ mod tests {
         assert_eq!(s.display_size(), (3840, 2160));
         assert_eq!(s.render_scale_pct, 67);
         assert_eq!(s.internal_size(), (2560, 1440), "what its memory takes");
-        // Saved by a launcher that had it at 100: the same preset.
-        let old = Settings {
+        // Native 4K is a choice of its own: it needs a larger card.
+        let native = Settings {
             render_scale_pct: 100,
             ..s.clone()
         };
-        assert_eq!(GraphicsPreset::detect(&old), GraphicsPreset::Ultra);
-        assert_eq!(old.internal_size(), (2560, 1440));
+        assert_eq!(GraphicsPreset::detect(&native), GraphicsPreset::Custom);
+        assert_eq!(native.internal_size(), (3840, 2160));
         let g = s.graphics;
         assert!(g.rt_lod_light_shadows && g.shadow_long_shadows);
         assert_eq!(g.ssro_sample_count, 4);

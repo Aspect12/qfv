@@ -39,7 +39,8 @@ hashes in those comments identify the exact revisions.
   (`victory-loader/src/ultrawide/ui.rs`, which holds its licence), and the
   render target heap and alias pool sizes (`victory-loader/src/output_memory.rs`).
 - **[tequila](https://github.com/recompdev/tequila)** (GPL-3.0-or-later): the
-  output arena's size, `backbuffer_budget_for` of commit `207a096`
+  output arena's size, `backbuffer_budget_for`, and the pools a native 4K scene
+  needs, `enlarge_render_pools`, both of commit `207a096`
   (`victory-loader/src/output_memory.rs`). What else was ported from it is named
   in the source files, with the commits.
 - **[XCL](https://github.com/ivall/xcl)** by ivall and its contributors

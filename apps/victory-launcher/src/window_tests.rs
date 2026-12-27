@@ -147,8 +147,7 @@ fn a_slider_drags_to_its_ends() {
     rt.frame(1.0 / 60.0);
     rt.pointer_up(r[0] + r[2] + 40.0, y);
     rt.frame(1.0 / 60.0);
-    // At 4K without DLSS it ends where the game's memory does.
-    assert_eq!(rt.state.s.render_scale_pct, 67);
+    assert_eq!(rt.state.s.render_scale_pct, 100);
 
     rt.pointer_down(r[0] + r[2] * 0.5, y);
     rt.frame(1.0 / 60.0);

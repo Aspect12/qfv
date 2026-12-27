@@ -117,7 +117,7 @@ pub fn run(
     // DLSS (`VICTORY_DLSS=1`): Streamline starts before the title's DLLs,
     // the title and the Vulkan device (manual hooking; CUDA's room above
     // the title's window). Nothing happens without the switch.
-    let dlss = execute && start_dlss();
+    let dlss = execute && start_dlss(&image);
     let dlls = victory_loader::load_title_dlls(image.info(), title_dir, &images, &wanted)?;
     for (name, dll) in &dlls {
         println!("title dll      {name} at {:#x}", dll.base());
@@ -180,8 +180,13 @@ pub fn run(
             victory_gpu::bench::title::said(done);
         }
         let series_s = victory_hle::console::current() == victory_hle::console::Console::SeriesS;
-        // SAFETY: the image stays mapped and nothing of it has run yet.
-        unsafe { victory_loader::resolution::apply_asked(image.base(), size, dlss, series_s) };
+        // The scene this run asks for. One above 2560x1440 needs the title's
+        // render pools grown (`VICTORY_LARGE_RENDER_POOLS`); if they are not,
+        // it is kept to what the title's own take.
+        let scaling = (!dlss).then(victory_loader::resolution::Scaling::from_env);
+        let mode = victory_gpu::streamline::mode().filter(|_| dlss);
+        let mut large = victory_loader::resolution::output()
+            .is_some_and(victory_loader::ultrawide::large_pools_fit);
         // The memory for this output and for the copies the title keeps of
         // it (three with VICTORY_TITLE_BUFFERS, below).
         if let Some(out) = victory_loader::resolution::output() {
@@ -189,12 +194,13 @@ pub fn run(
             let need = memory::Need {
                 out,
                 ui: victory_loader::ultrawide::plane_size(out),
+                scene: scene(out, series_s, large, scaling, mode),
                 series_s,
                 copies: victory_gpu::limiter::copies(),
             };
             // SAFETY: as above.
             unsafe {
-                memory::grow_pools(image.base(), size, &need);
+                large &= memory::grow_pools(image.base(), size, &need);
                 match memory::size_arena(image.base(), size, &need) {
                     Ok(()) => arena_sized = true,
                     Err(why) => {
@@ -203,17 +209,22 @@ pub fn run(
                 }
             }
         }
+        let scaling = scaling
+            .zip(victory_loader::resolution::output())
+            .map(|(s, out)| s.fitted(out, series_s, large));
+        // SAFETY: the image stays mapped and nothing of it has run yet.
+        unsafe { victory_loader::resolution::apply_asked(image.base(), size, scaling) };
         // An output the title was not laid out for (another shape, or below 4K
         // on Series X; `VICTORY_ULTRAWIDE=0` off): the interface, the cameras
         // and the pause map for it.
         // SAFETY: as above.
         unsafe { victory_loader::ultrawide::apply(image.base(), size, series_s) };
         // DLSS: the title renders through its FidelityFX path at the mode's
-        // scale (all places or none; DLSS off if not). At a wide output the
-        // scale is kept inside the 2560x1440 the title's memory takes.
-        if dlss && let Some(mode) = victory_gpu::streamline::mode() {
+        // scale (all places or none; DLSS off if not), kept to a scene the
+        // title's memory takes.
+        if let Some((mode, out)) = mode.zip(victory_loader::resolution::output()) {
             let (ffx_mode, scale) =
-                victory_loader::ultrawide::dlss_scale(mode.ffx_mode(), mode.scale());
+                victory_loader::ultrawide::dlss_scale(out, mode.ffx_mode(), mode.scale(), large);
             // SAFETY: the image stays mapped and nothing of it has run yet.
             let done = unsafe {
                 victory_loader::resolution::apply_dlss(image.base(), size, ffx_mode, scale)
@@ -221,6 +232,11 @@ pub fn run(
             if let Err(why) = done {
                 victory_gpu::streamline::renderer_refused(&why);
             }
+        }
+        // (Only where the output arena's place was the one known: that build.)
+        #[cfg(feature = "diagnostics")]
+        if arena_sized {
+            pools_used(image.base());
         }
         // SAFETY: the image stays mapped and nothing of it has run yet.
         unsafe { victory_loader::frame_rate::apply_asked(image.base(), size) };
@@ -753,11 +769,11 @@ fn watch(base: usize, size: usize) {
 }
 
 /// `VICTORY_DLSS=1`: Streamline started for Vulkan (`victory_gpu::streamline`),
-/// at a mode the title has room for: DLAA (a full-size scene) only on Series X
-/// at an output of at most 2560x1440. False without the switch or when
-/// DLSS cannot start (said why); the title then renders as before.
+/// at a mode the title has room for: DLAA (a full-size scene) only on Series X,
+/// above 2560x1440 only where its render pools can be grown for it. False
+/// without the switch or when DLSS cannot start (said why); the title then renders as before.
 #[cfg(windows)]
-fn start_dlss() -> bool {
+fn start_dlss(image: &victory_loader::LoadedImage) -> bool {
     use victory_gpu::streamline;
     let mut asked = match streamline::Asked::from_env() {
         Ok(asked) => asked,
@@ -771,10 +787,78 @@ fn start_dlss() -> bool {
     }
     let series_s = victory_hle::console::current() == victory_hle::console::Console::SeriesS;
     let full_size_fits = !series_s
-        && victory_loader::resolution::output()
-            .is_some_and(victory_loader::ultrawide::full_size_fits);
+        && victory_loader::resolution::output().is_some_and(|out| full_size_scene_fits(image, out));
     asked.fit(series_s, full_size_fits);
     streamline::init(&asked)
+}
+
+/// Whether a Series X scene of the output's full size fits: in the title's own
+/// memory, or in render pools that can be grown for it.
+#[cfg(windows)]
+fn full_size_scene_fits(image: &victory_loader::LoadedImage, out: (u32, u32)) -> bool {
+    use victory_loader::{output_memory as memory, ultrawide};
+    let need = memory::Need {
+        out,
+        ui: ultrawide::plane_size(out),
+        scene: out,
+        series_s: false,
+        copies: 2,
+    };
+    ultrawide::full_size_fits(out)
+        || ultrawide::large_pools_fit(out)
+            // SAFETY: the image is mapped.
+            && unsafe { memory::can_grow(image.base(), image.info().size_of_image as usize, &need) }
+}
+
+/// The scene this run asks for at an output of `out`: DLSS's at `mode`, else
+/// `scaling`'s.
+#[cfg(windows)]
+fn scene(
+    out: (u32, u32),
+    series_s: bool,
+    large: bool,
+    scaling: Option<victory_loader::resolution::Scaling>,
+    mode: Option<victory_gpu::streamline::Mode>,
+) -> (u32, u32) {
+    use victory_loader::ultrawide;
+    if let Some(m) = mode {
+        let (_, scale) = ultrawide::dlss_scale(out, m.ffx_mode(), m.scale(), large);
+        return ultrawide::scene_size(out, scale);
+    }
+    scaling
+        .unwrap_or_default()
+        .fitted(out, series_s, large)
+        .scene(out, series_s)
+}
+
+/// Logs how full the title's render target heap and alias pool have been,
+/// each time either has grown by 16 MB (the heap looked at every quarter
+/// second, the pool every five).
+#[cfg(all(windows, feature = "diagnostics"))]
+fn pools_used(base: usize) {
+    use victory_loader::output_memory as memory;
+    std::thread::spawn(move || {
+        let (mut heap, mut alias, mut said) = ((0, 0), (0, 0), (0, 0));
+        for tick in 0..=u32::MAX {
+            // SAFETY: the image stays mapped; the caller checked its build.
+            unsafe {
+                if let Some((size, used)) = memory::heap_use(base) {
+                    heap = (size >> 20, heap.1.max(used >> 20));
+                }
+                if tick % 20 == 0
+                    && let Some((n, table)) = memory::alias_pages(base)
+                {
+                    let used = victory_hle::modules::xmem::pages_touched(table, n);
+                    alias = (n >> 4, alias.1.max(used >> 4));
+                }
+            }
+            if heap.1 >= said.0 + 16 || alias.1 >= said.1 + 16 {
+                said = (heap.1, alias.1);
+                memory::say_used(heap, alias);
+            }
+            std::thread::sleep(std::time::Duration::from_millis(250));
+        }
+    });
 }
 
 /// DLLs the host or our runtime provide are never taken from the title.

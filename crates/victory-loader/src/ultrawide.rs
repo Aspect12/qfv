@@ -24,7 +24,8 @@
 //!   [`ui::loading_art`], [`ui::safe_zone`].
 //! - **Scene size.** The title's memory is laid out for a scene of at most
 //!   2560x1440 (Series X: 2/3 of 3840x2160). [`scene_cap`] keeps every scale
-//!   (the title's own, FidelityFX's, DLSS's) inside it.
+//!   (the title's own, FidelityFX's, DLSS's) inside it, unless a larger one was
+//!   asked for and [`crate::output_memory`] made room ([`large_pools_fit`]).
 //!
 //! Every place is compared with the stock bytes first and a group of places is
 //! written all or not at all; another build of the title is left alone, said
@@ -101,11 +102,6 @@ pub fn parse_size(spec: &str) -> Option<(u32, u32)> {
     taken.then_some((w, h))
 }
 
-/// The output size of this run, if the title has no mode for it.
-pub fn asked() -> Option<(u32, u32)> {
-    crate::resolution::output().filter(|s| !MODES.contains(s))
-}
-
 /// The largest scale of the output the title's memory takes: the scene
 /// (`size * scale`, truncated by the title) stays inside [`SCENE_MAX`], and
 /// is never above the output. 1.0 for a size that already fits (2560x1080),
@@ -120,23 +116,64 @@ pub fn capped(size: (u32, u32), scale: f32) -> f32 {
     scale.min(scene_cap(size))
 }
 
-/// Whether a scene of the output's full size (DLAA) fits the title's memory
-/// at `size`: it does when the output itself is inside [`SCENE_MAX`].
-pub fn full_size_fits((w, h): (u32, u32)) -> bool {
-    w <= SCENE_MAX.0 && h <= SCENE_MAX.1
+/// Whether a scene is larger than the title's own memory takes. 1% over is
+/// not: a scale of 0.67 stands for the stock 2/3.
+pub fn larger_scene((w, h): (u32, u32)) -> bool {
+    w > SCENE_MAX.0 + SCENE_MAX.0 / 100 || h > SCENE_MAX.1 + SCENE_MAX.1 / 100
 }
 
-/// DLSS's FidelityFX quality mode and scene scale for an output the title has
-/// no mode for, if this run has one and the scale is above what its
-/// memory takes: the mode becomes at least Balanced's, so that the scale
+/// The scene the title makes of an output of `size` at `scale` (truncated, as
+/// it does).
+pub fn scene_size((w, h): (u32, u32), scale: f32) -> (u32, u32) {
+    ((w as f32 * scale) as u32, (h as f32 * scale) as u32)
+}
+
+/// Whether a scene of the output's full size (DLAA) fits the title's own
+/// memory at `size`.
+pub fn full_size_fits(size: (u32, u32)) -> bool {
+    !larger_scene(size)
+}
+
+/// Whether the grown pools ([`crate::output_memory`]) take a full-size scene
+/// at `size`: an output of no more pixels than 3840x2160, and
+/// `VICTORY_LARGE_RENDER_POOLS` not `0`.
+pub fn large_pools_fit(size: (u32, u32)) -> bool {
+    at_most_4k(size) && !std::env::var("VICTORY_LARGE_RENDER_POOLS").is_ok_and(|v| says_off(&v))
+}
+
+fn at_most_4k((w, h): (u32, u32)) -> bool {
+    u64::from(w) * u64::from(h) <= u64::from(UI_AUTHORED.0) * u64::from(UI_AUTHORED.1)
+}
+
+/// The scale for an `asked` one at `size`: itself where the title's memory
+/// takes its scene or `large` (the pools are grown, or will be), else
+/// [`scene_cap`].
+pub fn asked_scale(size: (u32, u32), asked: f32, large: bool) -> f32 {
+    if large || !larger_scene(scene_size(size, asked)) {
+        asked
+    } else {
+        capped(size, asked)
+    }
+}
+
+/// DLSS's FidelityFX quality mode and scene scale at an output of `size`. A
+/// full-size scene (DLAA) stays one with `large` ([`asked_scale`]); without,
+/// it is Quality's where it is too large. Any other scale above what the
+/// title's memory takes (wide outputs) is lowered: the mode becomes at least Balanced's, so that the scale
 /// written is the one the title loads (its Quality mode loads the stock 2/3
 /// constant, which is shared with other code and never written). Anything
 /// else comes back as it was.
-pub fn dlss_scale(ffx_mode: u8, scale: f32) -> (u8, f32) {
-    let Some(size) = asked() else {
+pub fn dlss_scale(size: (u32, u32), ffx_mode: u8, scale: f32, large: bool) -> (u8, f32) {
+    let full = scale >= 1.0;
+    if !larger_scene(scene_size(size, scale)) || full && large {
         return (ffx_mode, scale);
+    }
+    let (ffx_mode, scale) = if full {
+        (crate::resolution::FFX_QUALITY, STOCK_SCALE)
+    } else {
+        (ffx_mode, scale)
     };
-    let cap = capped(size, scale);
+    let cap = asked_scale(size, scale, false);
     if cap < scale {
         (ffx_mode.max(2), cap)
     } else {

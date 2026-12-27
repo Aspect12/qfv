@@ -200,8 +200,11 @@ fn rendering(s: &App, l: &Look, layer: &mut Vec<El>, width: f32) -> El {
     let scale_note = if st.dlss {
         "Set by DLSS quality mode below.".to_owned()
     } else if scale_max < *graphics::RENDER_SCALE_PCT.end() {
+        format!("The game runs out of memory above {scale_max}% at this resolution.")
+    } else if st.stock_scale_pct_max() < scale_max {
         format!(
-            "The game runs out of memory above {scale_max}% at this resolution. DLSS has no such limit."
+            "Above {}% at this resolution, the game needs much more video memory. 24 GB or more recommended; a 16 GB card may stutter or show blurry textures.",
+            st.stock_scale_pct_max()
         )
     } else {
         "Default is 67%.".to_owned()
