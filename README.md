@@ -119,7 +119,6 @@ To customize keys, mouse buttons, the scroll wheel, or look sensitivity, copy [`
 | **[Building from Source, CLI & Diagnostics](docs/building-and-cli.md)** | Compiling from source, CLI commands, default paths, input switches, diagnostics builds, and hot-reloading the shader translator. |
 | **[NVIDIA DLSS Setup](docs/dlss.md)** | Enabling DLSS Super Resolution, Ray Reconstruction, Frame Generation, and Streamline SDK notes. |
 | **[Output Sizes & Ultrawide](docs/ultrawide.md)** | `21:9` and `32:9` outputs, Series X below 4K, and Series S above 1080p. |
-| **[Display Switches](docs/switches.md)** | Environment variables for the output size, black bars, and the ultrawide patches. |
 | **[Asset Policy](docs/asset-policy.md)** | Rules for what may and may not be stored in this repository. |
 | **[Credits & Attributions](CREDITS.md)** | The base project, community forks, libraries, and tools used here. |
 

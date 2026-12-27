@@ -24,7 +24,8 @@ Without `VICTORY_OUTPUT` (or a `settings.ini` with a `resolution`) the output is
 the console's own size. The size the title saved in its `settings.xml` is never
 used: it may be from the other console.
 
-The switches are in [switches.md](switches.md).
+The switches are in
+[building-and-cli.md](building-and-cli.md#display-and-output-switches).
 
 ## Render scale without DLSS
 
@@ -70,14 +71,22 @@ rectangle. `VICTORY_FIT_BARS=0` stretches the picture to the window.
 - On outputs wider than 16:9 some title cards and the intro cutscene are
   stretched, as in VI-Ultrawide.
 - On a wide output the loading art is shown whole, with black at its sides.
+- On a wide output the dark strip behind the pause map's tabs is only as wide as
+  a 16:9 screen.
 
 ## Tested
 
-On an RTX 5070 Ti: Series S at 3440x1440 (it starts, and the scene is right; its
-interface plane is not in a frame capture and was not looked at), Series X at
-3440x1440 (scene, HUD, pause menu, loading art) and Series X at 2560x1440 (the
-same and the pause map). Not run on the card: 32:9, outputs above 4K, and black
-bars on a monitor of another shape.
+On an RTX 5070 Ti with a 2560x1440 monitor:
+
+| Console and output | Looked at |
+|---|---|
+| Series S, 3440x1440 | scene, HUD, pause menu, pause map, black bars |
+| Series X, 3440x1440 | scene, HUD, pause menu, a submenu, loading art |
+| Series X, 2560x1440 | scene, HUD, pause menu, pause map |
+| Series X, 3840x2160 | the same, for comparison |
+
+Not run on the card: 32:9, outputs above 4K, and three copies
+(`VICTORY_TITLE_FRAMES`) with the new arena.
 
 ## Sources
 
