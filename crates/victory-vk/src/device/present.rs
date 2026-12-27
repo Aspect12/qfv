@@ -1838,9 +1838,9 @@ mod tests {
                     )
                     .unwrap();
                     assert_eq!(sc.render_done.len(), sc.images.len());
-                    assert!(!sc.has_spare());
+                    assert!(sc.spare.is_empty());
                 }
-                early += u32::from(sc.has_spare());
+                early += u32::from(!sc.spare.is_empty());
                 let (index, acquired) = match sc.take_spare() {
                     Some(got) => got,
                     None => sc.acquire(dev).unwrap(),
