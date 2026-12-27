@@ -3338,13 +3338,15 @@ pub fn prepare_upload_ring_planned(
         }
         decide(&fused, &mut skip);
         // W43: timed apart ([`PREP_QUERY`]); the hashes above stay detile.
-        let readable = !any_cpu || {
+        let from = if any_cpu {
             lap.lap(PREP_DETILE);
-            let ok = commit::class_a_committed(src.address, size, &read_whole);
+            let from = commit::class_a_source(src.address, size, &read_whole, wc.is_none());
             lap.lap(PREP_QUERY);
-            ok
+            from
+        } else {
+            commit::Source::Title
         };
-        if !readable {
+        if matches!(from, commit::Source::None) {
             // Main 12-12 (runs 2182 and a launcher run: the detile read past
             // a small class A block at 0x100000000 into reserved or unmapped
             // memory): a texture whose bytes are not all committed is not
@@ -3362,6 +3364,8 @@ pub fn prepare_upload_ring_planned(
             // nothing is recorded (below).
             skip.iter_mut().for_each(|s| *s = true);
             Ok(())
+        } else if let commit::Source::Copy(c) = &from {
+            detile_all(&shape, c.bytes(), &jobs, &staged, &skip)
         } else if any_cpu {
             // Wave 40-5: what is detiled is copied into the scratch first
             // (once): whole subresources, or a rectangle's blocks.
