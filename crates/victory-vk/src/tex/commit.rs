@@ -18,6 +18,16 @@
 //! 3. **OS**: else Windows is asked, as before (memory committed some way
 //!    the table never saw, or run 2182's texture past its block).
 //!
+//! What gets to 3 is the title's own `HeapAlloc` memory, every time: its heap
+//! gives pages back without a call that the runtime sees, so no answer may be
+//! kept (`qc[hits=0 admitted=0 refused_untracked=2885]` in 10 s of run 2944,
+//! 0.16 ms each, nearly all of it `VirtualQuery`'s walk past the texture to the
+//! end of the heap's region). The question is now put for the texture's own
+//! pages ([`resident`], `VICTORY_VK_COMMIT_RESIDENT`, on; `=0` off): a page in
+//! the working set is committed. Nothing is remembered; a texture with a page
+//! that is not there (paged out, never touched, no access) is asked of
+//! `VirtualQuery` as before.
+//!
 //! Off, every check asks Windows.
 
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -37,11 +47,97 @@ pub(crate) enum Way {
     Os,
 }
 
+/// Pages of the largest texture that [`resident`] is asked about. It takes some
+/// 50 ns a page (under wine), a walk 90 to 160 us in the game, and the textures
+/// asked about there are of 12 KB as a rule.
+#[cfg(windows)]
+const RESIDENT_MOST: u64 = 512;
+
+/// `[textures all resident, ns, others, ns of their VirtualQuery]` since the
+/// last [`take_ways`].
+static ASKED: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+
+fn resident_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        std::env::var("VICTORY_VK_COMMIT_RESIDENT")
+            .map_or(true, |v| !matches!(v.trim(), "0" | "off"))
+    })
+}
+
+/// Whether every page of `[address, address + len)` is in the process's working
+/// set now, so committed; and whether all are private and readable. `None`: one
+/// is not, or it was not asked (`QueryWorkingSetEx` looks up each page by itself
+/// and stops at none).
+#[cfg(windows)]
+fn resident(address: u64, len: u64) -> Option<bool> {
+    use std::ffi::c_void;
+    /// `PSAPI_WORKING_SET_EX_INFORMATION`.
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct Page {
+        at: u64,
+        /// Bit 0: valid. Bits 4 to 14: its protection. Bit 15: shareable.
+        is: u64,
+    }
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn K32QueryWorkingSetEx(process: *mut c_void, pages: *mut c_void, bytes: u32) -> i32;
+    }
+    const AT_ONCE: usize = 256;
+    let (start, end) = victory_mem::committed::pages_of(address, len)?;
+    if (end - start) / victory_mem::committed::OS_PAGE > RESIDENT_MOST {
+        return None;
+    }
+    let mut plain = true;
+    let mut pages = [Page { at: 0, is: 0 }; AT_ONCE];
+    let mut at = start;
+    while at < end {
+        let mut n = 0;
+        while n < AT_ONCE && at < end {
+            pages[n] = Page { at, is: 0 };
+            at += victory_mem::committed::OS_PAGE;
+            n += 1;
+        }
+        // SAFETY: `-1` is the process's own pseudo handle; the call writes the
+        // `n` entries, whose addresses it looks up and never follows.
+        let ok = unsafe {
+            K32QueryWorkingSetEx(
+                -1isize as *mut c_void,
+                pages.as_mut_ptr().cast(),
+                (n * size_of::<Page>()) as u32,
+            )
+        };
+        if ok == 0 || pages[..n].iter().any(|p| p.is & 1 == 0) {
+            return None;
+        }
+        plain &= pages[..n].iter().all(|p| {
+            let protect = (p.is >> 4 & 0x7ff) as u32;
+            p.is >> 15 & 1 == 0 && victory_mem::committed::readable_protect(protect)
+        });
+    }
+    Some(plain)
+}
+
+#[cfg(not(windows))]
+fn resident(_address: u64, _len: u64) -> Option<bool> {
+    None
+}
+
 /// Checks answered `[read whole, table, OS]` since the last [`take_ways`].
 static WAYS: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
 
-/// `[read whole, table, OS]` answers since the last call.
+/// `[read whole, table, OS]` answers since the last call. Says how those of the
+/// OS were had.
 pub(crate) fn take_ways() -> [u64; 3] {
+    let [n, ns, others, others_ns] = ASKED.each_ref().map(|a| a.swap(0, Ordering::Relaxed));
+    if n + others != 0 {
+        tracing::info!(
+            "vk commit checks of untracked memory: resident={n} ({:.2} ms) queried={others} ({:.2} ms)",
+            ns as f64 / 1e6,
+            others_ns as f64 / 1e6
+        );
+    }
     std::array::from_fn(|i| WAYS[i].swap(0, Ordering::Relaxed))
 }
 
@@ -92,7 +188,16 @@ pub(crate) fn os_committed_cached(address: u64, len: u64) -> bool {
     let mut region_size = 0;
     let mut priv_read = false;
     let (ok, why) = victory_mem::committed::verify_with(address, len, |a, l| {
-        let (ok, private, b, rsz) = os_query(a, l);
+        let t = std::time::Instant::now();
+        let there = if resident_on() { resident(a, l) } else { None };
+        let (ok, private, b, rsz) = match there {
+            // (Its region is not looked up: the page stands for it.)
+            Some(plain) => (true, plain, a & !0xffff, 0),
+            None => os_query(a, l),
+        };
+        let i = if there.is_some() { 0 } else { 2 };
+        ASKED[i].fetch_add(1, Ordering::Relaxed);
+        ASKED[i + 1].fetch_add(t.elapsed().as_nanos() as u64, Ordering::Relaxed);
         base = b;
         region_size = rsz;
         priv_read = private;
@@ -346,6 +451,75 @@ mod tests {
             at,
             v.len() as u64
         ));
+    }
+
+    /// The working set's answer is `VirtualQuery`'s, page by page, whatever
+    /// becomes of the memory; and one that is not there is not said to be.
+    #[cfg(windows)]
+    #[test]
+    fn the_working_set_never_calls_a_page_committed_that_is_not() {
+        #[link(name = "kernel32")]
+        unsafe extern "system" {
+            fn VirtualAlloc(at: *mut u8, len: usize, kind: u32, protect: u32) -> *mut u8;
+            fn VirtualFree(at: *mut u8, len: usize, kind: u32) -> i32;
+        }
+        const COMMIT: u32 = 0x1000;
+        const RESERVE: u32 = 0x2000;
+        const DECOMMIT: u32 = 0x4000;
+        const RELEASE: u32 = 0x8000;
+        const PAGES: u64 = 400;
+        let len = PAGES * 0x1000;
+        // SAFETY: a reservation of our own, used only while it is there.
+        unsafe {
+            let at = VirtualAlloc(std::ptr::null_mut(), len as usize, RESERVE, 4);
+            assert!(!at.is_null());
+            let base = at as u64;
+            assert_eq!(resident(base, len), None, "reserved");
+            assert!(!os_committed_cached(base, len));
+            assert!(!VirtualAlloc(at, len as usize, COMMIT, 4).is_null());
+            at.write_bytes(1, len as usize);
+            assert_eq!(resident(base, len), Some(true));
+            assert_eq!(resident(base + 5, len - 9), Some(true));
+            // Its yes is not kept: the page's going is no call of the runtime's.
+            assert!(os_committed_cached(base, len));
+            for page in [0, 260, PAGES - 1] {
+                let gone = (base + page * 0x1000) as *mut u8;
+                assert_ne!(VirtualFree(gone, 0x1000, DECOMMIT), 0);
+                assert_eq!(resident(base, len), None, "page {page}");
+                assert!(!os_committed_cached(base, len), "page {page}");
+                assert!(!VirtualAlloc(gone, 0x1000, COMMIT, 4).is_null());
+                assert!(os_committed_cached(base, len), "never touched");
+                gone.write_bytes(1, 0x1000);
+            }
+            assert_eq!(resident(base, len), Some(true));
+            assert_eq!(resident(base, len + 0x1000), None, "past its end");
+            assert_eq!(resident(base, (RESIDENT_MOST + 1) << 12), None);
+            assert_ne!(VirtualFree(at, 0, RELEASE), 0);
+            assert_eq!(resident(base, len), None, "released");
+        }
+    }
+
+    /// What a check takes in a large heap region, by the texture's size. Prints.
+    /// (wine's numbers: it reads `/proc/self/pagemap`.)
+    #[cfg(windows)]
+    #[test]
+    fn serial_bench_commit_checks() {
+        let v = vec![1u8; 256 << 20];
+        let at = (v.as_ptr() as u64).next_multiple_of(0x1000);
+        for kb in [16u64, 64, 256, 1024, 2048] {
+            let time = |f: &dyn Fn(u64)| {
+                let t = std::time::Instant::now();
+                for i in 0..200 {
+                    f(at + i * 0x1_0000);
+                }
+                t.elapsed().as_nanos() as f64 / 200e3
+            };
+            eprintln!(
+                "{kb} KiB: query {:.1} us, resident {:.1} us",
+                time(&|a| assert!(os_query(a, kb << 10).0)),
+                time(&|a| assert!(resident(a, kb << 10).is_some())),
+            );
+        }
     }
 
     /// A buffer of our own, unknown to the table, is answered by the OS.
