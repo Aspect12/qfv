@@ -94,6 +94,13 @@ Output sizes, black bars and the ultrawide patches are explained in [ultrawide.m
 | `VICTORY_PAD_BUTTONS=<map>` | Override button layout for generic HID controllers (inspect with `victory pads`) |
 | `VICTORY_MNK=0` | Disable mouse-and-keyboard controller emulation |
 | `VICTORY_MNK_BINDINGS=<path>` | Load a custom `bindings.ini` file |
+| `VICTORY_PROMPTS=auto\|xbox\|playstation` | The button prompts the game shows. `auto` (the default) shows PlayStation ones if a DualShock 3, DualShock 4 or DualSense is connected when the game loads them, a few seconds after the start, and Xbox ones otherwise. They do not change during play. No game file is changed |
+
+## Picture environment switches
+
+| Variable | Effect |
+|----------|--------|
+| `VICTORY_PHOTO_BACK=0` | Do not copy the phone camera's picture back into the game's memory: its photos are then black. A list of `<width>x<height>f<DXGI format>` names other render targets to copy back (`1` or unset: `960x536f28`) |
 
 ## Diagnostics & debugging
 

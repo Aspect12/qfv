@@ -35,6 +35,10 @@ All of these are on by default except `VICTORY_HOOK_STREAM_LATE`, and `=0` turns
 - Added `2560x1080`, `3440x1440`, `3840x1600`, `5120x1440` and "Match monitor" to the output resolutions.
 - **The Ultra preset no longer crashes without DLSS:** it renders at 67% of 4K, so that it fits a 16 GB card. The render scale goes up to 100% and DLAA works up to 4K, with a note where they need more video memory. Settings saved by an older launcher at such a scale, or with DLAA above 1440p, go back to 67% and Quality, which is what they ran at.
 
+### Phone camera and button prompts
+- **Phone photos are no longer black (`VICTORY_PHOTO_BACK`, on by default; `=0` turns it off):** the camera's picture is copied back into the game's memory, where the game reads it to save the photo and its thumbnail. By [@Aspect12](https://github.com/Aspect12) ([#15](https://github.com/lewisdoesstuff/QFV/pull/15)), with the render target found by NitricAcidDev.
+- **PlayStation button prompts (`VICTORY_PROMPTS=auto|xbox|playstation`):** the game shows cross, circle, square, triangle, L1, L2, R1, R2 and the touchpad when a PlayStation controller is connected at the start (`auto`, the default). The launcher has the choice under *Controls* → *Control glyph override*. No game file is changed. By [@Aspect12](https://github.com/Aspect12) ([#17](https://github.com/lewisdoesstuff/QFV/pull/17)), from work by abilliontokens and anoyarou, with symbols by Kenney (CC0).
+
 ### Weather, rain and seasons
 
 Four faults of the game's own weather, mended and on by default (`=0` turns one off):
