@@ -2,6 +2,10 @@
 
 All notable changes to QFV are documented in this file.
 
+## Unreleased
+
+- **Fixed the startup crash and 1–5 fps on some RTX 50-series + Intel systems (`VICTORY_VK_CLASS_C_GPU_DETILE`, on by default; `=0` turns it off):** Tiled textures in the title's card memory (Class C) were read back over PCIe by the CPU before every upload. Where such reads run at 30–100 MB/s, one texture walk could hold the submit thread for up to 29 s, and the title's watchdog then ended the process at `+0x2215c35`. A compute shader now untiles them on the card, straight from that memory, including small mips and rows that are not whole words. The `vk h31 tex_hook` log line shows how Class C textures went (`class_c=`). Found and fixed by [@Magn-coder](https://github.com/Magn-coder) ([#7](https://github.com/lewisdoesstuff/QFV/issues/7), also reported in [#6](https://github.com/lewisdoesstuff/QFV/issues/6)).
+
 ## v0.4.1 — 2026-12-26
 
 Major frame-pacing, VRAM, shader-cache, DLSS Ray Reconstruction, AMD driver compatibility, and launcher polish release.

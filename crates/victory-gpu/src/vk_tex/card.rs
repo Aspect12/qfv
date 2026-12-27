@@ -571,7 +571,8 @@ impl TexCard for BackendTexCard {
         hash: Option<tex::HashPlan<'_>>,
     ) -> Result<tex::PreparedUpload, String> {
         let b = self.backend;
-        // Class B on the card (`VICTORY_VK_CLASS_B_GPU_DETILE`): the
+        // Class B and C on the card (`VICTORY_VK_CLASS_B_GPU_DETILE`,
+        // `VICTORY_VK_CLASS_C_GPU_DETILE`): the
         // dispatches go into the `emit_uploads` command buffer, on this device.
         let gpu = tex::gpu_detile_ready(&b.dev.device);
         tex::prepare_upload_ring_planned(&b.staging, &b.engine, gpu, t, subresources, hash)

@@ -106,6 +106,7 @@ Common switches:
 | `VICTORY_SHADER_RAY_GUARD=0` | Give ray queries rays that Vulkan has no meaning for (not a number, or between two ends the wrong way round) as they are; without it they miss |
 | `VICTORY_WAVE_IDLE_LOOPS=0` | Let a console wave without a live lane into loops that only scalars end, where a wave64 program is run as two host waves |
 | `VICTORY_VK_DRIVER_CACHE_RESET=0` | Keep an NVIDIA pipeline cache of 3.8 GB or more at startup (removed by default: past 4 GiB the driver finds no new pipeline in it) |
+| `VICTORY_VK_CLASS_C_GPU_DETILE=0` | Read tiled textures in the title's card memory (class C) back over PCIe and untile them on the CPU, as up to v0.4.1, not in a compute shader on the card. Much slower where CPU reads of card memory are slow (30–100 MB/s on some systems) |
 | `VICTORY_VK_LOD_FADE=0` | Draw objects whole while the title fades them between levels of detail |
 | `VICTORY_VK_WEAK_UNION=0` | Back a page that several textures share in the sparse pool too |
 | `VICTORY_VK_SPARSE_IDLE_PCT=<percent>` | From this fill of the card's budget (80), pages idle for 600 frames (`VICTORY_VK_RECLAIM_EARLY_FRAMES`) leave the sparse pool before it grows; `0`: only from 90 % |
