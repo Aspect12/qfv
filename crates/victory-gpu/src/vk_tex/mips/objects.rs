@@ -207,7 +207,7 @@ impl Textures {
         table
             .slots
             .insert(key, super::super::Slot::Ready(t.clone()));
-        table.by_id.insert(t.texture_id(), Arc::downgrade(t));
+        self.ids.insert(t.texture_id(), Arc::downgrade(t));
         drop(table);
         self.fast_shard(&key)
             .write()
@@ -226,7 +226,7 @@ impl Textures {
         match slot {
             Some(super::super::Slot::Ready(a)) => {
                 let id = a.texture_id();
-                table.by_id.remove(&id);
+                self.ids.remove(&id);
                 table.pending.remove(&id);
                 table.held.remove(&id);
                 Some(a)

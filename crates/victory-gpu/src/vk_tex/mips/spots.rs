@@ -64,12 +64,19 @@ static SPOT_TIME: [[AtomicU64; 3]; SPOTS] = [const { [const { AtomicU64::new(0) 
 pub(crate) struct Timed(
     pub(super) Spot,
     pub(super) Instant,
-    #[allow(dead_code)] pub(super) victory_mem::ceiling::Ceiling,
+    #[allow(dead_code)] pub(super) Option<victory_mem::ceiling::Ceiling>,
 );
 
 pub(crate) fn timed(spot: Spot) -> Timed {
     let up = victory_mem::ceiling::raise();
-    Timed(spot, Instant::now(), up)
+    Timed(spot, Instant::now(), Some(up))
+}
+
+/// [`timed`] with the thread left as it is: for a call that takes no lock (to
+/// raise a thread and put it back is four system calls). What it calls that
+/// does take one raises the thread itself.
+pub(crate) fn timed_as_is(spot: Spot) -> Timed {
+    Timed(spot, Instant::now(), None)
 }
 
 impl Drop for Timed {

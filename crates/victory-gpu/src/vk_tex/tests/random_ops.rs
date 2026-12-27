@@ -47,7 +47,7 @@ fn assert_lookups_agree(t: &Textures, keys: impl Iterator<Item = TexKey>) {
     }
     // No id is found that no key has, and no key was left out above.
     let table = t.table.lock().unwrap();
-    assert_eq!(table.by_id.iter().count(), live, "ids");
+    assert_eq!(t.ids.entries().len(), live, "ids");
     assert_eq!(table.slots.len(), live, "slots");
     drop(table);
     assert_eq!(t.live_snapshot().len(), live, "the mirror");

@@ -31,12 +31,22 @@
 //! `vkCmdBindDescriptorBuffersEXT`. Every command buffer then meets a header
 //! change at its own bind and invalidates the card's cache when it runs.
 //!
+//! Six recording threads meet at that lock, a microsecond or two at a time.
+//! None of its work can go: a change of the header pool is one state of the
+//! device, which the next command buffer to validate takes, whichever it is.
+//! So neither a lock a thread, nor a bind that leaves its change out because
+//! another was made just before, would leave each command buffer its own. What
+//! goes is the sleep: a thread that finds the lock held looks again for some
+//! microseconds ([`BindLock`]) before it asks the system to wake it, which
+//! took longer than the lock is held.
+//!
 //! On by default on NVIDIA. `VICTORY_VK_TIC_FLUSH=0` turns it off, `=1`
 //! turns it on for any vendor.
 
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard, OnceLock, RwLock};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, RwLock, TryLockError};
+use std::time::{Duration, Instant};
 
 use ash::vk;
 
@@ -60,9 +70,83 @@ fn flushers() -> &'static RwLock<HashMap<vk::DeviceAddress, Arc<Flusher>>> {
     F.get_or_init(|| RwLock::new(HashMap::new()))
 }
 
-/// Held across a dummy view and the bind after it, so no other recording's
-/// bind takes the header change in between.
-static BIND_LOCK: Mutex<()> = Mutex::new(());
+/// The lock held across a dummy view and the bind after it, so no other
+/// recording's bind takes the header change in between, with the flushers a
+/// bind looks its own up in (one lock a bind, not two and a count).
+///
+/// `VICTORY_VK_TIC_SPIN=0`: a waiting thread sleeps at once, as before.
+#[repr(align(64))]
+struct BindLock {
+    /// The lock is held: what a waiting thread reads, so that it asks for the
+    /// lock's own word only when it may get it. A hint: the mutex alone decides.
+    held: AtomicBool,
+    /// Flushers here now: with none a bind takes no lock.
+    count: AtomicUsize,
+    flushers: Mutex<Vec<(vk::DeviceAddress, Arc<Flusher>)>>,
+}
+
+static BIND_LOCK: BindLock = BindLock {
+    held: AtomicBool::new(false),
+    count: AtomicUsize::new(0),
+    flushers: Mutex::new(Vec::new()),
+};
+
+/// How long a waiting thread looks before it sleeps: the lock is held for a
+/// microsecond or two, so this is a full queue of recording threads. Longer
+/// means that the holder lost its processor.
+const SPIN: Duration = Duration::from_micros(20);
+
+/// [`BindLock`], held ([`bind_guard`]).
+pub struct BindGuard {
+    flushers: MutexGuard<'static, Vec<(vk::DeviceAddress, Arc<Flusher>)>>,
+}
+
+impl Drop for BindGuard {
+    fn drop(&mut self) {
+        // Before the lock goes (the field drops after this).
+        BIND_LOCK.held.store(false, Ordering::Relaxed);
+    }
+}
+
+impl BindLock {
+    fn lock(&'static self) -> BindGuard {
+        let flushers = match self.flushers.try_lock() {
+            Ok(g) => g,
+            Err(TryLockError::Poisoned(e)) => e.into_inner(),
+            Err(TryLockError::WouldBlock) => self.wait(),
+        };
+        self.held.store(true, Ordering::Relaxed);
+        BindGuard { flushers }
+    }
+
+    #[cold]
+    fn wait(&'static self) -> MutexGuard<'static, Vec<(vk::DeviceAddress, Arc<Flusher>)>> {
+        static SPINS: OnceLock<bool> = OnceLock::new();
+        if *SPINS
+            .get_or_init(|| std::env::var("VICTORY_VK_TIC_SPIN").map_or(true, |v| v.trim() != "0"))
+        {
+            let from = Instant::now();
+            while from.elapsed() < SPIN {
+                for _ in 0..16 {
+                    if !self.held.load(Ordering::Relaxed) {
+                        break;
+                    }
+                    std::hint::spin_loop();
+                }
+                if self.held.load(Ordering::Relaxed) {
+                    continue;
+                }
+                match self.flushers.try_lock() {
+                    Ok(g) => return g,
+                    Err(TryLockError::Poisoned(e)) => return e.into_inner(),
+                    Err(TryLockError::WouldBlock) => std::hint::spin_loop(),
+                }
+            }
+        }
+        self.flushers.lock().unwrap_or_else(|e| e.into_inner())
+    }
+}
+
 static FLUSHES: AtomicU64 = AtomicU64::new(0);
 
 const NVIDIA: u32 = 0x10de;
@@ -84,10 +168,13 @@ pub fn register(dev: &Device, heap: vk::DeviceAddress) {
     }
     match make(dev) {
         Ok(f) => {
+            let f = Arc::new(f);
             flushers()
                 .write()
                 .unwrap_or_else(|e| e.into_inner())
-                .insert(heap, Arc::new(f));
+                .insert(heap, f.clone());
+            BIND_LOCK.lock().flushers.push((heap, f));
+            BIND_LOCK.count.fetch_add(1, Ordering::Release);
         }
         Err(e) => tracing::warn!(error = %e, "vk: texture-header flush not made"),
     }
@@ -96,6 +183,15 @@ pub fn register(dev: &Device, heap: vk::DeviceAddress) {
 /// Destroys the flusher of the heap at `heap` (no work in flight uses it).
 /// Called by [`super::Heap::destroy`].
 pub fn unregister(heap: vk::DeviceAddress) {
+    let bound = {
+        let mut g = BIND_LOCK.lock();
+        let at = g.flushers.iter().rposition(|(a, _)| *a == heap);
+        at.map(|i| g.flushers.swap_remove(i))
+    };
+    if bound.is_some() {
+        BIND_LOCK.count.fetch_sub(1, Ordering::Release);
+    }
+    drop(bound);
     let f = flushers()
         .write()
         .unwrap_or_else(|e| e.into_inner())
@@ -353,13 +449,13 @@ pub fn record_carrier(
 /// Before a `vkCmdBindDescriptorBuffersEXT` of the heap at `heap`: makes and
 /// destroys a view of the flusher's image (a header-pool change) and returns
 /// the lock to hold across the bind. `None` when the heap has no flusher.
-pub fn bind_guard(heap: vk::DeviceAddress) -> Option<MutexGuard<'static, ()>> {
-    let f = flushers()
-        .read()
-        .unwrap_or_else(|e| e.into_inner())
-        .get(&heap)
-        .cloned()?;
-    let g = BIND_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+pub fn bind_guard(heap: vk::DeviceAddress) -> Option<BindGuard> {
+    // (A heap's flusher is registered before anything can bind the heap.)
+    if BIND_LOCK.count.load(Ordering::Acquire) == 0 {
+        return None;
+    }
+    let g = BIND_LOCK.lock();
+    let f = &g.flushers.iter().rfind(|(a, _)| *a == heap)?.1;
     let ci = vk::ImageViewCreateInfo::default()
         .image(f.image)
         .view_type(vk::ImageViewType::TYPE_2D)
@@ -398,5 +494,109 @@ mod tests {
         };
         k.validate_spirv_module(&NOOP_SPIRV).unwrap();
         k.vvl_check().unwrap();
+    }
+
+    /// `vk_gpu_bind_guard_contention -- --ignored --nocapture`: what a heap
+    /// bind costs a recording thread, one alone and six at once, each with its
+    /// own command buffers and some 20 us of other work between two binds.
+    #[test]
+    #[ignore]
+    fn vk_gpu_bind_guard_contention() {
+        use std::time::{Duration, Instant};
+        let Some(k) = crate::testkit::Kit::for_test() else {
+            return;
+        };
+        let dev = &k.dev;
+        let Some(dbuf) = dev.dbuf.as_ref() else {
+            eprintln!("skipped: no VK_EXT_descriptor_buffer");
+            return;
+        };
+        let dir = std::env::temp_dir().join(format!("vk-tic-bench-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let heap = crate::desc::Heap::new(dev, 1024).unwrap();
+        let samplers = crate::desc::SamplerHeap::new(dev, 16, &dir).unwrap();
+        let layouts = crate::shader::pipeline::Layouts::new(
+            dev,
+            heap.set_layout,
+            samplers.set_layout,
+            heap.root_views.set_layout,
+        );
+        let layout = layouts.for_push_bytes(&dev.device, 0).unwrap();
+        let addrs = heap.addrs(&samplers);
+        const BINDS: usize = 6000;
+        let run = |threads: usize, gap: Duration| {
+            let start = std::sync::Barrier::new(threads);
+            let all: Vec<Vec<u32>> = std::thread::scope(|s| {
+                let hs: Vec<_> = (0..threads)
+                    .map(|_| {
+                        s.spawn(|| {
+                            let d = &dev.device;
+                            // SAFETY (all of this thread's calls): our own pool
+                            // and command buffer, never submitted.
+                            let (pool, cb) = unsafe {
+                                let ci = vk::CommandPoolCreateInfo::default()
+                                    .queue_family_index(dev.family);
+                                let pool = d.create_command_pool(&ci, None).unwrap();
+                                let ai = vk::CommandBufferAllocateInfo::default()
+                                    .command_pool(pool)
+                                    .command_buffer_count(1);
+                                (pool, d.allocate_command_buffers(&ai).unwrap()[0])
+                            };
+                            let mut took = Vec::with_capacity(BINDS);
+                            start.wait();
+                            for i in 0..BINDS {
+                                if i % 16 == 0 {
+                                    // SAFETY: as above.
+                                    unsafe {
+                                        if i != 0 {
+                                            d.end_command_buffer(cb).unwrap();
+                                        }
+                                        let f = vk::CommandPoolResetFlags::empty();
+                                        d.reset_command_pool(pool, f).unwrap();
+                                        let bi = vk::CommandBufferBeginInfo::default();
+                                        d.begin_command_buffer(cb, &bi).unwrap();
+                                    }
+                                }
+                                let t = Instant::now();
+                                addrs.bind(dbuf, cb, layout, vk::PipelineBindPoint::COMPUTE);
+                                took.push(t.elapsed().as_nanos() as u32);
+                                let t = Instant::now();
+                                while t.elapsed() < gap {
+                                    std::hint::spin_loop();
+                                }
+                            }
+                            // SAFETY: as above.
+                            unsafe {
+                                d.end_command_buffer(cb).unwrap();
+                                d.destroy_command_pool(pool, None);
+                            }
+                            took
+                        })
+                    })
+                    .collect();
+                hs.into_iter().map(|h| h.join().unwrap()).collect()
+            });
+            let mut all: Vec<u32> = all.into_iter().flatten().collect();
+            all.sort_unstable();
+            let mean = all.iter().map(|&n| f64::from(n)).sum::<f64>() / all.len() as f64;
+            let p = |q: f64| f64::from(all[((all.len() - 1) as f64 * q) as usize]) / 1e3;
+            eprintln!(
+                "bind, {threads} threads, gap {gap:?}: mean {:.2} us, p50 {:.2}, p90 {:.2}, p99 {:.2}, p99.9 {:.2}",
+                mean / 1e3,
+                p(0.5),
+                p(0.9),
+                p(0.99),
+                p(0.999)
+            );
+        };
+        for _ in 0..3 {
+            run(1, Duration::from_micros(20));
+            run(6, Duration::from_micros(20));
+            run(6, Duration::from_micros(100));
+        }
+        layouts.destroy(dev);
+        heap.destroy(dev);
+        samplers.destroy(dev);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

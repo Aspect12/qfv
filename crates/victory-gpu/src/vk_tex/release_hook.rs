@@ -94,7 +94,7 @@ impl Textures {
             if !table.held.is_empty() && table.held_frame != hold_frame {
                 let held = std::mem::take(&mut table.held);
                 for (id, subs) in held {
-                    if table.by_id.contains_key(&id) {
+                    if self.ids.contains_key(&id) {
                         table.pending.entry(id).or_default().extend(subs);
                     }
                 }
@@ -181,7 +181,7 @@ impl Textures {
                             break;
                         };
                         let ranges = fresh.remove(&id);
-                        let weak = table.by_id.get(&id).cloned();
+                        let weak = self.ids.get(&id);
                         took.push((
                             Work {
                                 id,
@@ -199,7 +199,7 @@ impl Textures {
                         let Some(ranges) = fresh.remove(&id) else {
                             continue; // merged into a pending one above
                         };
-                        let weak = table.by_id.get(&id).cloned();
+                        let weak = self.ids.get(&id);
                         took.push((
                             Work {
                                 id,
@@ -472,7 +472,7 @@ impl Textures {
             for (id, subs) in back {
                 // Retried at the next release, unless it is released by then
                 // (the entry goes with the texture).
-                if table.by_id.contains_key(&id) {
+                if self.ids.contains_key(&id) {
                     table.pending.entry(id).or_default().extend(subs);
                 } else {
                     missed.push(id);
@@ -483,7 +483,7 @@ impl Textures {
                 // was moved into `pending` at its start).
                 table.held_frame = hold_frame;
                 for (id, subs) in held {
-                    if table.by_id.contains_key(&id) {
+                    if self.ids.contains_key(&id) {
                         table.held.entry(id).or_default().extend(subs);
                     } else {
                         missed.push(id);

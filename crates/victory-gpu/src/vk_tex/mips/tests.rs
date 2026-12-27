@@ -1436,7 +1436,7 @@ fn a_handles_texture_is_in_every_lookup_or_in_none() {
             }
         }
         let table = super::super::lock(&t.table);
-        let (slots, ids) = (table.slots.len(), table.by_id.iter().count());
+        let (slots, ids) = (table.slots.len(), t.ids.entries().len());
         let n = model.len();
         assert_eq!((slots, ids, table.pending.len()), (n, n, n), "step {step}");
     }

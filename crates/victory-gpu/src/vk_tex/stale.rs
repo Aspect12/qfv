@@ -332,7 +332,7 @@ impl Textures {
             // in `pending` would outlive it); unlinked, the relink comes
             // here again. Live with nothing queued, it would keep its old
             // image.
-            if !table.by_id.contains_key(&tid) {
+            if !self.ids.contains_key(&tid) {
                 return;
             }
             if n > 0 {

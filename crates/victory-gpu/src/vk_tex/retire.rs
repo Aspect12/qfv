@@ -395,7 +395,7 @@ impl Textures {
                 return false;
             }
             table.slots.insert(key, Slot::Ready(a.clone()));
-            table.by_id.insert(id, Arc::downgrade(a));
+            self.ids.insert(id, Arc::downgrade(a));
             table.limbo.remove(&id);
             if let Some(b) = backlog {
                 table.pending.entry(id).or_default().extend(b);
@@ -442,7 +442,7 @@ impl Textures {
                 }
                 let id = a.texture_id();
                 table.slots.remove(&key);
-                table.by_id.remove(&id);
+                self.ids.remove(&id);
                 table.limbo.insert(id, Arc::downgrade(a));
                 let mut backlog = table.pending.remove(&id);
                 // vk-tex-sup-reup-opt: what the frame coalescing holds is
