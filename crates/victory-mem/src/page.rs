@@ -731,6 +731,10 @@ const WALK_PIECE: usize = 512;
 /// Between two pieces (a scan of 3 GB is some 90).
 const WALK_PAUSE: std::time::Duration = std::time::Duration::from_micros(200);
 
+/// Pages mapped or unmapped in one hold of the table's lock
+/// ([`PageTable::map_many`]): some ten microseconds.
+pub(crate) const MAP_PIECE: usize = 32;
+
 #[derive(Default)]
 struct Inner {
     /// The frame of the latest take (stamps `set_backing`).
@@ -1192,14 +1196,36 @@ impl PageTable {
     /// addresses have no page table entries). Panics on
     /// `SectionId(u32::MAX)` (it has no encoding).
     pub fn map(&self, va: u64, phys: PhysPage) -> Option<PhysPage> {
+        debug_assert!(va % PAGE == 0, "map at an unaligned address {va:#x}");
+        let i = self.index(va)?;
+        self.map_held(&mut self.lock(), i, phys)
+    }
+
+    /// [`map`](PageTable::map) of each `(va, phys)` in turn, [`MAP_PIECE`] of
+    /// them a hold of the table's lock. Returns, for each, whether `va` is
+    /// inside the window.
+    pub fn map_many(&self, maps: &[(u64, PhysPage)]) -> Vec<bool> {
+        let mut taken = Vec::with_capacity(maps.len());
+        for piece in maps.chunks(MAP_PIECE) {
+            let mut inner = self.lock();
+            for &(va, phys) in piece {
+                let i = self.index(va);
+                if let Some(i) = i {
+                    self.map_held(&mut inner, i, phys);
+                }
+                taken.push(i.is_some());
+            }
+        }
+        taken
+    }
+
+    /// [`map`](PageTable::map) at the window's page `i`, with the lock held.
+    fn map_held(&self, inner: &mut Inner, i: usize, phys: PhysPage) -> Option<PhysPage> {
         assert!(
             phys.section.0 != u32::MAX,
             "SectionId(u32::MAX) cannot be mapped"
         );
-        debug_assert!(va % PAGE == 0, "map at an unaligned address {va:#x}");
-        let i = self.index(va)?;
         let va = self.va_of(i);
-        let mut inner = self.lock();
         // Writers of `map` hold the mutex, so a plain load sees the latest.
         let old = decode(self.map[i].load(Ordering::Relaxed));
         self.note_change(i);
@@ -1230,7 +1256,7 @@ impl PageTable {
         if let Some(b) = to {
             inner.unpark(b);
         }
-        self.note_parked(&inner);
+        self.note_parked(inner);
         if self.pinned_at(i) {
             self.set_named(i, i + 1, true);
         }
@@ -1242,8 +1268,29 @@ impl PageTable {
     /// mapped again; nothing names an unmapped page).
     pub fn unmap(&self, va: u64) -> Option<PhysPage> {
         let i = self.index(va)?;
+        self.unmap_held(&mut self.lock(), i)
+    }
+
+    /// [`unmap`](PageTable::unmap) of each of `vas` in turn, [`MAP_PIECE`] of
+    /// them a hold of the table's lock: those that showed a page.
+    pub fn unmap_many(&self, vas: &[u64]) -> Vec<u64> {
+        let mut gone = Vec::with_capacity(vas.len());
+        for piece in vas.chunks(MAP_PIECE) {
+            let mut inner = self.lock();
+            for &va in piece {
+                if let Some(i) = self.index(va)
+                    && self.unmap_held(&mut inner, i).is_some()
+                {
+                    gone.push(va);
+                }
+            }
+        }
+        gone
+    }
+
+    /// [`unmap`](PageTable::unmap) of the window's page `i`, with the lock held.
+    fn unmap_held(&self, inner: &mut Inner, i: usize) -> Option<PhysPage> {
         let va = self.va_of(i);
-        let mut inner = self.lock();
         let old = decode(self.map[i].load(Ordering::Relaxed))?;
         self.note_change(i);
         self.map[i].store(0, Ordering::Release);
@@ -2967,6 +3014,59 @@ mod tests {
         t.take_newly_named(1); // nothing mapped yet: counted unmapped
         t.map(A, p(3, 4)); // CopyPageMappings under a live descriptor
         assert_eq!(t.take_newly_named(2).back, vec![p(3, 4)]);
+    }
+
+    /// [`PageTable::map_many`] and `unmap_many` over several holds of the lock
+    /// end as the pages one by one do: some backed, some mapped already, some
+    /// outside the window, one address twice.
+    #[test]
+    fn many_maps_and_unmaps_are_those_one_by_one() {
+        let base = 1u64 << 34;
+        let window = Range::new(base, 100 * PAGE);
+        let (a, b) = (PageTable::new(window), PageTable::new(window));
+        let at = |i: u64| base + i * PAGE;
+        let page = |n: u32| PhysPage {
+            section: SectionId(1 + n % 3),
+            page: n,
+        };
+        for t in [&a, &b] {
+            t.set_map_log(true);
+            for i in (0..100).step_by(3) {
+                t.map(at(i), page(500 + i as u32));
+            }
+            t.name(window);
+            let back = t.take_newly_named(1).back;
+            for (k, p) in back.iter().enumerate() {
+                let (block, page) = (1, k as u32);
+                t.set_backing(*p, Backing { block, page });
+            }
+            t.take_binds();
+        }
+        let mut maps: Vec<(u64, PhysPage)> =
+            (0..110).map(|i| (at(i), page(560 - i as u32))).collect();
+        maps.push((at(7), page(503)));
+        let vas: Vec<u64> = (20..90).chain([25, 105]).map(at).collect();
+        let one: Vec<bool> = (maps.iter())
+            .map(|&(va, p)| {
+                a.map(va, p);
+                window.contains(va)
+            })
+            .collect();
+        assert_eq!(b.map_many(&maps), one);
+        let same = |what: &str| {
+            for i in 0..100 {
+                assert_eq!(a.phys_at(at(i)), b.phys_at(at(i)), "{what}: page {i}");
+            }
+            assert_eq!(a.map_seq(), b.map_seq(), "{what}");
+            assert_eq!(a.take_binds(), b.take_binds(), "{what}");
+            assert_eq!(a.take_map_log(), b.take_map_log(), "{what}");
+        };
+        same("mapped");
+        let one: Vec<u64> = (vas.iter().copied())
+            .filter(|&va| a.unmap(va).is_some())
+            .collect();
+        assert_eq!(b.unmap_many(&vas), one);
+        same("unmapped");
     }
 
     #[test]

@@ -48,7 +48,7 @@ pub const TOP: i32 = 15;
 /// Guards of a thread at or above [`FLOOR`] between two looks at its priority.
 pub const LOOK_EVERY: u32 = 256;
 
-/// 0: the environment decides; 1: off; 2: on.
+/// 0: nobody asked yet, the environment decides; 1: off; 2: on.
 static SET: AtomicU8 = AtomicU8::new(0);
 /// Outermost guards that raised a thread (the 10 s line takes them).
 static RAISES: AtomicU64 = AtomicU64::new(0);
@@ -59,18 +59,35 @@ pub fn on() -> bool {
     match SET.load(Relaxed) {
         1 => false,
         2 => true,
-        _ => {
-            static ON: OnceLock<bool> = OnceLock::new();
-            *ON.get_or_init(|| {
-                std::env::var("VICTORY_LOCK_CEILING").map_or(true, |v| v.trim() != "0")
-            })
-        }
+        _ => ask_env(),
+    }
+}
+
+/// Reads the environment once and keeps the answer in [`SET`]; one that
+/// [`set`] put there meanwhile stays.
+#[cold]
+fn ask_env() -> bool {
+    let on = std::env::var("VICTORY_LOCK_CEILING").map_or(true, |v| v.trim() != "0");
+    match SET.compare_exchange(0, if on { 2 } else { 1 }, Relaxed, Relaxed) {
+        Ok(_) => on,
+        Err(now) => now == 2,
     }
 }
 
 /// Sets the switch, from the glue's in-run A/B.
 pub fn set(on: bool) {
     SET.store(if on { 2 } else { 1 }, Relaxed);
+}
+
+#[cfg(test)]
+thread_local! {
+    static MINE: Cell<u64> = const { Cell::new(0) };
+}
+
+/// [`take_raises`] of the calling thread alone.
+#[cfg(test)]
+pub(crate) fn raises_of_this_thread() -> u64 {
+    MINE.replace(0)
 }
 
 /// The outermost guards that raised a thread since the last call.
@@ -198,6 +215,8 @@ fn enter_slow(own: &Cell<Own>) -> bool {
     if raise {
         o.depth = 1;
         RAISES.fetch_add(1, Relaxed);
+        #[cfg(test)]
+        MINE.set(MINE.get() + 1);
     } else {
         o.skip = LOOK_EVERY;
     }
@@ -283,12 +302,12 @@ mod os {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     /// Runs `f` on a thread of its own (the state is the thread's) with the
     /// switch as given. One test at a time: the switch is the process's.
-    fn on_thread(on: bool, f: impl FnOnce() + Send + 'static) {
+    pub(crate) fn on_thread(on: bool, f: impl FnOnce() + Send + 'static) {
         static ONE: std::sync::Mutex<()> = std::sync::Mutex::new(());
         let _one = ONE.lock().unwrap_or_else(|e| e.into_inner());
         set(on);
@@ -329,6 +348,18 @@ mod tests {
             drop(g);
             assert!(m.try_lock().is_ok());
             assert_eq!(now(), -1);
+        });
+    }
+
+    /// The environment is asked once; a switch set meanwhile stays.
+    #[test]
+    fn ceiling_keeps_the_environments_answer() {
+        on_thread(true, || {
+            SET.store(0, Relaxed);
+            let env = on();
+            assert_eq!(SET.load(Relaxed), if env { 2 } else { 1 });
+            set(!env);
+            assert_eq!((on(), ask_env()), (!env, !env));
         });
     }
 

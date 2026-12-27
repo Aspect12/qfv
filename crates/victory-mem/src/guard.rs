@@ -2980,6 +2980,22 @@ impl GuardTable {
         })
     }
 
+    /// [`no_access_units`](GuardTable::no_access_units) of each of `pages`, in
+    /// one hold of the table's lock.
+    pub fn no_access_units_many(&self, pages: &[PhysPage]) -> Vec<u16> {
+        let inner = self.lock();
+        pages
+            .iter()
+            .map(|p| {
+                inner.pages.get(p).map_or(0, |g| match g.protect {
+                    Protect::NoAccess => ALL,
+                    Protect::WriteGuard => g.part,
+                    Protect::Open => 0,
+                })
+            })
+            .collect()
+    }
+
     /// W41-2: [`no_access_many`](GuardTable::no_access_many) for claims of
     /// units: whether every unit of each claim is no-access now (so the
     /// claim again changes nothing here). A whole claim asks the no-access

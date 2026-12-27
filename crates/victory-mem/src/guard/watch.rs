@@ -39,7 +39,7 @@
 //!
 //! **Remaps.** The watch follows the title address, not the physical page:
 //! `Engine::map`/`unmap` of a 64 KiB page under a watch re-resolve it
-//! ([`GuardTable::watch_remap`]): the new page is guarded, the old one is let
+//! ([`GuardTable::watch_remap_many`]): the new page is guarded, the old one is let
 //! go, and the units there are dirty once (their bytes are new).
 //!
 //! **The card.** A watched page is not expected to be backed or claimed. If
@@ -209,7 +209,7 @@
 //! to it is anyone's to record; its protection only costs a fault. A guard
 //! that takes it again arms what is not armed, as for any page.
 
-use std::collections::HashMap;
+use crate::fxhash::{SwitchHashMap as HashMap, SwitchHashSet as HashSet};
 
 use super::own_write::{OwnWrites, TITLE, UNKNOWN};
 use super::{
@@ -692,7 +692,7 @@ struct RestAt {
     hot_rest: u64,
 }
 
-fn unit_now(pins: &HashMap<(PhysPage, u8), u32>, w: &Watch, i: usize, r: RestAt) -> UnitNow {
+fn unit_now(pins: &Pins, w: &Watch, i: usize, r: RestAt) -> UnitNow {
     let u = &w.units[i];
     if u.flags & OPEN == 0 {
         return UnitNow::Closed;
@@ -700,7 +700,7 @@ fn unit_now(pins: &HashMap<(PhysPage, u8), u32>, w: &Watch, i: usize, r: RestAt)
     let Some((page, _, bit)) = w.locate(i) else {
         return UnitNow::Unmapped;
     };
-    if !pins.is_empty() && pins.contains_key(&(page, bit.trailing_zeros() as u8)) {
+    if pins.has(page, bit) {
         return UnitNow::Pinned;
     }
     // As `tex_rearm_held`: `hash` is the time a fault opened it.
@@ -815,13 +815,79 @@ struct Link {
     va: u64,
 }
 
+/// The key of the 64 KiB virtual page at `va` in this module's tables: its
+/// number. (Its address has 16 low bits of zero, which `FxHasher` keeps: every
+/// page would be in one slot.)
+fn vpage(va: u64) -> u64 {
+    va / PAGE64
+}
+
+/// The kernel writes under way on one page: how many on each unit, and the
+/// units that have any.
+#[derive(Clone, Copy, Default)]
+struct PagePins {
+    held: u16,
+    n: [u32; super::UNITS as usize],
+}
+
+/// The units a kernel write is under way on, by page: a write of whole pages
+/// is one look-up a page under the table's lock, not one a unit.
+#[derive(Default)]
+struct Pins(HashMap<PhysPage, PagePins>);
+
+impl Pins {
+    /// The pinned units of `page`.
+    #[inline]
+    fn units(&self, page: PhysPage) -> u16 {
+        if self.0.is_empty() {
+            return 0;
+        }
+        self.0.get(&page).map_or(0, |p| p.held)
+    }
+
+    /// Whether any unit of `bits` is pinned.
+    #[inline]
+    fn has(&self, page: PhysPage, bits: u16) -> bool {
+        self.units(page) & bits != 0
+    }
+
+    fn add(&mut self, page: PhysPage, units: u16) {
+        if units == 0 {
+            return;
+        }
+        let p = self.0.entry(page).or_default();
+        p.held |= units;
+        for (u, n) in p.n.iter_mut().enumerate() {
+            *n += u32::from(units >> u & 1);
+        }
+    }
+
+    /// Takes one write off each of `units` (one that has none is passed over).
+    fn sub(&mut self, page: PhysPage, units: u16) {
+        let Some(p) = self.0.get_mut(&page) else {
+            return;
+        };
+        for (u, n) in p.n.iter_mut().enumerate() {
+            if units & p.held & 1 << u != 0 {
+                *n -= 1;
+                if *n == 0 {
+                    p.held &= !(1 << u);
+                }
+            }
+        }
+        if p.held == 0 {
+            self.0.remove(&page);
+        }
+    }
+}
+
 #[derive(Default)]
 pub(super) struct WatchSet {
     next: u32,
     watches: HashMap<u32, Watch>,
     /// The watches each physical page shows in.
     links: HashMap<PhysPage, Vec<Link>>,
-    /// The watches over each 64 KiB virtual page (by its address): what a
+    /// The watches over each 64 KiB virtual page (by [`vpage`]): what a
     /// map or unmap of the page looks up, instead of walking every watch.
     by_page: HashMap<u64, Vec<u32>>,
     /// The watches of each guarded texture (WP-M20b).
@@ -832,10 +898,10 @@ pub(super) struct WatchSet {
     tc: TexSourceCounters,
     /// Units a kernel write is under way on (WP-M20e), each with the number
     /// of writes: the consumers' re-arms leave them open.
-    pins: HashMap<(PhysPage, u8), u32>,
+    pins: Pins,
     /// Pages released lazily (`RemapModes::lazy`), for their section's free
     /// to forget (may hold pages that are no longer lazy: checked there).
-    lazy: std::collections::HashSet<PhysPage>,
+    lazy: HashSet<PhysPage>,
     /// vk-tex-hook-round2: the texture guards' `opened`, counted for a
     /// look without the lock (shared with `GuardTable::open`).
     pub(super) open: std::sync::Arc<OpenSlots>,
@@ -864,7 +930,7 @@ impl WatchSet {
     /// Whether a watch (a CPU watch or a texture guard) covers the 64 KiB
     /// virtual page at `va`.
     pub(super) fn covers_va(&self, va: u64) -> bool {
-        self.by_page.get(&va).is_some_and(|ids| !ids.is_empty())
+        (self.by_page.get(&vpage(va))).is_some_and(|ids| !ids.is_empty())
     }
 
     /// A store opened lazily released `page` (the fault path forgot it).
@@ -883,12 +949,7 @@ impl WatchSet {
     /// The units of `page` a kernel write is under way on now (their bytes
     /// may still change: never final, `final_class.rs`).
     pub(super) fn pinned_units(&self, page: PhysPage) -> u16 {
-        if self.pins.is_empty() {
-            return 0;
-        }
-        (0..super::UNITS as u8)
-            .filter(|&u| self.pins.contains_key(&(page, u)))
-            .fold(0, |m, u| m | 1 << u)
+        self.pins.units(page)
     }
 
     /// A write fault at `offset` of `page` (`armed`: the page's armed units
@@ -1155,6 +1216,65 @@ impl WatchSet {
 }
 
 impl Inner {
+    /// One move of [`GuardTable::watch_remap_many`], under the table's lock.
+    fn watch_remap(
+        &mut self,
+        va: u64,
+        new: Option<PhysPage>,
+        marks: &mut Vec<(TextureId, Range)>,
+        ops: &mut Vec<GuardOp>,
+    ) {
+        let va = va & !(PAGE64 - 1);
+        // The watches over this page: a lookup, not a walk of every watch
+        // (thousands of texture guards).
+        let Some(ids) = self.watch.by_page.get(&vpage(va)).cloned() else {
+            return;
+        };
+        for id in ids {
+            let (prev, s, tex) = {
+                let Some(w) = self.watch.watches.get(&id) else {
+                    continue;
+                };
+                let j = ((va - w.first_page) / PAGE64) as usize;
+                (
+                    w.pages[j],
+                    w.span(va).expect("indexed by its pages"),
+                    w.tex.is_some(),
+                )
+            };
+            if prev.is_none() && new.is_none() {
+                continue;
+            }
+            if tex {
+                self.watch.tc.remaps += 1;
+            } else {
+                self.watch.c.remaps += 1;
+            }
+            let mut released = 0;
+            if let Some(p) = prev {
+                released = self.watch_unlink(id, va, p);
+            }
+            if let Some(n) = new {
+                self.watch_link_remap(id, va, n, ops, marks);
+                // A CPU watch reports the units once (their bytes are new). A
+                // texture guard has nothing to report: xmem's map marks the
+                // textures over the address (`Engine::mark_textures`).
+                if !tex && let Some(w) = self.watch.watches.get_mut(&id) {
+                    for k in 0..s.n as usize {
+                        w.mark_dirty(s.first + k);
+                    }
+                }
+            }
+            if let Some(p) = prev
+                && Some(p) != new
+            {
+                // Lazily only out of a texture guard (the remap storm's);
+                // a CPU watch's page opens as before.
+                self.watch_release_as(p, released, ops, tex);
+            }
+        }
+    }
+
     /// A page `mask` of whose units a watch now covers: guards them (a
     /// watch-only page is made write-guarded; a card page is armed). Pushes
     /// the OS change to `ops`.
@@ -1507,7 +1627,7 @@ impl Inner {
         let mut ops = Vec::new();
         for j in 0..npages {
             let va = first_page + j as u64 * PAGE64;
-            self.watch.by_page.entry(va).or_default().push(id);
+            self.watch.by_page.entry(vpage(va)).or_default().push(id);
             if let Some(phys) = phys(va) {
                 self.watch_link(id, va, phys, &mut ops);
             }
@@ -1540,10 +1660,10 @@ impl Inner {
             self.watch_release(phys, released, &mut ops);
         }
         for va in vas {
-            if let Some(ids) = self.watch.by_page.get_mut(&va) {
+            if let Some(ids) = self.watch.by_page.get_mut(&vpage(va)) {
                 ids.retain(|&x| x != id);
                 if ids.is_empty() {
-                    self.watch.by_page.remove(&va);
+                    self.watch.by_page.remove(&vpage(va));
                 }
             }
         }
@@ -1595,7 +1715,7 @@ impl Inner {
             let guarded = pages
                 .get(&page)
                 .is_some_and(|g| g.protect == Protect::WriteGuard);
-            let pinned = !pins.is_empty() && pins.contains_key(&(page, bit.trailing_zeros() as u8));
+            let pinned = pins.has(page, bit);
             let mut arm = false;
             match (dirty, u.flags & HOT != 0) {
                 (true, false) => {
@@ -1925,10 +2045,10 @@ impl GuardTable {
         // The new guard's pages, resolved once: the same snapshot is checked
         // and linked (the page table is not under the table's lock; a remap
         // after it is the watch-follow's, under every shard).
-        let mut snap: HashMap<u64, Option<PhysPage>> = HashMap::new();
+        let mut snap: HashMap<u64, Option<PhysPage>> = HashMap::default();
         for r in &pieces {
             for_each_page64(*r, |va| {
-                snap.entry(va).or_insert_with(|| pages.phys_at(va));
+                snap.entry(vpage(va)).or_insert_with(|| pages.phys_at(va));
             });
         }
         if snap.values().flatten().any(|p| !held(*p)) {
@@ -1953,7 +2073,7 @@ impl GuardTable {
         if pieces.is_empty() {
             return Some(ops);
         }
-        let phys = |va: u64| snap.get(&va).copied().flatten();
+        let phys = |va: u64| snap.get(&vpage(va)).copied().flatten();
         let mut ids = Vec::with_capacity(pieces.len());
         for r in pieces {
             let (wid, o) = inner.add_watch_with(r, Some(id), &phys);
@@ -2101,8 +2221,7 @@ impl GuardTable {
                 // A kernel write is under way on it (WP-M20e): it stays
                 // open (the write would fail guarded); the re-arm after the
                 // write closes it.
-                if !ws.pins.is_empty() && ws.pins.contains_key(&(page, bit.trailing_zeros() as u8))
-                {
+                if ws.pins.has(page, bit) {
                     left = true;
                     deferred += 1;
                     continue;
@@ -2386,11 +2505,7 @@ impl GuardTable {
             // A new upload into a final unit: its generation ends (it
             // becomes final again when this write ends and is pushed).
             super::end_final(c, g, mask, super::EndWhy::Kernel);
-            for u in 0..super::UNITS as u8 {
-                if mask & (1 << u) != 0 {
-                    *ws.pins.entry((r.page, u)).or_insert(0) += 1;
-                }
-            }
+            ws.pins.add(r.page, mask);
             let open = mask & g.armed;
             g.armed &= !open;
             // Every unit of the write opens at every view, not only the armed
@@ -2452,17 +2567,7 @@ impl GuardTable {
         let mut inner = self.lock();
         let ws = &mut inner.watch;
         for &(page, mask) in pins {
-            for u in 0..super::UNITS as u8 {
-                if mask & (1 << u) == 0 {
-                    continue;
-                }
-                if let Some(n) = ws.pins.get_mut(&(page, u)) {
-                    *n -= 1;
-                    if *n == 0 {
-                        ws.pins.remove(&(page, u));
-                    }
-                }
-            }
+            ws.pins.sub(page, mask);
             let Some(links) = ws.links.get(&page) else {
                 continue;
             };
@@ -2506,66 +2611,24 @@ impl GuardTable {
         inner.remove_watch(id)
     }
 
-    /// xmem mapped `new` at (or unmapped, `None`) the 64 KiB page at `va`:
-    /// every watch over it follows. The new page is guarded and the old one
-    /// let go; the units are dirty once (the bytes there are new). The OS
-    /// changes are returned. With [`RemapModes`] a texture guard's new page
-    /// may be left open, its texture marked in `marks` (for the caller to
-    /// queue under `protect`), and its old page kept armed (module doc).
-    pub(crate) fn watch_remap(
+    /// xmem mapped these pages (or unmapped, `None`) at the 64 KiB pages of
+    /// `moves`: every watch over them follows, in turn. The new page is guarded
+    /// and the old one let go; the units are dirty once (the bytes there are
+    /// new). The OS changes are returned, in the moves' order. With
+    /// [`RemapModes`] a texture guard's new page may be left open, its texture
+    /// marked in `marks` (for the caller to queue under `protect`), and its old
+    /// page kept armed (module doc). A view has hundreds of pages: some of them
+    /// a hold of the table's lock.
+    pub(crate) fn watch_remap_many(
         &self,
-        va: u64,
-        new: Option<PhysPage>,
+        moves: &[(u64, Option<PhysPage>)],
         marks: &mut Vec<(TextureId, Range)>,
     ) -> Vec<GuardOp> {
-        let mut inner = self.lock();
-        let inner = &mut *inner;
-        let va = va & !(PAGE64 - 1);
-        // The watches over this page: a lookup, not a walk of every watch
-        // (thousands of texture guards).
-        let ids: Vec<u32> = inner.watch.by_page.get(&va).cloned().unwrap_or_default();
         let mut ops = Vec::new();
-        for id in ids {
-            let (prev, s, tex) = {
-                let Some(w) = inner.watch.watches.get(&id) else {
-                    continue;
-                };
-                let j = ((va - w.first_page) / PAGE64) as usize;
-                (
-                    w.pages[j],
-                    w.span(va).expect("indexed by its pages"),
-                    w.tex.is_some(),
-                )
-            };
-            if prev.is_none() && new.is_none() {
-                continue;
-            }
-            if tex {
-                inner.watch.tc.remaps += 1;
-            } else {
-                inner.watch.c.remaps += 1;
-            }
-            let mut released = 0;
-            if let Some(p) = prev {
-                released = inner.watch_unlink(id, va, p);
-            }
-            if let Some(n) = new {
-                inner.watch_link_remap(id, va, n, &mut ops, marks);
-                // A CPU watch reports the units once (their bytes are new). A
-                // texture guard has nothing to report: xmem's map marks the
-                // textures over the address (`Engine::mark_textures`).
-                if !tex && let Some(w) = inner.watch.watches.get_mut(&id) {
-                    for k in 0..s.n as usize {
-                        w.mark_dirty(s.first + k);
-                    }
-                }
-            }
-            if let Some(p) = prev
-                && Some(p) != new
-            {
-                // Lazily only out of a texture guard (the remap storm's);
-                // a CPU watch's page opens as before.
-                inner.watch_release_as(p, released, &mut ops, tex);
+        for piece in moves.chunks(crate::page::MAP_PIECE) {
+            let mut inner = self.lock();
+            for &(va, new) in piece {
+                inner.watch_remap(va, new, marks, &mut ops);
             }
         }
         ops
@@ -2874,5 +2937,60 @@ impl GuardTable {
             }
         }
         out.extend(cur);
+    }
+}
+
+#[cfg(test)]
+mod pins_tests {
+    use super::*;
+
+    /// The pins by page say what a count for each unit says, writes of many
+    /// kinds over one another.
+    #[test]
+    fn pins_by_page_are_the_counts_by_unit() {
+        let mut model = std::collections::BTreeMap::<(PhysPage, u8), u32>::new();
+        let (mut pins, mut under_way) = (Pins::default(), Vec::new());
+        let mut r = 0x9e37_79b9_7f4a_7c15u64;
+        for _ in 0..4000 {
+            r ^= r << 13;
+            r ^= r >> 7;
+            r ^= r << 17;
+            if r % 5 < 3 && under_way.len() < 40 {
+                let page = PhysPage {
+                    section: SectionId(1 + (r >> 8) as u32 % 2),
+                    page: (r >> 16) as u32 % 6,
+                };
+                let units = (r >> 32) as u16;
+                under_way.push((page, units));
+                pins.add(page, units);
+                for u in (0..16u8).filter(|u| units >> u & 1 != 0) {
+                    *model.entry((page, u)).or_insert(0) += 1;
+                }
+            } else if !under_way.is_empty() {
+                let (page, units) = under_way.swap_remove(r as usize % under_way.len());
+                pins.sub(page, units);
+                for u in (0..16u8).filter(|u| units >> u & 1 != 0) {
+                    let n = model.get_mut(&(page, u)).unwrap();
+                    *n -= 1;
+                    if *n == 0 {
+                        model.remove(&(page, u));
+                    }
+                }
+            }
+            for s in 1..3 {
+                for p in 0..6 {
+                    let page = PhysPage {
+                        section: SectionId(s),
+                        page: p,
+                    };
+                    let want = (0..16u8)
+                        .filter(|&u| model.contains_key(&(page, u)))
+                        .fold(0u16, |m, u| m | 1 << u);
+                    assert_eq!(pins.units(page), want);
+                    assert!((0..16).all(|u| pins.has(page, 1 << u) == (want >> u & 1 != 0)));
+                }
+            }
+            assert_eq!(pins.0.is_empty(), model.is_empty(), "a page let go is gone");
+        }
     }
 }
