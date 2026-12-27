@@ -100,3 +100,6 @@ use views::*;
 
 #[cfg(test)]
 mod row_tests;
+
+#[cfg(all(test, windows))]
+mod coord_tests;

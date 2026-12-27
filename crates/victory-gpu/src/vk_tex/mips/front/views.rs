@@ -49,8 +49,15 @@ pub(super) extern "system" fn gpu_address(texture: u64) -> u64 {
 /// ([`texture_address`]: its resource object's, else its memory field) is
 /// a handle, with a resource object or without one, the layer's view of
 /// the handle, then the title's publication of the slot's record. No view
-/// call carries a handle to the device.
-fn placed_view(t: &At, texture: usize, resource: &Block<56>, view: &Block<64>, slot: u64) -> u64 {
+/// call carries a handle to the device. `rewrite`: see [`layer::view`].
+fn placed_view(
+    t: &At,
+    texture: usize,
+    resource: &Block<56>,
+    view: &Block<64>,
+    slot: u64,
+    rewrite: bool,
+) -> u64 {
     if layer::is_handle(texture_address(texture)) {
         // SAFETY: the two blocks live through the call; the slot is the
         // view's, then `desc_publish_record(slot, 0)`.
@@ -59,6 +66,7 @@ fn placed_view(t: &At, texture: usize, resource: &Block<56>, view: &Block<64>, s
                 resource.at() as *const [u32; 14],
                 view.at() as *const [u32; 16],
                 slot,
+                rewrite,
             );
             t.call2(t.m.calls.publish_record, slot, 0)
         }
@@ -310,7 +318,7 @@ pub(super) extern "system" fn write_view(view: u64, texture: u64, params: u64) -
         t.d3d_desc(&mut resource, tex + 0x38, unsafe { get::<u16>(tex + 0xE) });
     }
     // 0x14501F6FE
-    placed_view(t, tex, &resource, &words, slot);
+    placed_view(t, tex, &resource, &words, slot, false);
     1
 }
 
@@ -418,5 +426,5 @@ pub(super) extern "system" fn rewrite_view(view: u64, first: u64, mode: u64) -> 
         resource.u16(0x1E, resource.get_u16(0x1E).wrapping_sub(first as u16));
     }
     // 0x144ECC658
-    placed_view(t, tex, &resource, &words, slot)
+    placed_view(t, tex, &resource, &words, slot, true)
 }

@@ -114,6 +114,7 @@ pub(super) fn hand_out(
         class: unsafe { get(class.0) },
         desc: std::array::from_fn(|i| desc.get32(4 * i)),
         first,
+        view_from: t.slot(texinfo).shown(class),
         size: u64::from(size),
         cpu_read,
         shifted,
