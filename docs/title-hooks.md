@@ -31,11 +31,60 @@ One thread of the title places all that was read from the disk, and once in each
 pass over that work it asks for the levels that textures lack. It runs below
 normal, under the title's job threads. In a drive on a 5600X they leave it no
 processor, and its passes take up to 1 to 3 s. Roads and houses stay coarse for
-as long. The hook lets a pass that has taken 60 ms go on at the level of the job
-threads. Where a processor is free, no pass is that late and nothing changes.
+as long.
 
-Daytime city drive, 4K, 5600X and RTX 5070 Ti, by laps in one run (6 laps off, 2
-on):
+The hook watches for a pass that has taken 80 ms. If the thread got a processor
+for less than 30% of that time, it is starved. It is then raised to `+2` (the
+level of the job and recording threads) for 12 ms at a time with 24 ms between.
+After each such rest the hook looks again at how much the thread ran, and it
+stops when the pass ends. A thread that runs enough is left alone, however long
+its pass takes.
+
+| Switch | Default | What it sets |
+|---|---|---|
+| `VICTORY_HOOK_STREAM_LATE_MS` | `80` | How long a pass may take before it is late |
+| `VICTORY_HOOK_STREAM_LATE_PRIO` | `2` | The raised level, -2 to 2. The title has the thread at -1. `1` stays below the job threads but gets starved on six cores |
+| `VICTORY_HOOK_STREAM_LATE_BURST_MS` | `12` | The longest time raised in one go. `0`: until the pass ends |
+| `VICTORY_HOOK_STREAM_LATE_COOLDOWN_MS` | `24` | The rest after it. `0`: until the pass ends, as well |
+| `VICTORY_HOOK_STREAM_LATE_STARVE_PCT` | `30` | A thread that ran for this share of the time is not starved. `0`: do not ask |
+| `VICTORY_HOOK_STREAM_LATE_SMART` | `1` | `0`: as in v0.4.1, whatever the five above say. A pass is late after 60 ms and goes on at level 2 until it ends |
+
+The storage workers for late reads run with or without this hook. They, too, are
+now one level below the recording threads; `VICTORY_DSTORAGE_LATE_PRIO=2` puts
+them back at the level they had in v0.4.1.
+
+The log has a line every 10 seconds:
+
+- `a texture waits` is the average time until the end of the pass, for a
+  texture that is wanted at any moment. This is the figure to bring down.
+- `boosts`, `prio=-1->+1` and `boosted=` say how often the thread was raised,
+  from which level to which, and for how long in all. `ran` is how much of
+  that time it had a processor. If that is little, the level is too low to help.
+- `burst_capped` counts the bursts that ended before their pass, and
+  `busy_skip` the times the thread was late but not starved. `ran_when_late` is
+  its average share of the time when it was asked.
+- `held` and `undone` count changes that had to wait for one of QFV's locks, or
+  that the end of one had reverted (`victory_mem::ceiling`). `sets` counts the
+  system calls that set a level.
+
+To compare by laps in one run, name one of these in `VICTORY_BENCH_AB`:
+
+| `VICTORY_BENCH_AB=` | Beside it | On laps | Off laps |
+|---|---|---|---|
+| `VICTORY_HOOK_STREAM_LATE` | | the hook | no hook |
+| `VICTORY_HOOK_STREAM_LATE_SMART+VICTORY_DSTORAGE_LATE_PRIO` | `VICTORY_HOOK_STREAM_LATE=1` | the hook | the hook and the storage workers of v0.4.1 |
+
+**Measured on `city-dense-drive` (5600X + RTX 5070 Ti, 8-lap in-run A/B):**
+- `+1` (run 2929): faster (`31.1 -> 38.3 fps`), but job threads at `+2` starved
+  the streaming thread (39% ran share, texture waits 216–329 ms), smearing
+  roads as badly as with the hook off.
+- `+2` with 12/24 ms bursts + `+1` late storage workers (run 2930): keeps roads
+  and murals crisp while improving over v0.4.1 (`28.9 -> 31.8 fps`, mean
+  `34.6 -> 31.4 ms`, p90 `43.1 -> 38.7 ms`, disk reads `−19%`, peak VRAM
+  `−146 MB`, ran share `71%`).
+
+v0.4.1's hook in a daytime city drive, 4K, 5600X and RTX 5070 Ti, by laps in one
+run (6 laps off, 2 on):
 
 | | Off | On |
 |---|---|---|
@@ -47,6 +96,11 @@ on):
 
 About 4 of the 6 ms are the world that is drawn now and was missing before (2.8
 ms for 1,000 draws, from the laps without the hook alone).
+
+In a later comparison on the same PC, of one run each way in a dense part of the
+city, v0.4.1's hook raised p99 from 34.4 to 49.6 ms with 1,880 more draws a frame.
+Those draws account for about 2.5 of the 15 ms. That is why it now stays below
+the recording threads.
 
 ### Fixes: a race of the title's own
 
@@ -240,7 +294,9 @@ The code is in `crates/victory-loader/src/title_hooks/`.
   this PC, or left out and why. Every 10 seconds one thread writes a line for
   each hook that counts something. The hooks themselves never log.
 - **In-run comparisons.** In a diagnostics build, `VICTORY_AB` and
-  `VICTORY_BENCH_AB` can flip `VICTORY_HOOK_WAVE_SHADOW` while the title runs.
+  `VICTORY_BENCH_AB` can flip `VICTORY_HOOK_WAVE_SHADOW`,
+  `VICTORY_HOOK_STREAM_LATE` and `VICTORY_HOOK_STREAM_LATE_SMART` while the
+  title runs.
   The other hooks need one run each way.
 
 To add one, write a module with a `HOOK`, add it to `HOOKS` and to `value_for`

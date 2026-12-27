@@ -2,6 +2,10 @@
 
 All notable changes to QFV are documented in this file.
 
+## Unreleased
+
+- **Duty-cycled, starvation-aware `VICTORY_HOOK_STREAM_LATE` + lower late DirectStorage worker priority (`VICTORY_DSTORAGE_LATE_PRIO=1`):** Moves priority changes onto the watcher thread (lock-aware with `victory_mem::ceiling`), only boosts late passes (>80 ms) whose CPU share fell below 30% in 12 ms / 24 ms bursts at `+2` (`VICTORY_HOOK_STREAM_LATE_PRIO=2`), and runs late DirectStorage workers at `+1`. Keeps roads and murals crisp on dense-city drives while gaining `+2.9 fps` (`−3.2 ms` mean, `−4.4 ms` p90, `−19%` disk I/O, `−146 MB` peak VRAM) over the v0.4.1 tune.
+
 ## v0.4.1 — 2026-12-26
 
 Major frame-pacing, VRAM, shader-cache, DLSS Ray Reconstruction, AMD driver compatibility, and launcher polish release.

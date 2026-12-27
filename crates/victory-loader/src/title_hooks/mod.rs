@@ -306,10 +306,12 @@ fn follow(switched: fn(&str) -> Option<bool>) {
         .copied()
         .filter(|h| installed().contains(&h.name))
         .collect();
+    let late = installed().contains(&stream_late::HOOK.name);
     let live: Vec<(&'static str, &'static AtomicBool)> = hooks
         .iter()
-        .filter(|h| switched(h.switch).is_some())
         .filter_map(|h| Some((h.switch, h.live?)))
+        .chain(late.then_some(stream_late::SMART))
+        .filter(|(switch, _)| switched(switch).is_some())
         .collect();
     if live.is_empty() && hooks.iter().all(|h| h.report.is_none()) {
         return;
