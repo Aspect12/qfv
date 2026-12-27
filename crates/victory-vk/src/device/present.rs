@@ -706,10 +706,10 @@ pub struct Swapchain {
     pub extent: vk::Extent2D,
     /// Frame counter: which `acquired` semaphore the next acquire takes.
     next: usize,
-    /// The next flip's image and the semaphore it was acquired with, when it
-    /// could be had early ([`next`]). Gone with the swapchain when that is
-    /// re-made.
-    spare: Option<(u32, vk::Semaphore)>,
+    /// The next flips' images and the semaphores they were acquired with, when
+    /// they could be had early ([`next`]), the first acquired first. Gone with
+    /// the swapchain when that is re-made.
+    spare: std::collections::VecDeque<(u32, vk::Semaphore)>,
     /// The surface's `minImageCount` when the swapchain was made (H26:
     /// how many images the title may hold acquired, [`Swapchain::present_ahead`]).
     min_images: u32,
@@ -982,7 +982,7 @@ impl Swapchain {
             format: made.format,
             extent: made.extent,
             next: 0,
-            spare: None,
+            spare: Default::default(),
             min_images: made.min_images,
             mode,
             hdr10: made.hdr10,
@@ -1010,9 +1010,9 @@ impl Swapchain {
         // SAFETY: the new swapchain replaces `old`, and the caller idled
         // everything that could use it, so `old` is freed once, here.
         unsafe { swapchain::Device::new(&dev.instance, &dev.device).destroy_swapchain(old, None) };
-        // Its spare image went with it. No flip waits for that acquire's
-        // semaphore any more, so it stays signalled: all are made again.
-        if self.spare.take().is_some() {
+        // Its spare images went with it. No flip waits for those acquires'
+        // semaphores any more, so they stay signalled: all are made again.
+        if !std::mem::take(&mut self.spare).is_empty() {
             let new = sems(dev, self.acquired.len())?;
             free_sems(dev, &self.acquired);
             self.acquired = new;
@@ -1066,10 +1066,10 @@ impl Swapchain {
 /// flip's pacing (frame N-2) has seen pass; with fewer, an acquire would name
 /// one whose signal or wait is still pending.
 ///
-/// And one for the image acquired a flip early ([`Swapchain::fill_spare`]):
-/// flip N acquires flip N+1's, when only N-2 is known to have passed.
+/// And one for each image acquired early ([`Swapchain::fill_spare`]): flip N
+/// acquires flip N+1's and N+2's, when only N-2 is known to have passed.
 fn acquire_sems(extra: u32) -> usize {
-    FRAMES * (1 + extra as usize) + 1
+    FRAMES * (1 + extra as usize) + next::spares() as usize
 }
 
 /// One swapchain and what it was made with.
@@ -1102,13 +1102,13 @@ pub fn present_ahead_for(images: u32, min: u32) -> u64 {
 
 /// The swapchain images asked for (`VICTORY_VK_SWAPCHAIN_IMAGES`, at least
 /// 2; default 5, and at least `min + 3` so [`present_ahead_for`] gives the
-/// flip a run-ahead of one (H26), was 3), then at least `min + 1` and at
-/// most `max` (0: no limit).
+/// flip a run-ahead of one (H26), was 3; and one more for a second spare image,
+/// [`next::spares`]), then at least `min + 1` and at most `max` (0: no limit).
 fn image_count(env: Option<&str>, min: u32, max: u32) -> u32 {
     let want = env
         .and_then(|v| v.trim().parse::<u32>().ok())
         .filter(|&n| n >= 2)
-        .unwrap_or_else(|| (min + 3).max(5) + crate::fg::extra_presents());
+        .unwrap_or_else(|| (min + 3).max(5) + next::spares() - 1 + crate::fg::extra_presents());
     let count = (min + 1).max(want);
     if max != 0 { count.min(max) } else { count }
 }
@@ -1508,10 +1508,10 @@ mod tests {
 
     #[test]
     fn vk_cpu_present_acquire_semaphores_cover_the_generated_presents() {
-        // Two title frames' worth, and the spare image's.
-        assert_eq!(acquire_sems(0), 3);
-        assert_eq!(acquire_sems(1), 5);
-        assert_eq!(acquire_sems(3), 9);
+        // Two title frames' worth, and the spare images'.
+        assert_eq!(acquire_sems(0), 4);
+        assert_eq!(acquire_sems(1), 6);
+        assert_eq!(acquire_sems(3), 10);
     }
 
     /// One choice from two switches: the older `VICTORY_VSYNC` is FIFO.
@@ -1547,7 +1547,7 @@ mod tests {
 
     // H26: the run-ahead keeps every acquire within the images the spec
     // lets the title hold (`ahead + 2 <= images - min`), and the default
-    // count leaves room for a run-ahead of one.
+    // count leaves room for a run-ahead of two.
     #[test]
     fn vk_cpu_present_ahead_fits_the_images_the_title_may_hold() {
         assert_eq!(present_ahead_for(3, 2), 0, "the old run-ahead of one");
@@ -1562,16 +1562,16 @@ mod tests {
                 assert!(a == 0 || a + 2 <= u64::from(images - min));
             }
         }
-        // Defaults: 5 (min 2), min + 3 for a larger min; an explicit count
+        // Defaults: 6 (min 2), min + 4 for a larger min; an explicit count
         // wins but stays within the surface's limits.
-        assert_eq!(image_count(None, 2, 0), 5);
-        assert_eq!(image_count(None, 3, 8), 6);
+        assert_eq!(image_count(None, 2, 0), 6);
+        assert_eq!(image_count(None, 3, 8), 7);
         assert_eq!(image_count(None, 2, 4), 4);
-        assert_eq!(present_ahead_for(image_count(None, 2, 0), 2), 1);
-        assert_eq!(present_ahead_for(image_count(None, 3, 0), 3), 1);
+        assert_eq!(present_ahead_for(image_count(None, 2, 0), 2), 2);
+        assert_eq!(present_ahead_for(image_count(None, 3, 0), 3), 2);
         assert_eq!(image_count(Some("3"), 2, 0), 3);
         assert_eq!(image_count(Some(" 6 "), 2, 0), 6);
-        assert_eq!(image_count(Some("1"), 2, 0), 5, "under 2: the default");
+        assert_eq!(image_count(Some("1"), 2, 0), 6, "under 2: the default");
         assert_eq!(image_count(Some("2"), 2, 0), 3, "at least min + 1");
     }
 
@@ -1635,7 +1635,7 @@ mod tests {
             format: vk::Format::B8G8R8A8_UNORM,
             extent: ext(1920, 1080),
             next: 0,
-            spare: None,
+            spare: Default::default(),
             min_images: 2,
             mode: Mode::Immediate,
             hdr10: false,
@@ -1702,7 +1702,8 @@ mod tests {
     #[test]
     fn vk_gpu_ten_frames_to_a_hidden_window_with_a_resize() {
         // Acquire, clear, present 10 frames (a resize after the 5th) to a hidden
-        // window; no VVL error. Linux: `Unsupported`.
+        // window, from spare images where there are some (the resize drops
+        // two); no VVL error. Linux: `Unsupported`.
         let Some(k) = Kit::for_test() else { return };
         let dev = &k.dev;
         let size = vk::Extent2D {
@@ -1783,8 +1784,11 @@ mod tests {
                 .aspect_mask(vk::ImageAspectFlags::COLOR)
                 .level_count(1)
                 .layer_count(1);
+            let mut early = 0;
             for frame in 0..10u32 {
                 if frame == 5 {
+                    let held = sc.spare.len();
+                    eprintln!("{} images, {held} spare at the resize", sc.images.len());
                     sc.resize(
                         dev,
                         vk::Extent2D {
@@ -1794,8 +1798,15 @@ mod tests {
                     )
                     .unwrap();
                     assert_eq!(sc.render_done.len(), sc.images.len());
+                    assert!(!sc.has_spare());
                 }
-                let (index, acquired) = sc.acquire(dev).unwrap();
+                early += u32::from(sc.has_spare());
+                let (index, acquired) = match sc.take_spare() {
+                    Some(got) => got,
+                    None => sc.acquire(dev).unwrap(),
+                };
+                sc.fill_spare(dev);
+                assert!(sc.spare.len() as u64 <= sc.present_ahead());
                 let image = sc.images[index as usize];
                 let barrier = |old, new, src_stage, src, dst_stage, dst| {
                     [vk::ImageMemoryBarrier2::default()
@@ -1863,6 +1874,7 @@ mod tests {
                     d.reset_fences(&[fence]).unwrap();
                 }
             }
+            assert!(early >= 6, "{early} flips had an image");
             // SAFETY: the queue is idle after this; then everything is ours to free.
             unsafe {
                 d.queue_wait_idle(dev.queue).unwrap();
