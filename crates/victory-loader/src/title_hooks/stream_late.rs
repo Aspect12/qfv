@@ -28,11 +28,13 @@
 //!    at the title's level for [`Tune::rest`], over and over until the pass
 //!    ends. The thread's share in the rests decides on the next burst.
 //!
-//! The level is one below the recording threads and the title's job threads
-//! (`THREAD_PRIORITY_HIGHEST`): the thread goes before all that runs at normal
-//! level or below, and never takes a processor from those. v0.4.1 raised it to
-//! their level, from 60 ms on until the end of the pass; that is
-//! `VICTORY_HOOK_STREAM_LATE_SMART=0`, which an in-run comparison can flip.
+//! The level matches the recording threads and the title's job threads
+//! (`THREAD_PRIORITY_HIGHEST`, +2): +1 is starved by the job threads on six
+//! cores and leaves roads smeared (run 2929, 39% ran share), while +2 in 12 ms
+//! bursts with 24 ms rests keeps roads sharp and cuts frame time against v0.4.1
+//! (run 2930). v0.4.1 raised it to +2 from 60 ms on until the end of the pass;
+//! that is `VICTORY_HOOK_STREAM_LATE_SMART=0`, which an in-run comparison can
+//! flip.
 //!
 //! **Who sets the level.** Only the watching thread. The title's thread notes
 //! where a pass ends and makes no system call for it. (It used to put its own
@@ -120,7 +122,7 @@ impl Tune {
         burst: 12_000,
         rest: 24_000,
         starved: 30,
-        prio: 1,
+        prio: 2,
     };
     /// What v0.4.1 did.
     const V041: Tune = Tune {
@@ -806,12 +808,12 @@ mod tests {
         assert_eq!(r.drive(w, 93, 117, 5, &T), 0);
         assert_eq!(r.drive(w, 117, 129, 5, &T), 12);
         assert_eq!(r.drive(w, 129, 153, 5, &T), 0);
-        assert_eq!(r.sets(), [1, -1, 1, -1]);
+        assert_eq!(r.sets(), [2, -1, 2, -1]);
         assert_eq!(r.pass.next(153_000), (152_000, true));
         assert_eq!(r.pass.next(154_000), (1000, false));
         assert_eq!(
             r.stats.take(),
-            "boosts=2 prio=-1->+1 boosted=24 ms (ran 1) burst_capped=2 busy_skip=0 ran_when_late=5% held=0 undone=0 sets=4"
+            "boosts=2 prio=-1->+2 boosted=24 ms (ran 1) burst_capped=2 busy_skip=0 ran_when_late=5% held=0 undone=0 sets=4"
         );
         assert_eq!(
             r.stats.take(),
@@ -841,7 +843,7 @@ mod tests {
                 r.run(80_000, 100);
             }
             w.look(81_000, true, &t);
-            assert_eq!(r.sets(), [1]);
+            assert_eq!(r.sets(), [2]);
         }
     }
 
@@ -867,7 +869,7 @@ mod tests {
         r.pass.next(1000);
         assert_eq!(r.drive(w, 1, 85, 0, &T), 4);
         assert_eq!(r.pass.next(84_500), (83_500, true));
-        assert_eq!(r.sets(), [1], "nothing on the title's thread");
+        assert_eq!(r.sets(), [2], "nothing on the title's thread");
         w.look(85_000, true, &T);
         assert_eq!(r.sets(), [-1]);
         assert_eq!(r.stats.capped.load(Relaxed), 0);
@@ -904,18 +906,19 @@ mod tests {
     fn off_puts_the_level_back_and_on_begins_again() {
         let r = Rig::new(-1);
         let w = &mut r.watch();
+        let low = Tune { prio: 1, ..T };
         r.pass.next(1000);
-        assert_eq!(r.drive(w, 1, 83, 0, &T), 2);
+        assert_eq!(r.drive(w, 1, 83, 0, &low), 2);
         for ms in 83..120 {
-            assert_eq!(w.look(ms * 1000, false, &T), LOOK_US);
+            assert_eq!(w.look(ms * 1000, false, &low), LOOK_US);
         }
         assert_eq!(r.sets(), [1, -1]);
-        w.look(120_000, true, &T);
+        w.look(120_000, true, &low);
         assert_eq!(r.sets(), [1], "the pass is still late");
         // The other tuning, in the middle of a burst.
         w.look(121_000, true, &Tune::V041);
         assert_eq!(r.sets(), [-1, 2]);
-        w.look(122_000, true, &T);
+        w.look(122_000, true, &low);
         assert_eq!(r.sets(), [-1]);
     }
 
@@ -931,8 +934,8 @@ mod tests {
         // the thread had when it took it.
         r.thread.level.set(CEILING);
         assert_eq!(r.drive(w, 95, 110, 0, &T), 15);
-        assert_eq!(r.sets(), [1]);
-        r.thread.level.set(1);
+        assert_eq!(r.sets(), [2]);
+        r.thread.level.set(2);
         assert_eq!(r.drive(w, 110, 134, 0, &T), 0);
         assert_eq!(r.sets(), [-1]);
         assert!(r.stats.held.load(Relaxed) > 0);
@@ -949,14 +952,14 @@ mod tests {
         w.look(82_000, true, &T);
         r.thread.level.set(-1);
         w.look(83_000, true, &T);
-        assert_eq!(r.sets(), [1, 1]);
+        assert_eq!(r.sets(), [2, 2]);
         w.look(84_000, true, &T);
         let gets = r.thread.gets.get();
         r.drive(w, 85, 93, 0, &T);
         assert_eq!(r.thread.gets.get(), gets, "looked at once more, no more");
         // And just before it was put back.
         w.look(93_000, true, &T);
-        r.thread.level.set(1);
+        r.thread.level.set(2);
         w.look(94_000, true, &T);
         assert_eq!(r.sets(), [-1, -1]);
         assert_eq!(r.stats.undone.load(Relaxed), 2);
@@ -971,8 +974,8 @@ mod tests {
             let w = &mut r.watch();
             r.pass.next(1000);
             r.drive(w, 1, 100, 0, &T);
-            assert_eq!(r.sets(), [1, -1]);
-            r.thread.level.set(1);
+            assert_eq!(r.sets(), [2, -1]);
+            r.thread.level.set(2);
             if end {
                 r.pass.next(100_000);
                 r.drive(w, 100, 102, 0, &T);
@@ -983,7 +986,7 @@ mod tests {
                 assert!(w.check.is_none(), "nothing can undo it now");
             } else {
                 r.drive(w, 100, 130, 0, &T);
-                assert_eq!(r.sets(), [-1, 1, -1]);
+                assert_eq!(r.sets(), [-1, 2, -1]);
             }
             assert_eq!(r.thread.level.get(), -1);
         }
@@ -997,10 +1000,10 @@ mod tests {
         assert_eq!(r.drive(w, 1, 85, 0, &T), 4);
         r.thread.level.set(0);
         assert_eq!(r.drive(w, 85, 117, 0, &T), 8);
-        assert_eq!((r.thread.level.get(), r.sets()), (0, vec![1]));
+        assert_eq!((r.thread.level.get(), r.sets()), (0, vec![2]));
         // And it is the one it goes back to.
         r.drive(w, 117, 130, 0, &T);
-        assert_eq!(r.sets(), [1, 0]);
+        assert_eq!(r.sets(), [2, 0]);
         for level in [T.prio, 2] {
             let r = Rig::new(level);
             r.pass.next(1000);
@@ -1041,7 +1044,7 @@ mod tests {
         assert_eq!(read(&[]), T);
         assert_eq!(
             T.to_string(),
-            "after 80 ms at +1, 12 ms and 24 ms not, if it ran less than 30%"
+            "after 80 ms at +2, 12 ms and 24 ms not, if it ran less than 30%"
         );
         let old = [
             ("MS", "60"),

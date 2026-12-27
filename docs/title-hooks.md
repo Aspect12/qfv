@@ -34,16 +34,16 @@ processor, and its passes take up to 1 to 3 s. Roads and houses stay coarse for
 as long.
 
 The hook watches for a pass that has taken 80 ms. If the thread got a processor
-for less than 30% of that time, it is starved. It is then raised to one level
-below the job threads and the threads that record the frame, for 12 ms at a
-time with 24 ms between. After each such rest the hook looks again at how much
-the thread ran, and it stops when the pass ends. A thread that runs enough is
-left alone, however long its pass takes.
+for less than 30% of that time, it is starved. It is then raised to `+2` (the
+level of the job and recording threads) for 12 ms at a time with 24 ms between.
+After each such rest the hook looks again at how much the thread ran, and it
+stops when the pass ends. A thread that runs enough is left alone, however long
+its pass takes.
 
 | Switch | Default | What it sets |
 |---|---|---|
 | `VICTORY_HOOK_STREAM_LATE_MS` | `80` | How long a pass may take before it is late |
-| `VICTORY_HOOK_STREAM_LATE_PRIO` | `1` | The raised level, -2 to 2. The title has the thread at -1. `2` is the level of the recording and job threads, and takes processors from them |
+| `VICTORY_HOOK_STREAM_LATE_PRIO` | `2` | The raised level, -2 to 2. The title has the thread at -1. `1` stays below the job threads but gets starved on six cores |
 | `VICTORY_HOOK_STREAM_LATE_BURST_MS` | `12` | The longest time raised in one go. `0`: until the pass ends |
 | `VICTORY_HOOK_STREAM_LATE_COOLDOWN_MS` | `24` | The rest after it. `0`: until the pass ends, as well |
 | `VICTORY_HOOK_STREAM_LATE_STARVE_PCT` | `30` | A thread that ran for this share of the time is not starved. `0`: do not ask |
@@ -74,9 +74,14 @@ To compare by laps in one run, name one of these in `VICTORY_BENCH_AB`:
 | `VICTORY_HOOK_STREAM_LATE` | | the hook | no hook |
 | `VICTORY_HOOK_STREAM_LATE_SMART+VICTORY_DSTORAGE_LATE_PRIO` | `VICTORY_HOOK_STREAM_LATE=1` | the hook | the hook and the storage workers of v0.4.1 |
 
-**The new rules have not been measured in the game yet.** On a PC whose
-processors the job threads keep full, a level below theirs may bring the thread
-too little: compare `ran` with `boosted=`.
+**Measured on `city-dense-drive` (5600X + RTX 5070 Ti, 8-lap in-run A/B):**
+- `+1` (run 2929): faster (`31.1 -> 38.3 fps`), but job threads at `+2` starved
+  the streaming thread (39% ran share, texture waits 216–329 ms), smearing
+  roads as badly as with the hook off.
+- `+2` with 12/24 ms bursts + `+1` late storage workers (run 2930): keeps roads
+  and murals crisp while improving over v0.4.1 (`28.9 -> 31.8 fps`, mean
+  `34.6 -> 31.4 ms`, p90 `43.1 -> 38.7 ms`, disk reads `−19%`, peak VRAM
+  `−146 MB`, ran share `71%`).
 
 v0.4.1's hook in a daytime city drive, 4K, 5600X and RTX 5070 Ti, by laps in one
 run (6 laps off, 2 on):
