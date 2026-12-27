@@ -131,45 +131,65 @@ static TABLE: [Slot; SLOTS] = [const {
     }
 }; SLOTS];
 
-#[inline]
-fn slots_of(key: &Key) -> impl Iterator<Item = &'static Slot> {
-    let lane = |i: usize| u64::from(key[i]) | u64::from(*key.get(i + 1).unwrap_or(&0)) << 32;
-    let mut h = 0x8ebc_6af0_9c88_c6e3u64;
-    for i in 0..4u64 {
-        let at = i as usize * 4;
-        let k = i.wrapping_mul(0x5899_65cc_7537_4cc3);
-        let p = u128::from(lane(at) ^ 0xa076_1d64_78bd_642f ^ k)
-            * u128::from(lane((at + 2).min(14)) ^ 0xe703_7ed1_a0b4_28db);
-        h = h.rotate_left(23) ^ p as u64 ^ (p >> 64) as u64;
-    }
-    let at = (h.wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 47) as usize;
-    (0..PROBES).map(move |i| &TABLE[(at + i) % SLOTS])
-}
+/// Where a key's slots begin.
+#[derive(Clone, Copy)]
+pub(super) struct Place(usize);
 
-/// The shape number kept for `key`.
-#[inline]
-pub(super) fn find(key: &Key) -> Option<u32> {
-    for s in slots_of(key) {
-        match s.number.load(Acquire) {
-            0 => return None,
-            BUSY => {}
-            // SAFETY: under a number (see `Slot`).
-            n if same(unsafe { &*s.key.get() }, key) => return Some(n - 1),
-            _ => {}
+impl Place {
+    #[inline]
+    pub(super) fn of(key: &Key) -> Place {
+        let lane = |i: usize| u64::from(key[i]) | u64::from(*key.get(i + 1).unwrap_or(&0)) << 32;
+        let mut h = 0x8ebc_6af0_9c88_c6e3u64;
+        for i in 0..4u64 {
+            let at = i as usize * 4;
+            let k = i.wrapping_mul(0x5899_65cc_7537_4cc3);
+            let p = u128::from(lane(at) ^ 0xa076_1d64_78bd_642f ^ k)
+                * u128::from(lane((at + 2).min(14)) ^ 0xe703_7ed1_a0b4_28db);
+            h = h.rotate_left(23) ^ p as u64 ^ (p >> 64) as u64;
+        }
+        Place((h.wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 47) as usize)
+    }
+
+    fn slots(self) -> impl Iterator<Item = &'static Slot> {
+        (0..PROBES).map(move |i| &TABLE[(self.0 + i) % SLOTS])
+    }
+
+    /// Its first slot will be read soon.
+    #[inline]
+    pub(super) fn prefetch(self) {
+        #[cfg(target_arch = "x86_64")]
+        // SAFETY: a hint; the address is of a static.
+        unsafe {
+            use std::arch::x86_64::{_MM_HINT_T0, _mm_prefetch};
+            _mm_prefetch::<{ _MM_HINT_T0 }>((&raw const TABLE[self.0 % SLOTS]).cast());
         }
     }
-    None
-}
 
-/// Keeps `number` for `key` (or not, where its slots are taken: its views then
-/// go by the shape). Two threads may keep the same one twice.
-pub(super) fn keep(key: &Key, number: u32) {
-    for s in slots_of(key) {
-        if s.number.compare_exchange(0, BUSY, Acquire, Relaxed).is_ok() {
-            // SAFETY: made `BUSY` from 0 here (see `Slot`).
-            unsafe { *s.key.get() = *key };
-            s.number.store(number + 1, Release);
-            return;
+    /// The shape number kept for `key`, whose place this is.
+    #[inline]
+    pub(super) fn find(self, key: &Key) -> Option<u32> {
+        for s in self.slots() {
+            match s.number.load(Acquire) {
+                0 => return None,
+                BUSY => {}
+                // SAFETY: under a number (see `Slot`).
+                n if same(unsafe { &*s.key.get() }, key) => return Some(n - 1),
+                _ => {}
+            }
+        }
+        None
+    }
+
+    /// Keeps `number` for `key` (or not, where its slots are taken: its views then
+    /// go by the shape). Two threads may keep the same one twice.
+    pub(super) fn keep(self, key: &Key, number: u32) {
+        for s in self.slots() {
+            if s.number.compare_exchange(0, BUSY, Acquire, Relaxed).is_ok() {
+                // SAFETY: made `BUSY` from 0 here (see `Slot`).
+                unsafe { *s.key.get() = *key };
+                s.number.store(number + 1, Release);
+                return;
+            }
         }
     }
 }

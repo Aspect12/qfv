@@ -1,0 +1,309 @@
+//! What binding a stage does, in two or three lines beside each other.
+//!
+//! A bind read the pipeline, its stages, the stage's layout and root views, the
+//! shader, its translation, the user data and the shader's facts: some ten places
+//! that lie apart, and in a dense scene a draw's shaders are seldom in the caches.
+//! But all that comes out of it is a list of words and views by root slot. A
+//! [`StagePlan`] is that list. A plan is kept once for all shaders that ask for
+//! the same, so there are few, and the ones in use stay in the caches.
+//!
+//! `VICTORY_VK_STAGE_PLAN` (on; `=0`: each bind by the shader's facts, as before).
+//!
+//! Invariants:
+//! - A plan is a function of the translation alone, and a stage's arguments are a
+//!   function of its plan, the bound heaps and the roots in [`StagePlan::roots`].
+//!   So where the recorder holds what one shader's plan gave, it holds what
+//!   another shader with that plan would be given.
+//! - A plan's view indices are those of the stage's [`RootLayout::root_views`]:
+//!   both come from [`RootLayout::for_title`] of the same translation.
+//! - A plan, once made, is never freed: there are as many as there are kinds of
+//!   stages, each of [`StagePlan`]'s size.
+
+use std::collections::HashSet;
+
+use super::*;
+
+/// The switch, read when a recording first meets a pipeline.
+pub(super) fn stage_plan_on() -> bool {
+    #[cfg(test)]
+    if OFF.load(Relaxed) {
+        return false;
+    }
+    crate::toggled!("VICTORY_VK_STAGE_PLAN", on)
+}
+
+/// The switch off (a test's A/B).
+#[cfg(test)]
+pub(super) static OFF: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// The most a plan holds; a stage that asks for more has none.
+const WORDS: usize = 64;
+const RUNS: usize = 16;
+const VIEWS: usize = 8;
+
+/// Where a plan's words come from.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+enum From {
+    /// `len` constants from `dword` on.
+    Constants,
+    /// A table's offset in its heap.
+    Table,
+    /// [`HostWord::ViewBias`].
+    Bias,
+    /// [`HostWord::ViewAddressLow`] and its other half, of the entry at `dword`.
+    AddressLow,
+    AddressHigh,
+}
+
+/// The words from `at` on, of root slot `slot`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+struct Run {
+    dword: u32,
+    at: u8,
+    len: u8,
+    slot: u8,
+    from: From,
+}
+
+/// Root view `index` of the stage, from root slot `slot`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+struct View {
+    kind: RootViewKind,
+    slot: u8,
+    index: u8,
+    biased: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+#[repr(C, align(64))]
+pub(crate) struct StagePlan {
+    /// [`stage_roots`] of the stage.
+    pub(super) roots: u64,
+    /// How many of each there are.
+    words: u8,
+    runs: u8,
+    views: u8,
+    view: [View; VIEWS],
+    run: [Run; RUNS],
+}
+
+/// The user data of `host` as runs, in its order (`None`: some of it is none of
+/// [`From`], or there is too much).
+fn runs_of(user_data: &[UserData]) -> Option<Vec<Run>> {
+    let mut runs: Vec<Run> = Vec::new();
+    for u in user_data {
+        let from = match u.root {
+            RootType::Constants => From::Constants,
+            RootType::Table => From::Table,
+            RootType::Other(USER_VIEW_BIAS) => From::Bias,
+            RootType::Other(USER_VIEW_ADDRESS) => From::AddressLow,
+            RootType::Other(k) if k == USER_VIEW_ADDRESS + 1 => From::AddressHigh,
+            _ => return None,
+        };
+        let at = u8::try_from(u.index)
+            .ok()
+            .filter(|&i| usize::from(i) < WORDS)?;
+        if from == From::Constants
+            && let Some(r) = runs.last_mut()
+            && r.from == From::Constants
+            && r.slot == u.slot
+            && at == r.at + r.len
+            && Some(u.dword) == r.dword.checked_add(u32::from(r.len))
+        {
+            r.len += 1;
+            continue;
+        }
+        runs.push(Run {
+            dword: u.dword,
+            at,
+            len: 1,
+            slot: u.slot,
+            from,
+        });
+    }
+    (runs.len() <= RUNS).then_some(runs)
+}
+
+impl StagePlan {
+    /// The plan of a stage of `host`, whose facts are `facts`, or `None` for one
+    /// that reads what is not of its roots and heaps, or more than a plan holds.
+    pub(super) fn of(host: &HostShader, facts: &StageFacts) -> Option<&'static StagePlan> {
+        Some(intern(Self::make(host, facts)?))
+    }
+
+    fn make(host: &HostShader, facts: &StageFacts) -> Option<StagePlan> {
+        if facts.uses_memory || !facts.plain_views {
+            return None;
+        }
+        let layout = RootLayout::for_title(
+            &host.root_cbvs,
+            &host.root_srvs,
+            &host.root_uavs,
+            host.user_data_dwords(),
+            true,
+        );
+        let runs = runs_of(&host.user_data)?;
+        let words = usize::try_from(layout.user_data_words).ok()?;
+        if words > WORDS || facts.views.len() > VIEWS {
+            return None;
+        }
+        let mut plan = StagePlan {
+            roots: facts.roots?,
+            words: words as u8,
+            runs: runs.len() as u8,
+            views: facts.views.len() as u8,
+            view: [View {
+                kind: RootViewKind::Cbv,
+                slot: 0,
+                index: 0,
+                biased: false,
+            }; VIEWS],
+            run: [Run {
+                dword: 0,
+                at: 0,
+                len: 0,
+                slot: 0,
+                from: From::Constants,
+            }; RUNS],
+        };
+        for (to, v) in plan.view.iter_mut().zip(facts.views.iter()) {
+            if v.special && v.slot != SLOT_STRIDES {
+                return None;
+            }
+            *to = View {
+                kind: v.kind,
+                slot: v.slot,
+                index: u8::try_from(view_index(&layout, v.slot, v.kind)?).ok()?,
+                biased: v.biased,
+            };
+        }
+        plan.run[..runs.len()].copy_from_slice(&runs);
+        plan.run[..runs.len()]
+            .iter()
+            .all(|r| usize::from(r.at) + usize::from(r.len) <= words)
+            .then_some(plan)
+    }
+
+    /// Whether the plan's view indices and word count are those of `layout`.
+    pub(super) fn is_of(&self, layout: &RootLayout) -> bool {
+        u32::from(self.words) == layout.user_data_words
+            && self
+                .views()
+                .iter()
+                .all(|v| view_index(layout, v.slot, v.kind) == Some(u32::from(v.index)))
+    }
+
+    #[inline]
+    fn views(&self) -> &[View] {
+        &self.view[..usize::from(self.views).min(VIEWS)]
+    }
+
+    /// The stage's user-data words from `roots`, into `out` (as
+    /// [`user_words_into`] gives them). `heap_start` and `buffer_address` as there.
+    #[inline]
+    pub(super) fn words(
+        &self,
+        out: &mut Words,
+        roots: &[Root],
+        heap_start: impl Fn(u64) -> Option<u64>,
+        buffer_address: impl Fn(u64) -> Option<u64>,
+    ) {
+        out.clear(usize::from(self.words));
+        for r in &self.run[..usize::from(self.runs).min(RUNS)] {
+            let root = roots.get(usize::from(r.slot));
+            let at = usize::from(r.at);
+            let Words {
+                words,
+                unset,
+                outside,
+                no_address,
+                ..
+            } = &mut *out;
+            let Some(to) = words.get_mut(at..at + usize::from(r.len)) else {
+                continue;
+            };
+            match (r.from, root) {
+                (From::Constants, Some(Root::Constants(c))) => {
+                    // (Past the constants that are set: 0, as cleared.)
+                    let from = c.get(r.dword as usize..).unwrap_or_default();
+                    for (to, from) in to.iter_mut().zip(from) {
+                        *to = *from;
+                    }
+                }
+                (From::Table, Some(&Root::Table(handle))) => match heap_start(handle) {
+                    Some(start) => to[0] = handle.wrapping_sub(start) as u32,
+                    None => *outside += 1,
+                },
+                (From::Constants | From::Table, _) => *unset += u32::from(r.len),
+                (From::Bias, Some(&Root::View(address))) => to[0] = view_bias(address),
+                (From::Bias, _) => {}
+                (From::AddressLow | From::AddressHigh, _) => {
+                    let address = match root {
+                        Some(&Root::Table(table)) => {
+                            buffer_address(table + u64::from(r.dword) * 4).unwrap_or(0)
+                        }
+                        _ => 0,
+                    };
+                    *no_address += u32::from(address == 0);
+                    to[0] = if r.from == From::AddressLow {
+                        address as u32
+                    } else {
+                        (address >> 32) as u32
+                    };
+                }
+            }
+        }
+    }
+}
+
+/// The one plan equal to `plan`.
+fn intern(plan: StagePlan) -> &'static StagePlan {
+    static ALL: std::sync::Mutex<Option<HashSet<&'static StagePlan>>> = std::sync::Mutex::new(None);
+    let mut all = ALL.lock().unwrap_or_else(|e| e.into_inner());
+    let all = all.get_or_insert_with(HashSet::new);
+    if let Some(p) = all.get(&plan) {
+        return p;
+    }
+    let p: &'static StagePlan = Box::leak(Box::new(plan));
+    all.insert(p);
+    p
+}
+
+impl Args<'_> {
+    /// [`Args::bind_stage`] of a stage with a plan. `shader`: the stage's, asked
+    /// for only where a view lies in no known buffer.
+    pub(super) fn bind_plan<'s>(
+        &self,
+        snap: &mut Arc<AddrTable>,
+        rec: &mut Recorder,
+        stage: Stage,
+        plan: &StagePlan,
+        shader: impl Fn() -> &'s str,
+    ) {
+        {
+            let mut words = self.words.borrow_mut();
+            plan.words(
+                &mut words,
+                self.roots,
+                |h| self.heap_start(h),
+                Self::buffer_address,
+            );
+            self.note_missing(&words);
+            rec.set_user_data(self.bind, stage, 0, &words.words);
+        }
+        self.planned.set(self.planned.get() + 1);
+        for v in plan.views() {
+            let index = u32::from(v.index);
+            if v.slot == SLOT_STRIDES {
+                let strides = &self.b.strides;
+                let (at, bytes) = (strides.address, strides.bytes());
+                rec.set_root_view_range(self.bind, stage, index, at, bytes);
+                continue;
+            }
+            self.bind_view(snap, rec, stage, index, v.slot, v.kind, v.biased, &shader);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests;

@@ -179,17 +179,23 @@ impl Side {
             }
             count(C::NoAttachmentDraws, 1);
         }
+        // The pipeline itself is not looked at where its facts say enough: it, its
+        // stages and its shaders lie in lines that the caches seldom hold.
         let this = *pipeline as This;
-        let Some(vk) = crate::pipeline::vk_of(this) else {
-            skip(Skip::NoPipeline, "draw");
-            return;
-        };
-        let quiet = *draw_facts && facts::quiet();
         let known = if *draw_facts {
             facts.get(*pipeline)
         } else {
             None
         };
+        // (One with facts is a vk pipeline.)
+        let vk_of = || crate::pipeline::vk_of(this);
+        let shaders_of = || crate::pipeline::shaders_of(this);
+        if known.is_none() && vk_of().is_none() {
+            skip(Skip::NoPipeline, "draw");
+            return;
+        }
+        let state_of = || vk_of().and_then(|v| v.state());
+        let quiet = *draw_facts && facts::quiet();
         if *draw_facts && known.is_none_or(|k| k.mirror) {
             mirror_cbv::check(this, &roots[0], heaps);
         }
@@ -199,33 +205,29 @@ impl Side {
         let rect = ia_rects
             || match known {
                 Some(k) => k.rect,
-                None => vk
-                    .state()
-                    .is_some_and(|s| crate::vkpipe::is_rect_type(s.topology)),
+                None => state_of().is_some_and(|s| crate::vkpipe::is_rect_type(s.topology)),
             };
         let n_stages = match known {
             Some(k) => usize::from(k.stages),
-            None => vk.stages().len(),
+            None => vk_of().map_or(0, |v| v.stages().len()),
         };
         if n_stages == 0 {
+            let refused = vk_of().and_then(|v| v.refused());
             if rect {
-                rect_lost(vk.refused().unwrap_or(""));
+                rect_lost(refused.unwrap_or(""));
             }
-            let why = if vk.refused().is_some() {
+            let why = if refused.is_some() {
                 Skip::Refused
             } else {
                 Skip::WrongKind
             };
-            skip(
-                why,
-                vk.refused().unwrap_or("a draw with a compute pipeline"),
-            );
+            skip(why, refused.unwrap_or("a draw with a compute pipeline"));
             return;
         }
         let mesh = draw.is_mesh();
         let is_mesh = match known {
             Some(k) => k.mesh,
-            None => vk.stages().iter().any(|s| s.stage == Stage::Mesh),
+            None => vk_of().is_some_and(|v| v.stages().iter().any(|s| s.stage == Stage::Mesh)),
         };
         if is_mesh != mesh {
             skip(Skip::WrongKind, "mesh and vertex pipelines mixed up");
@@ -239,12 +241,12 @@ impl Side {
         } else {
             quad_fade::pixels(*quad_mask, targets.samples)
         };
-        if pixels == 0 && vk.writes_before_pixels() == Some(false) {
+        if pixels == 0 && vk_of().and_then(|v| v.writes_before_pixels()) == Some(false) {
             pend.quads[QUAD_EMPTY] += 1;
             return;
         }
         let faded = (pixels != quad_fade::ALL_PIXELS)
-            .then(|| fade_pipe(fade_pipes, vk, *pipeline, targets, ia_rects))
+            .then(|| fade_pipe(fade_pipes, vk_of()?, *pipeline, targets, ia_rects))
             .flatten();
         if pixels != quad_fade::ALL_PIXELS {
             let which = if faded.is_some() {
@@ -309,6 +311,10 @@ impl Side {
                 p
             } else {
                 pend.split[SP_PIPE_ASKED] += 1;
+                let Some(vk) = vk_of() else {
+                    skip(Skip::NoPipeline, "draw");
+                    return;
+                };
                 let ticket = match crate::vkpipe::graphics(
                     vk,
                     &targets.formats,
@@ -385,7 +391,6 @@ impl Side {
             }
         };
         split_marks.mark(1);
-        let shaders = crate::pipeline::shaders_of(this);
         let bind_key = (*pipeline, roots_gen[0], *heaps_gen);
         let same_bind = *last_gfx_bind == Some(bind_key);
         // Wave H8e: `Shader::is_bake` is precomputed at creation time (no
@@ -393,7 +398,7 @@ impl Side {
         if let Some(k) = known {
             *last_bake = k.bake;
         } else if !same_bind && (!opt || *bake_pipe != Some(*pipeline)) {
-            *last_bake = shaders.iter().any(|s| s.is_bake);
+            *last_bake = shaders_of().iter().any(|s| s.is_bake);
             *bake_pipe = Some(*pipeline);
         }
         let bake = *last_bake;
@@ -426,11 +431,14 @@ impl Side {
                 planned: Default::default(),
                 counts: &*arg_counts,
             };
+            // A stage with a plan is bound by it, unless its calls are named.
+            let planned = known.is_some() && opt && w28a && !*tagged;
             // Wave 12B: each stage's shader, found when the pipeline changes.
-            let stages = vk.stages();
             let found = if let Some(k) = known {
                 Some(k.shader)
-            } else if opt && stages.len() <= MEMO_STAGES {
+            } else if opt && n_stages <= MEMO_STAGES {
+                let stages = vk_of().map_or(&[][..], |v| v.stages());
+                let shaders = shaders_of();
                 match *stage_shaders {
                     Some((sp, ix)) if sp == *pipeline => Some(ix),
                     _ => {
@@ -448,11 +456,41 @@ impl Side {
             } else {
                 None
             };
-            for (i, p) in stages.iter().enumerate() {
+            for i in 0..n_stages {
                 if known.is_some() && memo.keeps(partial, i) && memo.still_unknown(i) {
                     pend.kept += 1;
                     continue;
                 }
+                if planned && let Some((stage, plan)) = facts.plan(*pipeline, i) {
+                    if keep_on
+                        && memo.stage_keeps_plan(stage, plan, *heaps_gen)
+                        && let Some(unknown) = memo.still_unknown_at(stage)
+                    {
+                        pend.split[SP_KEPT_X] += 1;
+                        memo.unknown_views(i, None, unknown);
+                        masks[i] = Some(plan.roots);
+                        continue;
+                    }
+                    args.missed.set(false);
+                    args.unknown.set(Unknown::default());
+                    args.bind_plan(snap, rec, stage, plan, || {
+                        let at = found.map_or(usize::MAX, |ix| usize::from(ix[i]));
+                        shaders_of().get(at).map_or("", |s| s.hash.as_str())
+                    });
+                    pend.binds += 1;
+                    let kept = !args.missed.get();
+                    masks[i] = kept.then_some(plan.roots);
+                    memo.unknown_views(i, Some(stage), args.unknown.get());
+                    if rec_opt {
+                        memo.stage_done_plan(stage, plan, *heaps_gen, kept);
+                    }
+                    continue;
+                }
+                let shaders = shaders_of();
+                let Some(p) = vk_of().and_then(|v| v.stages().get(i)) else {
+                    skip(Skip::NoPipeline, "a stage that is gone");
+                    return;
+                };
                 let shader = match found {
                     Some(ix) => shaders.get(usize::from(ix[i])),
                     None => {
@@ -523,7 +561,7 @@ impl Side {
                 Some((p, used)) if p == *pipeline => used,
                 _ => {
                     let mut used = 0u32;
-                    for e in vk.state().map_or(&[][..], |s| &s.inputs[..]) {
+                    for e in state_of().map_or(&[][..], |s| &s.inputs[..]) {
                         if e.slot < 32 {
                             used |= 1 << e.slot;
                         }
@@ -578,7 +616,7 @@ impl Side {
         let any_table_uavs = if let Some(k) = known {
             !same_bind && k.table_uavs
         } else if !same_bind {
-            !opt || shaders
+            !opt || shaders_of()
                 .iter()
                 .any(|s| s.vk_facts().is_none_or(|f| !f.table_uavs.is_empty()))
         } else {
@@ -589,6 +627,7 @@ impl Side {
             // the draws after it with the same bound state).
             alias_draw_uavs.clear();
             if any_table_uavs {
+                let shaders = shaders_of();
                 if crate::vk_alias_own::on() {
                     if opt {
                         // Wave 12B: in place (its room kept).
@@ -618,7 +657,7 @@ impl Side {
         if !same_bind {
             // (`tagged` is on wherever breadcrumbs are.)
             if *tagged {
-                keep_call(rec, "draw", shaders, &roots[0], heaps);
+                keep_call(rec, "draw", shaders_of(), &roots[0], heaps);
             }
             // T2.7: as at a dispatch, after a complete claim only.
             let uavs = if memo.keeps_uavs(partial) {
@@ -628,34 +667,34 @@ impl Side {
                 // when `table_uav_claim_on()` is active and every stage is translated.
                 let translated = match known {
                     Some(k) => k.translated,
-                    None => shaders.iter().all(|s| s.translated().is_some()),
+                    None => shaders_of().iter().all(|s| s.translated().is_some()),
                 };
                 if table_uav_claim_on() && translated {
                     Some(0)
                 } else {
                     None
                 }
-            } else if claim_table_uavs_opt(rec, &roots[0], shaders, opt) {
+            } else if claim_table_uavs_opt(rec, &roots[0], shaders_of(), opt) {
                 if let Some(k) = known {
                     k.uav_roots
                 } else if opt {
-                    facts_uav_roots(shaders)
+                    facts_uav_roots(shaders_of())
                 } else {
-                    uav_table_roots(shaders)
+                    uav_table_roots(shaders_of())
                 }
             } else {
                 None
             };
             memo.done(*pipeline, *heaps_gen, masks, uavs);
             if !quiet && !readers_of().is_empty() {
-                for s in shaders {
+                for s in shaders_of() {
                     note_readers(&roots[0], s, "draw");
                 }
             }
             // Named pixel programs (VICTORY_VK_CAPTURE_PROGRAMS) get the same
             // SRV/UAV logging and readback as named dispatches.
             if !quiet && flip::uav_targets_on() && !flip::capture_programs().is_empty() {
-                for s in shaders.iter().filter(|s| {
+                for s in shaders_of().iter().filter(|s| {
                     s.program_name().is_some_and(|n| {
                         flip::capture_programs()
                             .iter()
@@ -667,7 +706,7 @@ impl Side {
             }
             if !quiet && victory_vk::list::chain_trace::on() {
                 victory_vk::list::chain_trace::note(|| {
-                    let h: Vec<String> = shaders
+                    let h: Vec<String> = shaders_of()
                         .iter()
                         .map(|s| s.hash.to_string()[..8].to_string())
                         .collect();
@@ -692,9 +731,9 @@ impl Side {
             static SAID: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
             if !SAID.swap(true, Relaxed) {
                 tracing::info!(
-                    pipeline_topology_type = vk.state().map(|s| s.topology),
+                    pipeline_topology_type = state_of().map(|s| s.topology),
                     draw_topology = *topology,
-                    shaders = ?shaders.iter().map(|s| s.hash.as_str()).collect::<Vec<_>>(),
+                    shaders = ?shaders_of().iter().map(|s| s.hash.as_str()).collect::<Vec<_>>(),
                     "vk: the first rectangle-list draw (r1z4; it has the rectangle geometry stage)"
                 );
             }
@@ -721,7 +760,7 @@ impl Side {
             Draw::Indirect(call) => {
                 let yz_fix = call.is_mesh() && crate::pipeline::mesh_yz_fix(this);
                 let audit = (call.is_mesh() && !call.forces_clamp() && mesh_audit::on())
-                    .then(|| mesh_audit::tag(shaders));
+                    .then(|| mesh_audit::tag(shaders_of()));
                 call.record(rec, yz_fix, audit)
             }
         }
@@ -738,8 +777,9 @@ impl Side {
         // shader, and r1o watched dispatches only).
         if !quiet
             && (!opt || !watch().is_empty())
-            && shaders.iter().any(|s| watched_shader(&s.hash))
+            && shaders_of().iter().any(|s| watched_shader(&s.hash))
         {
+            let shaders = shaders_of();
             // r1z2 (run 1153: the composite had good tables and drew black):
             // the draw's targets, dynamic state and pipeline tests, and in a
             // capture frame its colour target 0 right after it.
@@ -747,8 +787,7 @@ impl Side {
                 "\n    colour ids: {:?}\n    state: {}\n    pso: {:?}",
                 targets.notes.iter().map(|t| t.id).collect::<Vec<_>>(),
                 rec.state_text(),
-                vk.state()
-                    .map(|s| (&s.depth, s.depth_bounds, &s.blend, &s.raster))
+                state_of().map(|s| (&s.depth, s.depth_bounds, &s.blend, &s.raster))
             );
             // r1z3 (runs 1155/1156: the composite's target is black right
             // after its draw; its pixel shader is COLOR x texture, COLOR
@@ -759,7 +798,7 @@ impl Side {
             let mut vsnaps = Vec::new();
             {
                 use std::fmt::Write;
-                let inputs = vk.state().map_or(&[][..], |s| &s.inputs[..]);
+                let inputs = state_of().map_or(&[][..], |s| &s.inputs[..]);
                 let _ = write!(
                     state,
                     "
@@ -815,11 +854,11 @@ impl Side {
             );
         }
         // (Both of its logs take capture frames only.)
-        if (!opt || crate::capture::wanted(crate::frame::current()))
+        if (!opt || (crate::capture::any() && crate::capture::wanted(crate::frame::current())))
             && flip::draw_log_wanted(&targets.notes)
         {
             let ids: Vec<u64> = targets.notes.iter().map(|t| t.id).collect();
-            say_tables("draw", &ids, shaders, &roots[0], heaps);
+            say_tables("draw", &ids, shaders_of(), &roots[0], heaps);
         }
         split_marks.mark(6);
     }

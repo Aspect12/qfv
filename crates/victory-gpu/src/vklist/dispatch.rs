@@ -167,6 +167,7 @@ impl Side {
             words,
             bind_memo,
             tagged,
+            rec_opt,
             ..
         } = self;
         let w17a = *w17a;
@@ -213,9 +214,10 @@ impl Side {
         };
         let (Some(root), Some(shader)) = (
             vk.compute_root(),
+            // (No two stages' names begin alike: one byte, not a string.)
             crate::pipeline::shaders_of(this)
                 .iter()
-                .find(|s| s.stage == "compute"),
+                .find(|s| s.stage.as_bytes().first() == Some(&b'c')),
         ) else {
             skip(Skip::NoPipeline, "a compute pipeline without its shader");
             return;
@@ -317,18 +319,45 @@ impl Side {
                 planned: Default::default(),
                 counts: &*arg_counts,
             };
-            if let Err(why) = args.bind_stage(snap, rec, Stage::Compute, shader, root) {
-                skip_shaders(why, "dispatch", &[shader.hash.as_str()]);
-                return;
-            }
-            pend.binds += 1;
-            pend.planned += args.planned.get();
-            memo.unknown_views(0, None, args.unknown.get());
-            masks[0] = if args.missed.get() {
-                None
+            // A stage with a plan is bound by it, unless its calls are named.
+            let plan = if opt && w28a && !*tagged && stage_plan_on() && !late_tables_on() {
+                shader.vk_facts().and_then(|f| f.plan)
             } else {
-                shader_stage_roots(shader, opt)
+                None
             };
+            let stage = Stage::Compute;
+            let kept = plan
+                .filter(|p| *rec_opt && memo_on && memo.stage_keeps_plan(stage, p, *heaps_gen))
+                .and_then(|_| memo.still_unknown_at(stage));
+            if let (Some(plan), Some(unknown)) = (plan, kept) {
+                // As a draw's stage: another program with this plan bound it.
+                pend.split[SP_KEPT_X] += 1;
+                memo.unknown_views(0, None, unknown);
+                masks[0] = Some(plan.roots);
+            } else if let Some(plan) = plan {
+                debug_assert!(plan.is_of(root));
+                args.bind_plan(snap, rec, stage, plan, || shader.hash.as_str());
+                pend.binds += 1;
+                pend.planned += args.planned.get();
+                let kept = !args.missed.get();
+                memo.unknown_views(0, Some(stage), args.unknown.get());
+                memo.stage_done_plan(stage, plan, *heaps_gen, kept);
+                masks[0] = kept.then_some(plan.roots);
+            } else {
+                memo.stage_forget(stage);
+                if let Err(why) = args.bind_stage(snap, rec, stage, shader, root) {
+                    skip_shaders(why, "dispatch", &[shader.hash.as_str()]);
+                    return;
+                }
+                pend.binds += 1;
+                pend.planned += args.planned.get();
+                memo.unknown_views(0, None, args.unknown.get());
+                masks[0] = if args.missed.get() {
+                    None
+                } else {
+                    shader_stage_roots(shader, opt)
+                };
+            }
         }
         split_marks.mark(3);
         // (`tagged` is on wherever breadcrumbs are.)
@@ -418,19 +447,20 @@ impl Side {
             None
         };
         memo.done(*pipeline, *heaps_gen, masks, uavs);
-        if flip::uav_targets_on() {
+        let quiet = quiet_dispatch();
+        if !quiet && flip::uav_targets_on() {
             note_uav_targets(&roots[1], shader);
         }
-        if !readers_of().is_empty() {
+        if !quiet && !readers_of().is_empty() {
             note_readers(&roots[1], shader, "dispatch");
         }
-        if !describe_programs().is_empty() {
+        if !quiet && !describe_programs().is_empty() {
             describe_call(&roots[1], shader, "dispatch");
         }
-        if kind_check_on() {
+        if !quiet && kind_check_on() {
             kind_check(&roots[1], shader);
         }
-        if watched_shader(&shader.hash) {
+        if !quiet && watched_shader(&shader.hash) {
             keep_watched(
                 "dispatch",
                 std::slice::from_ref(shader),
@@ -466,6 +496,19 @@ impl Side {
             }
         }
     }
+}
+
+/// Whether none of the diagnostics that look at every dispatch after it is on.
+/// (Each is of the environment.)
+fn quiet_dispatch() -> bool {
+    static QUIET: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *QUIET.get_or_init(|| {
+        !flip::uav_targets_on()
+            && readers_of().is_empty()
+            && describe_programs().is_empty()
+            && !kind_check_on()
+            && watch().is_empty()
+    })
 }
 
 /// After a dispatch: D3D12's stand-in indirect light (`VICTORY_AMBIENT`,

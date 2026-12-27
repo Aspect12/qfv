@@ -37,16 +37,22 @@ pub(crate) struct RootsMut<'a> {
 /// the next draw's bind may be skipped whole); constants it replaces give
 /// their buffer to `spare`.
 pub(crate) fn put_root(r: RootsMut<'_>, slot: u32, root: Root, same_skips: bool) {
-    let s = slot as usize;
-    if same_skips && r.roots.get(s) == Some(&root) {
-        return;
+    match (r.roots.get_mut(slot as usize), &root) {
+        // A root of the kind it was, as nearly all are: in its place.
+        (Some(Root::Table(old)), Root::Table(new)) | (Some(Root::View(old)), Root::View(new)) => {
+            if same_skips && old == new {
+                return;
+            }
+            *old = *new;
+        }
+        (Some(Root::None), Root::None) if same_skips => return,
+        (Some(old), _) => {
+            if let Root::Constants(v) = std::mem::replace(old, root) {
+                keep_spare(r.spare, v);
+            }
+        }
+        (None, _) => set_root(r.roots, slot, root),
     }
-    if let Some(old) = r.roots.get_mut(s)
-        && let Root::Constants(v) = std::mem::replace(old, Root::None)
-    {
-        keep_spare(r.spare, v);
-    }
-    set_root(r.roots, slot, root);
     *r.generation = r.generation.wrapping_add(1);
     r.memo.set(slot);
 }
@@ -66,10 +72,20 @@ pub(crate) fn put_constants(
     let s = slot as usize;
     let start = offset as usize;
     let end = start + values.len();
-    if same_skips
-        && let Some(Root::Constants(c)) = r.roots.get(s)
-        && c.get(start..end) == Some(values)
+    if let Some(Root::Constants(c)) = r.roots.get_mut(s)
+        && let Some(held) = c.get_mut(start..end)
     {
+        // Compared and set in one go, a word at a time: there are few, and their
+        // number is the title's (`memcmp` and `memcpy` were two calls).
+        let mut differ = 0;
+        for (held, &v) in held.iter_mut().zip(values) {
+            differ |= *held ^ v;
+            *held = v;
+        }
+        if differ != 0 || !same_skips {
+            *r.generation = r.generation.wrapping_add(1);
+            r.memo.set(slot);
+        }
         return;
     }
     *r.generation = r.generation.wrapping_add(1);

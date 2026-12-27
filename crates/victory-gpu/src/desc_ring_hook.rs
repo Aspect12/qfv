@@ -402,7 +402,7 @@ unsafe fn post_build(which: usize, record: *const u8, table: usize, span: Span) 
         }
         None => EARLY.add(1),
     }
-    BUILDS[which].add(1);
+    crate::hot_count::add(&BUILDS[which], 1);
     if verify_on() {
         ENTRIES.add(u64::from(span.entries));
         // SAFETY: the builder just read this header.
@@ -429,7 +429,7 @@ pub(crate) fn api_wrote(at: u64, len: u64) {
     if let Some(r) = REGION.get()
         && r.mark_range(at as usize, len as usize)
     {
-        API_WRITES.add(1);
+        crate::hot_count::add(&API_WRITES, 1);
     }
 }
 
@@ -1083,8 +1083,10 @@ pub(crate) fn verify_static(start: usize, end: usize, ranges: &mut Vec<(usize, u
 
 // ---- counters and the line ---------------------------------------------------
 
-static BUILDS: [Sharded; 2] = [const { Sharded::new() }; 2];
-static API_WRITES: Sharded = Sharded::new();
+/// (These two at every table and every record: kept by the thread, not a locked
+/// add each, so the line is up to 255 a thread short.)
+static BUILDS: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+static API_WRITES: AtomicU64 = AtomicU64::new(0);
 static ENTRIES: Sharded = Sharded::new();
 static OVER_ALLOC: Sharded = Sharded::new();
 /// Marks before the heap was placed, and tables outside it.
@@ -1116,9 +1118,8 @@ pub fn line() -> String {
                 (std::mem::take(&mut s.ring), std::mem::take(&mut s.stat))
             })
     };
-    let b1 = BUILDS[0].take();
-    let b2 = BUILDS[1].take();
-    let api = API_WRITES.take();
+    let [b1, b2] = BUILDS.each_ref().map(|n| n.swap(0, Relaxed));
+    let api = API_WRITES.swap(0, Relaxed);
     let common = format!(
         "builder1={b1} builder2={b2} api_writes={api} entries={} over_alloc={} early={} outside={}",
         ENTRIES.take(),

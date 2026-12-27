@@ -21,6 +21,13 @@ pub(crate) fn folder() -> Option<&'static PathBuf> {
         .as_ref()
 }
 
+/// Whether any frame may be saved: only with a folder. (Each draw asks whether
+/// its frame is; without one, the answer needs no frame number.)
+#[inline]
+pub(crate) fn any() -> bool {
+    folder().is_some()
+}
+
 /// Frames listed in `VICTORY_CAPTURE_FRAMES` (comma-separated): saved
 /// too, and their draws traced at debug level.
 pub(crate) fn listed(n: u64) -> bool {
@@ -159,10 +166,11 @@ pub(crate) fn vk_frame_drew(frame: u64, drawn: u64) {
 /// Whether frame `n` is saved: in release builds the frame `capture-now`
 /// asked for, and those named in `VICTORY_CAPTURE_FRAMES` ([`named`]).
 #[cfg(not(feature = "diagnostics"))]
+#[inline]
 pub(crate) fn wanted(n: u64) -> bool {
-    n != 0
+    any()
+        && n != 0
         && (TRIGGERED.load(std::sync::atomic::Ordering::Relaxed) == n || in_burst(n) || named(n))
-        && folder().is_some()
 }
 
 /// Release builds: whether frame `n` is named in `VICTORY_CAPTURE_FRAMES`
@@ -186,7 +194,13 @@ fn named(n: u64) -> bool {
 
 /// Whether frame `n` is saved.
 #[cfg(feature = "diagnostics")]
+#[inline]
 pub(crate) fn wanted(n: u64) -> bool {
+    any() && picked(n)
+}
+
+#[cfg(feature = "diagnostics")]
+fn picked(n: u64) -> bool {
     // Before the world, with `VICTORY_CAPTURE_WORLD`: every 16th frame too
     // (small pictures of menus, loading screens and title cards).
     // `VICTORY_CAPTURE_WORLD_ONLY=1` (main 12-03, vk: each capture there
@@ -208,13 +222,7 @@ pub(crate) fn wanted(n: u64) -> bool {
         && first != u64::MAX
         && n > first
         && (n - first).is_multiple_of(world_every());
-    folder().is_some()
-        && (n.is_power_of_two()
-            || listed(n)
-            || in_burst(n)
-            || before_world
-            || in_world
-            || in_range(n))
+    n.is_power_of_two() || listed(n) || in_burst(n) || before_world || in_world || in_range(n)
 }
 
 /// Whether frame `n` lies in `VICTORY_CAPTURE_RANGE` (`first-last`, both

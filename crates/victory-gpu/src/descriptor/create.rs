@@ -219,20 +219,25 @@ fn placed_buffer(handle: u64, unordered: bool, resource: &[u32; 14], desc: &[u32
             victory_decode::view::placed_view_words(*desc, unordered, true),
         )
     };
-    let number = buffers::find(&key).or_else(|| {
+    // The number's line is seldom in this core's caches: it comes while the
+    // memory is pinned. (Pinned for nothing if there is no number, and then once
+    // more: a handle's pin is of what it was last given.)
+    let at = buffers::Place::of(&key);
+    at.prefetch();
+    #[cfg(windows)]
+    if crate::create_pin::on() {
+        pin_buffer(handle, unordered, resource, desc);
+    }
+    let number = at.find(&key).or_else(|| {
         let (resource, desc) = whole();
         let n = numbered(shape_of(unordered, &resource, &desc).0)?;
-        buffers::keep(&key, n);
+        at.keep(&key, n);
         Some(n)
     });
     let Some(number) = number else {
         return false;
     };
     named_whole(1);
-    #[cfg(windows)]
-    if crate::create_pin::on() {
-        pin_buffer(handle, unordered, resource, desc);
-    }
     let words = placed_words(number, address, false);
     #[cfg(windows)]
     if shader_slot(handle).is_some() {
