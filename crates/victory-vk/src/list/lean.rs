@@ -31,6 +31,22 @@ pub(super) fn on() -> bool {
     *ON.get_or_init(|| std::env::var("VICTORY_VK_REC_LEAN").map_or(true, |v| v.trim() != "0"))
 }
 
+/// Whether nothing looks at every name, write and call: the diagnostics
+/// `VICTORY_VK_NAMED_SITES`, `_CB_VERIFY`, `_WATCH_WRITE`, `_CARD_TIME` and
+/// `_CHAIN_TRACE` are all off. Each was asked at every draw or view.
+/// `VICTORY_VK_REC_QUIET=0`: they still are.
+pub(super) fn quiet() -> bool {
+    static QUIET: OnceLock<bool> = OnceLock::new();
+    *QUIET.get_or_init(|| {
+        std::env::var("VICTORY_VK_REC_QUIET").map_or(true, |v| v.trim() != "0")
+            && !crate::vram::named_sites_on()
+            && !crate::mem::copyback::verify_on()
+            && watched_write().is_none()
+            && !card_time::on()
+            && !chain_trace::on()
+    })
+}
+
 /// What a call asks of the set pipeline's stages.
 #[derive(Clone, Copy, Default)]
 pub(super) struct Facts {
@@ -351,6 +367,8 @@ pub(super) struct Counts {
     pub(super) drain: [u32; DC_LEN],
     pub(super) pass: [u32; PC_LEN],
     pub(super) sync: [u32; 4],
+    /// Indirect calls that read the title's records in place.
+    pub(super) direct: u32,
 }
 
 impl Counts {
@@ -359,6 +377,7 @@ impl Counts {
             drain: [0; DC_LEN],
             pass: [0; PC_LEN],
             sync: [0; 4],
+            direct: 0,
         }
     }
 
@@ -371,6 +390,10 @@ impl Counts {
                 any = true;
             }
             any
+        }
+        if self.direct != 0 {
+            CLAMP_DIAG[2].fetch_add(u64::from(self.direct), Ordering::Relaxed);
+            indirect_vis::add(indirect_vis::Count::Calls, u64::from(self.direct));
         }
         put(&PASS_COUNTERS, &self.pass);
         if put(&DRAIN_COUNTERS, &self.drain) {

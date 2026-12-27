@@ -5,6 +5,8 @@
 
 use super::*;
 
+mod entries;
+
 /// Every distinct view in use; a descriptor holds a tag, an index into it
 /// and the entry's generation, which survive titles copying descriptors as
 /// bytes. A view of a resource lives as long as the resource: when the
@@ -95,12 +97,15 @@ impl Views {
             None => {
                 let i = match self.free.pop() {
                     Some(i) => {
-                        self.list[i as usize].0 = view.clone();
+                        let old = std::mem::replace(&mut self.list[i as usize].0, view.clone());
+                        entries::put(i, Some(&old), &view);
                         i
                     }
                     None => {
                         self.list.push((view.clone(), 1));
-                        self.list.len() as u32 - 1
+                        let i = self.list.len() as u32 - 1;
+                        entries::put(i, None, &view);
+                        i
                     }
                 };
                 for r in owners(&view).into_iter().filter(|&r| r != 0) {
@@ -181,6 +186,11 @@ pub(super) fn words_for(view: View) -> [u32; 2] {
         }
     }
     // A view written before keeps its entry and generation.
+    if entries::on()
+        && let Some(words) = entries::find(&entries::words_of(&view))
+    {
+        return words;
+    }
     let memo = entry_memo().then(|| view_hash(&view));
     if let Some(h) = memo
         && let Some(words) = entry_memo_get(&view, h)
@@ -196,6 +206,32 @@ pub(super) fn words_for(view: View) -> [u32; 2] {
         entry_memo_put(&view, h, words);
     }
     words
+}
+
+/// The record words of the entry that holds this view of placed memory, if one
+/// does ([`entries`]).
+#[inline]
+pub(super) fn entry_found(
+    unordered: bool,
+    resource: &[u32; 14],
+    desc: &[u32; 16],
+) -> Option<[u32; 2]> {
+    entries::on()
+        .then(|| entries::find(&entries::placed_words_of(unordered, resource, desc)))
+        .flatten()
+}
+
+/// The view of entry `i` under `generation`, without the table's lock: `None`
+/// if that has to answer. (An entry whose [`live`] generation is another has
+/// moved on, or is free: it holds no such view.)
+pub(super) fn entry_read(i: u32, generation: u32) -> Option<Option<View>> {
+    if !entries::on() {
+        return None;
+    }
+    if live(i)? != generation {
+        return Some(None);
+    }
+    entries::view(i, generation).map(Some)
 }
 
 pub(super) fn views_read() -> std::sync::RwLockReadGuard<'static, Views> {

@@ -213,7 +213,7 @@ pub(super) fn set_viewport(l: This, v: [f32; 6]) {
 pub(super) fn set_scissor(l: This, r: [i32; 4]) {
     slot::<extern "system" fn(This, u32, *const [i32; 4])>(l, 0xb0)(l, 1, &r);
 }
-fn graphics_constants(l: This, root: u32, values: &[u32]) {
+pub(super) fn graphics_constants(l: This, root: u32, values: &[u32]) {
     slot::<extern "system" fn(This, u32, u32, *const u32, u32)>(l, 0x140)(
         l,
         root,

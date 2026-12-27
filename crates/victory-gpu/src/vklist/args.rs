@@ -52,12 +52,16 @@ pub(super) struct Args<'a> {
     pub(super) unknown: std::cell::Cell<Unknown>,
     /// Room for the stage's user-data words.
     pub(super) words: &'a std::cell::RefCell<Words>,
+    /// The recording's [`Side::tagged`].
+    pub(super) tagged: bool,
     /// Wave 12B: the recording's [`record_opt_on`] (the shader's
     /// [`StageFacts`] are read, not its translation walked).
     pub(super) opt: bool,
     /// Wave 28A: the recording's [`w28a_rec_opt`] (root views from
     /// [`StageFacts::views`]).
     pub(super) w28a: bool,
+    /// Binds that took a stage's plan ([`W28A_PLAN_BINDS`]).
+    pub(super) planned: std::cell::Cell<u64>,
 }
 
 impl Args<'_> {
@@ -170,7 +174,7 @@ impl Args<'_> {
             host_views(host, memory.is_some())?;
         }
         self.note_unwritten_tables(host);
-        if rec.crumbs_on() || victory_vk::list::card_time::on() {
+        if self.tagged {
             // Run 1117: a fault report names the call's shader (for a draw,
             // its last bound stage's). Card time (12-04) charges by it too.
             let tag = u64::from_str_radix(&shader.hash, 16).unwrap_or(0);
@@ -180,9 +184,10 @@ impl Args<'_> {
             }
         }
         let mut words = self.words.borrow_mut();
-        user_words_into(
+        user_words_by(
             &mut words,
             &host.user_data,
+            facts.map(|f| &f.runs[..]),
             layout.user_data_words as usize,
             self.roots,
             |h| self.heap_start(h),
@@ -210,10 +215,7 @@ impl Args<'_> {
             // Wave 28A: the shader's root views as found once: a title root
             // view goes straight to `bind_view` with its bias; the others
             // take the same tests as below.
-            std::thread_local! {
-                static PLANNED: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
-            }
-            add_batched(&W28A_PLAN_BINDS, &PLANNED, 64);
+            self.planned.set(self.planned.get() + 1);
             for v in f.views.iter() {
                 let Some(index) = view_index(layout, v.slot, v.kind) else {
                     continue;
@@ -414,7 +416,8 @@ impl Args<'_> {
         // GiBs of the title's CPU data, claimed as GPU writes for a UAV and
         // copied back stale (Neon review 12-03, runs 1172-1175).
         // `VICTORY_VK_ROOT_BY_BUFFER=0`: to the home's end, as before.
-        let left = if root_by_buffer() {
+        let on = view_switches();
+        let left = if on.by_buffer {
             extent.map_or(r.room, |(s, len)| r.room.min(s + len - address))
         } else {
             r.room
@@ -436,7 +439,7 @@ impl Args<'_> {
         }
         let left = match kind {
             RootViewKind::Cbv => left.min(1 << 16),
-            _ => left.min(root_view_cap()),
+            _ => left.min(on.cap),
         };
         if matches!(kind, RootViewKind::Cbv) {
             // Fix 2's survey: alignment and size of the title's root CBVs.
@@ -452,7 +455,7 @@ impl Args<'_> {
             (RootViewKind::Uav, false) => "root-uav-unknown",
         };
         let srv_unknown = matches!((kind, known), (RootViewKind::Srv, false));
-        if srv_unknown && root_srv_weak() {
+        if srv_unknown && on.srv_weak {
             // Past the D3D12 host's 4 MiB window, the pages under live
             // textures are left unbacked (`unknown_srv_split`).
             let (strong, weak) = unknown_srv_split(named);
@@ -470,7 +473,7 @@ impl Args<'_> {
         // `Aligned 16` with no branch, so a root CBV is always bound on 16
         // bytes (`root_cbv_at`).
         let at = if matches!(kind, RootViewKind::Cbv) {
-            root_cbv_at(at, victory_vk::desc::root_cbv_a16())
+            root_cbv_at(at, on.cbv_a16)
         } else {
             at
         };
@@ -526,7 +529,7 @@ impl Args<'_> {
                         );
                     }
                 }
-                match (known, root_uav_unknown()) {
+                match (known, on.uav_unknown) {
                     (false, 2) => null(rec),
                     (false, 1) => {
                         // Written, not claimed: later clamps stay inline.
@@ -535,7 +538,7 @@ impl Args<'_> {
                     }
                     _ => {
                         rec.note_gpu_write_as(
-                            Range::new(address, left.min(root_uav_cap())),
+                            Range::new(address, left.min(on.uav_cap)),
                             "root-uav",
                         );
                         rec.set_root_view_range(self.bind, stage, index, at, room);

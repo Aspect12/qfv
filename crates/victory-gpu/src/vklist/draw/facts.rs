@@ -1,0 +1,254 @@
+//! What a draw asks of its pipeline, found once a recording for each
+//! (`VICTORY_VK_DRAW_FACTS`, on; `=0`: at every change of pipeline, as before).
+//!
+//! In a dense scene two draws of three have another pipeline than the one
+//! before, but one that the recording drew with already. Each change read the
+//! pipeline's state, its stages, each stage's shader, that shader's translation,
+//! facts and hash: a dozen lines that the processor no longer had. All that a
+//! draw needs of them is here, with the pipeline that was resolved, in three.
+//!
+//! Invariant: a pipeline that a recording drew with is alive until the list has
+//! run (as for [`PipeCache`]), so an entry holds for the recording it is of.
+
+use super::*;
+
+/// The switch, read at a recording's begin.
+pub(in crate::vklist) fn draw_facts_on() -> bool {
+    crate::toggled!("VICTORY_VK_DRAW_FACTS", on)
+}
+
+/// What a draw asks of a graphics pipeline whose stages all have a shader.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(in crate::vklist) struct DrawFacts {
+    /// The vertex slots that the input layout reads.
+    pub(super) used: u32,
+    /// Stages.
+    pub(super) stages: u8,
+    /// It has a mesh stage.
+    pub(super) mesh: bool,
+    /// It declares rectangles.
+    pub(super) rect: bool,
+    /// A decoration-bake shader is among its own.
+    pub(super) bake: bool,
+    /// It is the mirrors' TAA ([`mirror_cbv`]).
+    pub(super) mirror: bool,
+    /// Some shader reaches a UAV through a table.
+    pub(super) table_uavs: bool,
+    /// Every shader has a translation.
+    pub(super) translated: bool,
+    /// [`facts_uav_roots`].
+    pub(super) uav_roots: Option<u64>,
+    /// Per stage, the index of its shader.
+    pub(super) shader: [u8; MEMO_STAGES],
+}
+
+impl DrawFacts {
+    fn of(this: This) -> Option<DrawFacts> {
+        let vk = crate::pipeline::vk_of(this)?;
+        let shaders = crate::pipeline::shaders_of(this);
+        let stages = vk.stages();
+        if stages.is_empty() || stages.len() > MEMO_STAGES || shaders.len() > usize::from(u8::MAX) {
+            return None;
+        }
+        let mut shader = [0; MEMO_STAGES];
+        for (to, p) in shader.iter_mut().zip(stages) {
+            // (No two stages' names begin alike: one byte, not a string.)
+            let first = |name: &str| name.as_bytes().first().copied();
+            let name = first(stage_name(p.stage));
+            *to = shaders.iter().position(|s| first(s.stage) == name)? as u8;
+        }
+        let state = vk.state();
+        Some(DrawFacts {
+            used: state
+                .map_or(&[][..], |s| &s.inputs[..])
+                .iter()
+                .filter(|e| e.slot < 32)
+                .fold(0, |m, e| m | 1 << e.slot),
+            stages: stages.len() as u8,
+            mesh: stages.iter().any(|s| s.stage == Stage::Mesh),
+            rect: state.is_some_and(|s| crate::vkpipe::is_rect_type(s.topology)),
+            bake: shaders.iter().any(|s| s.is_bake),
+            mirror: mirror_cbv::is_mirror_taa(shaders),
+            table_uavs: shaders
+                .iter()
+                .any(|s| s.vk_facts().is_none_or(|f| !f.table_uavs.is_empty())),
+            translated: shaders.iter().all(|s| s.translated().is_some()),
+            uav_roots: facts_uav_roots(shaders),
+            shader,
+        })
+    }
+}
+
+/// The pipeline last drawn with in one set of targets: their generation
+/// ([`Side::targets_gen`]), whether as rectangles, and it.
+type Drawn = (u64, bool, Pipeline);
+
+struct Entry {
+    pipeline: usize,
+    facts: DrawFacts,
+    drawn: Option<Drawn>,
+}
+
+/// A recording's [`DrawFacts`] by pipeline: the entries in the order they came,
+/// and a table of hashes that says where each is. (Two places a pipeline, of 64
+/// in all, were too few: with 48 pipelines in turn some met in one pair and were
+/// found and resolved again at every draw.)
+///
+/// The room of both is kept from recording to recording.
+pub(in crate::vklist) struct FactsCache {
+    entries: Vec<Entry>,
+    /// Per place: 0, or an index into `entries` and one. Made with the first
+    /// entry.
+    places: Vec<u16>,
+    /// The entry that [`FactsCache::get`] found or made last.
+    at: usize,
+}
+
+const PLACES: usize = 1024;
+/// Entries of a recording; a pipeline more, and it starts over.
+const MOST: usize = PLACES / 2;
+
+/// A pipeline's first place: from the high bits of the product, as pipelines
+/// lie at multiples of their size. The others are behind it.
+fn place(pipeline: usize) -> usize {
+    ((pipeline as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 54) as usize % PLACES
+}
+
+impl FactsCache {
+    pub(in crate::vklist) fn new() -> FactsCache {
+        FactsCache {
+            entries: Vec::new(),
+            places: Vec::new(),
+            at: 0,
+        }
+    }
+
+    pub(in crate::vklist) fn clear(&mut self) {
+        if !self.entries.is_empty() {
+            self.entries.clear();
+            self.places.fill(0);
+        }
+    }
+
+    /// The facts of `pipeline`, found now if this recording has not (`None`: it
+    /// is none that they are kept of).
+    #[inline]
+    pub(super) fn get(&mut self, pipeline: usize) -> Option<DrawFacts> {
+        // As the draw before.
+        if let Some(e) = self.entries.get(self.at)
+            && e.pipeline == pipeline
+        {
+            return Some(e.facts);
+        }
+        let mut p = place(pipeline);
+        // (Half of the places are empty: it ends.)
+        while let Some(&n) = self.places.get(p)
+            && n != 0
+        {
+            let at = usize::from(n) - 1;
+            if self.entries[at].pipeline == pipeline {
+                self.at = at;
+                return Some(self.entries[at].facts);
+            }
+            p = (p + 1) % PLACES;
+        }
+        self.keep(pipeline, DrawFacts::of(pipeline as This)?)
+    }
+
+    #[inline(never)]
+    fn keep(&mut self, pipeline: usize, facts: DrawFacts) -> Option<DrawFacts> {
+        if self.entries.len() == MOST {
+            self.clear();
+        }
+        self.places.resize(PLACES, 0);
+        let mut p = place(pipeline);
+        while self.places[p] != 0 {
+            p = (p + 1) % PLACES;
+        }
+        self.at = self.entries.len();
+        self.places[p] = self.at as u16 + 1;
+        self.entries.push(Entry {
+            pipeline,
+            facts,
+            drawn: None,
+        });
+        Some(facts)
+    }
+
+    /// The pipeline resolved for `pipeline`, which [`FactsCache::get`] was just
+    /// asked for, in the targets of generation `targets`.
+    #[inline]
+    pub(super) fn drawn(&self, pipeline: usize, targets: u64, rects: bool) -> Option<&Pipeline> {
+        let e = self.entries.get(self.at)?;
+        let (t, r, p) = e.drawn.as_ref()?;
+        (e.pipeline == pipeline && (*t, *r) == (targets, rects)).then_some(p)
+    }
+
+    /// `p` is what [`FactsCache::drawn`] was asked for.
+    pub(super) fn drew(&mut self, pipeline: usize, targets: u64, rects: bool, p: Pipeline) {
+        if let Some(e) = self.entries.get_mut(self.at)
+            && e.pipeline == pipeline
+        {
+            e.drawn = Some((targets, rects, p));
+        }
+    }
+}
+
+/// Whether none of the diagnostics that look at every draw is on: the watched
+/// textures and shaders, the readers of a texture, the UAV targets' log, the
+/// recorder's chain trace. (Each is of the environment.)
+pub(in crate::vklist) fn quiet() -> bool {
+    static QUIET: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *QUIET.get_or_init(|| {
+        !crate::vk_tex::alias_watch::on()
+            && watch().is_empty()
+            && readers_of().is_empty()
+            && !flip::uav_targets_on()
+            && !victory_vk::list::chain_trace::on()
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn facts(n: usize) -> DrawFacts {
+        DrawFacts {
+            used: n as u32,
+            stages: 2,
+            mesh: false,
+            rect: false,
+            bake: false,
+            mirror: false,
+            table_uavs: false,
+            translated: true,
+            uav_roots: Some(0),
+            shader: [0; MEMO_STAGES],
+        }
+    }
+
+    /// Each pipeline has its own facts, whatever came between, until the
+    /// recording ends; and one too many starts over.
+    #[test]
+    fn a_pipelines_facts_are_its_own_until_the_recording_ends() {
+        let mut c = FactsCache::new();
+        let at = |n: usize| 0x7ff0_0000 + n * 0x180;
+        for round in 0..3 {
+            for n in 0..MOST {
+                c.keep(at(n), facts(n + round));
+            }
+            for n in (0..MOST).rev().chain(0..MOST) {
+                assert_eq!(c.get(at(n)), Some(facts(n + round)));
+                assert!(c.drawn(at(n), 1, false).is_none());
+                assert!(c.drawn(at(n) + 1, 1, false).is_none());
+            }
+            if round == 1 {
+                c.keep(at(MOST), facts(7));
+                assert_eq!(c.entries.len(), 1);
+                assert_eq!(c.get(at(MOST)), Some(facts(7)));
+            }
+            c.clear();
+            assert!(c.entries.is_empty() && c.places.iter().all(|&p| p == 0));
+        }
+    }
+}

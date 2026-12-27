@@ -58,6 +58,12 @@
 //!   views) until the excess over the low mark is covered; [`keep`] lets
 //!   marked memory go. The cap's forced release is marked the same way,
 //!   oldest first, so it no longer depends on which key is judged when.
+//!
+//! **The queue (`VICTORY_VK_TIC_QUEUE`, on; `=0` off).** The threads that make
+//! and destroy views only leave a note of it ([`Note`], a push under a lock of its
+//! own). Whoever needs the answers ([`lock`]: the arena's judging) enters the
+//! notes first, in the order they were left. Before, a recording thread that
+//! made a view waited while the arena judged or [`prune`] went over every index.
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -260,6 +266,8 @@ struct Inner {
     /// reading lags the release, so a plan within [`PRESSURE_LAG`] of it
     /// counts them as already gone.
     pressure_marked: Option<(Instant, u64)>,
+    /// The notes' other buffer ([`enter_notes`]), empty.
+    spare: Vec<Note>,
 }
 
 /// W35: how long memory marked for the budget counts as freed.
@@ -270,18 +278,121 @@ fn inner() -> &'static Mutex<Inner> {
     I.get_or_init(|| Mutex::new(Inner::default()))
 }
 
+/// The records with every note entered.
 fn lock() -> std::sync::MutexGuard<'static, Inner> {
-    inner().lock().unwrap_or_else(|e| e.into_inner())
+    let mut g = inner().lock().unwrap_or_else(|e| e.into_inner());
+    enter_notes(&mut g);
+    g
+}
+
+/// What happened to a view, not yet in [`Inner`].
+#[derive(Clone, Copy)]
+enum Note {
+    /// [`leaving`]: the view, its image, its word.
+    Leaving(u64, u64, Option<u64>),
+    /// [`destroyed`].
+    Destroyed(u64, Instant),
+    /// [`born`].
+    Born(u64, Instant),
+    /// [`made_and_destroyed`]: the image and the word.
+    Dropped(u64, u64, Instant),
+}
+
+static NOTES: Mutex<Vec<Note>> = Mutex::new(Vec::new());
+
+/// Notes at which the thread that leaves one enters as many, the oldest, if
+/// nobody has the records. (Not all of them: when notes come faster than they
+/// are entered, one thread would do it for the others without an end.)
+const NOTES_MOST: usize = 1024;
+
+/// `VICTORY_VK_TIC_QUEUE` (default on).
+fn queue_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var("VICTORY_VK_TIC_QUEUE").map_or(true, |v| v.trim() != "0"))
+}
+
+fn leave(notes: &[Note]) {
+    leave_with(notes, queue_on());
+}
+
+fn leave_with(notes: &[Note], queue: bool) {
+    if !queue {
+        let mut g = lock();
+        notes.iter().for_each(|&n| enter(&mut g, n));
+        return;
+    }
+    let len = {
+        let mut q = NOTES.lock().unwrap_or_else(|e| e.into_inner());
+        q.extend_from_slice(notes);
+        q.len()
+    };
+    if len >= NOTES_MOST
+        && let Ok(mut g) = inner().try_lock()
+    {
+        let mut part = std::mem::take(&mut g.spare);
+        {
+            let mut q = NOTES.lock().unwrap_or_else(|e| e.into_inner());
+            let n = q.len().min(NOTES_MOST);
+            part.extend(q.drain(..n));
+        }
+        for n in part.drain(..) {
+            enter(&mut g, n);
+        }
+        g.spare = part;
+    }
+}
+
+/// Enters the notes left so far. With the records held throughout: notes taken
+/// earlier are entered earlier.
+fn enter_notes(g: &mut Inner) {
+    let mut notes = std::mem::take(&mut g.spare);
+    std::mem::swap(
+        &mut *NOTES.lock().unwrap_or_else(|e| e.into_inner()),
+        &mut notes,
+    );
+    for n in notes.drain(..) {
+        enter(g, n);
+    }
+    g.spare = notes;
+}
+
+fn enter(g: &mut Inner, note: Note) {
+    match note {
+        Note::Leaving(view, image, word) => {
+            if g.leaving.len() >= 1 << 20 {
+                g.leaving.clear();
+            }
+            g.leaving.insert(view, (image, word));
+        }
+        Note::Destroyed(view, now) => {
+            if let Some((image, word)) = g.leaving.remove(&view) {
+                note_freed(g, image, word, now);
+            }
+        }
+        Note::Born(word, now) => note_born(g, word, now),
+        Note::Dropped(image, word, now) => {
+            note_born(g, word, now);
+            note_freed(g, image, Some(word), now);
+        }
+    }
 }
 
 /// A view leaves a cache with descriptor word `word` (`None`: not readable);
 /// [`destroyed`] follows when it is destroyed.
 pub fn leaving(view: vk::ImageView, image: vk::Image, word: Option<u64>) {
-    let mut g = lock();
-    if g.leaving.len() >= 1 << 20 {
-        g.leaving.clear();
+    leave(&[Note::Leaving(view.as_raw(), image.as_raw(), word)]);
+}
+
+/// [`leaving`] for several views (view, image, word).
+pub fn leaving_many(views: &[(vk::ImageView, vk::Image, u64)]) {
+    if views.is_empty() {
+        return;
     }
-    g.leaving.insert(view.as_raw(), (image.as_raw(), word));
+    let notes: Vec<Note> = views
+        .iter()
+        .map(|&(v, i, w)| Note::Leaving(v.as_raw(), i.as_raw(), Some(w)))
+        .collect();
+    leave(&notes);
 }
 
 /// A view announced by [`leaving`] is destroyed now: its index is free.
@@ -291,19 +402,13 @@ pub fn destroyed(view: vk::ImageView) {
 
 /// [`destroyed`] at `now`.
 pub(crate) fn destroyed_at(view: vk::ImageView, now: Instant) {
-    let mut g = lock();
-    if let Some((image, word)) = g.leaving.remove(&view.as_raw()) {
-        note_freed(&mut g, image, word, now);
-    }
+    leave(&[Note::Destroyed(view.as_raw(), now)]);
 }
 
 /// A view made and destroyed at once (never handed out): its index was
 /// taken (a reuse) and is free again, naming `image`.
 pub fn made_and_destroyed(image: vk::Image, word: u64) {
-    let now = Instant::now();
-    let mut g = lock();
-    note_born(&mut g, word, now);
-    note_freed(&mut g, image.as_raw(), Some(word), now);
+    leave(&[Note::Dropped(image.as_raw(), word, Instant::now())]);
 }
 
 /// A view was made with descriptor word `word`: an index someone freed is
@@ -314,8 +419,7 @@ pub fn born(word: u64) {
 
 /// [`born`] at `now`.
 pub(crate) fn born_at(word: u64, now: Instant) {
-    let mut g = lock();
-    note_born(&mut g, word, now);
+    leave(&[Note::Born(word, now)]);
 }
 
 fn note_born(g: &mut Inner, word: u64, now: Instant) {
@@ -653,6 +757,111 @@ mod tests {
         leaving(v(view), i(img), Some(0xFFF0_0000 | tic));
         destroyed_at(v(view), at);
         lived_in(key, i(img));
+    }
+
+    /// The records after the same events, noted or entered at once.
+    #[test]
+    fn vk_cpu_tic_notes_are_entered_in_order() {
+        let _g = test_guard();
+        let t0 = Instant::now();
+        let run = |queue: bool| {
+            reset_for_tests();
+            let mut x = 0x9e37_79b9_7f4a_7c15u64;
+            for n in 0..20_000u64 {
+                x ^= x << 13;
+                x ^= x >> 7;
+                x ^= x << 17;
+                let (now, tic, img) = (t0 + Duration::from_millis(n), x % 700, x / 700 % 90);
+                let note = match x >> 40 & 3 {
+                    0 => Note::Born(tic, now),
+                    1 => Note::Dropped(img, tic, now),
+                    2 => Note::Leaving(n % 64, img, Some(tic)),
+                    _ => Note::Destroyed(x >> 50 & 63, now),
+                };
+                leave_with(&[note], queue);
+            }
+            let g = lock();
+            let mut tics: Vec<_> = g
+                .tics
+                .iter()
+                .map(|(k, t)| (*k, t.image, t.freed, t.reused))
+                .collect();
+            tics.sort_unstable();
+            let mut images: Vec<_> = g.images.clone().into_iter().collect();
+            images.sort_unstable();
+            let mut leaving: Vec<_> = g.leaving.clone().into_iter().collect();
+            leaving.sort_unstable();
+            (tics, images, leaving)
+        };
+        let (noted, at_once) = (run(true), run(false));
+        assert!(noted == at_once && !noted.0.is_empty());
+        reset_for_tests();
+    }
+
+    /// Threads that make and destroy views while the arena judges its memory.
+    /// Run alone: `--release -- --ignored --nocapture bench_tic_notes`.
+    #[test]
+    #[ignore = "a benchmark"]
+    fn bench_tic_notes() {
+        use std::sync::atomic::Ordering::Relaxed;
+        let _g = test_guard();
+        for (threads, every_us, queue) in [1u64, 6, 8]
+            .into_iter()
+            .flat_map(|t| [200, 20].map(|us| (t, us)))
+            .flat_map(|(t, us)| [false, true].map(|q| (t, us, q)))
+        {
+            {
+                reset_for_tests();
+                let stop = AtomicBool::new(false);
+                let out = std::thread::scope(|s| {
+                    let stop = &stop;
+                    s.spawn(move || {
+                        while !stop.load(Relaxed) {
+                            for key in 0..200 {
+                                lived_in(key, i(key));
+                                keep_with(key, 1, Instant::now(), true);
+                            }
+                            std::thread::sleep(Duration::from_micros(500));
+                        }
+                    });
+                    let all: Vec<_> = (0..threads)
+                        .map(|t| {
+                            s.spawn(move || {
+                                let (mut n, mut most) = (0u64, Duration::ZERO);
+                                let mut sum = Duration::ZERO;
+                                while !stop.load(Relaxed) {
+                                    let tic = (t << 16) + n % 20_000;
+                                    let note = Note::Dropped(n % 200, tic, Instant::now());
+                                    let at = Instant::now();
+                                    leave_with(&[note], queue);
+                                    let took = at.elapsed();
+                                    n += 1;
+                                    sum += took;
+                                    most = most.max(took);
+                                    while at.elapsed() < Duration::from_micros(every_us) {
+                                        std::hint::spin_loop();
+                                    }
+                                }
+                                (n, sum, most)
+                            })
+                        })
+                        .collect();
+                    std::thread::sleep(Duration::from_secs(2));
+                    stop.store(true, Relaxed);
+                    all.into_iter()
+                        .map(|t| t.join().unwrap())
+                        .collect::<Vec<_>>()
+                });
+                let n: u64 = out.iter().map(|o| o.0).sum();
+                let sum: Duration = out.iter().map(|o| o.1).sum();
+                eprintln!(
+                    "queue={queue} threads={threads}, a view each {every_us} us: {:.0} ns a view, longest {:?}",
+                    sum.as_nanos() as f64 / n as f64,
+                    out.iter().map(|o| o.2).max().unwrap()
+                );
+            }
+        }
+        reset_for_tests();
     }
 
     /// W35, the 12-12 intro -> prologue logs (`freed_forced=0` at 1,851 MB

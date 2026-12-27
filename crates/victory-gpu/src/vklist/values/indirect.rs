@@ -28,8 +28,11 @@ impl IndirectAddrEntry {
 }
 
 std::thread_local! {
-    static INDIRECT_ADDR_CACHE: std::cell::Cell<([IndirectAddrEntry; 4], usize)> =
-        const { std::cell::Cell::new(([IndirectAddrEntry::EMPTY; 4], 0)) };
+    /// The entries, each in a cell of its own (a look copies the one it finds,
+    /// not all of them), and the place of the next.
+    static INDIRECT_ADDR_CACHE: [std::cell::Cell<IndirectAddrEntry>; 4] =
+        const { [const { std::cell::Cell::new(IndirectAddrEntry::EMPTY) }; 4] };
+    static INDIRECT_ADDR_NEXT: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 #[inline]
@@ -42,9 +45,8 @@ fn resolve_indirect(
     let end = address.saturating_add(len);
     let seq = snap.seq();
     if let Ok(Some(hit)) = INDIRECT_ADDR_CACHE.try_with(|c| {
-        let (entries, _) = c.get();
-        entries
-            .iter()
+        c.iter()
+            .map(std::cell::Cell::get)
             .find(|e| e.seq == seq && address >= e.lo && end <= e.hi)
             .map(|e| {
                 let delta = address - e.lo;
@@ -56,16 +58,16 @@ fn resolve_indirect(
     if let Ok((r, lo, hi, base_card)) = snap.resolve_with_bounds(address, len) {
         let base_offset = r.offset.saturating_sub(address - lo);
         let _ = INDIRECT_ADDR_CACHE.try_with(|c| {
-            let (mut entries, next) = c.get();
-            entries[next & 3] = IndirectAddrEntry {
+            let next = INDIRECT_ADDR_NEXT.get();
+            INDIRECT_ADDR_NEXT.set(next.wrapping_add(1));
+            c[next & 3].set(IndirectAddrEntry {
                 seq,
                 lo,
                 hi,
                 base_card,
                 buffer: r.buffer,
                 base_offset,
-            };
-            c.set((entries, next.wrapping_add(1)));
+            });
         });
         return Ok((r.address, r.buffer, r.offset));
     }

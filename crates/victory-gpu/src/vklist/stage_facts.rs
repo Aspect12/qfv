@@ -68,6 +68,8 @@ pub(crate) struct StageFacts {
     /// Wave 28A: every root view is a title slot or the strides table, so
     /// [`host_views`] passes whatever the switches (not asked per bind).
     pub(crate) plain_views: bool,
+    /// Its user data with the constants that lie together joined.
+    pub(super) runs: Box<[WordRun]>,
 }
 
 impl StageFacts {
@@ -104,6 +106,7 @@ impl StageFacts {
             uav_roots,
             views: Box::new([]),
             plain_views: false,
+            runs: word_runs(&host.user_data),
         };
         facts.views = view_slots(host)
             .into_iter()

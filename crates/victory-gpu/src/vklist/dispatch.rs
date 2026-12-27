@@ -110,6 +110,9 @@ impl Side {
         if p.binds != 0 {
             count(C::StageBinds, p.binds);
         }
+        if p.planned != 0 {
+            W28A_PLAN_BINDS.fetch_add(p.planned, Relaxed);
+        }
         if p.kept != 0 {
             count(C::StageKept, p.kept);
         }
@@ -156,6 +159,8 @@ impl Side {
             twin_fresh,
             split_marks,
             words,
+            bind_memo,
+            tagged,
             ..
         } = self;
         let w17a = *w17a;
@@ -285,7 +290,7 @@ impl Side {
         // T2.7: the last complete bind of this pipeline under these heaps
         // gave the recorder what this one would, unless a root it reads was
         // set since (`BindMemo`; per-call tags want every bind).
-        let memo_on = bind_memo_on() && !rec.crumbs_on() && !victory_vk::list::card_time::on();
+        let memo_on = *bind_memo && !*tagged;
         let memo = &mut memo[1];
         let partial = memo.start(memo_on, *pipeline, *heaps_gen, 1);
         let mut masks = memo.stages();
@@ -300,14 +305,17 @@ impl Side {
                 missed: Default::default(),
                 unknown: Default::default(),
                 words: &*words,
+                tagged: *tagged,
                 opt,
                 w28a,
+                planned: Default::default(),
             };
             if let Err(why) = args.bind_stage(snap, rec, Stage::Compute, shader, root) {
                 skip_shaders(why, "dispatch", &[shader.hash.as_str()]);
                 return;
             }
             pend.binds += 1;
+            pend.planned += args.planned.get();
             memo.unknown_views(0, None, args.unknown.get());
             masks[0] = if args.missed.get() {
                 None

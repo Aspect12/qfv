@@ -367,3 +367,90 @@ fn vk_cpu_wait_pipelines_env_honors_standard_and_larp_switches() {
     };
     assert!(wait_pipelines_from(both));
 }
+
+// A stage's words by its runs are the words looked up one by one, for user data in any
+// order and roots of any kind, set or not.
+#[test]
+fn vk_cpu_user_words_by_runs_are_those_looked_up_one_by_one() {
+    let mut x = 0x5EED_u64;
+    let mut below = |n: u64| {
+        x ^= x << 13;
+        x ^= x >> 7;
+        x ^= x << 17;
+        x % n
+    };
+    let (mut joined, mut all) = (0, 0);
+    for _ in 0..3000 {
+        let n = below(14) as u32;
+        let (mut slot, mut dword, mut index) = (0, 0, 0);
+        let data: Vec<UserData> = (0..n)
+            .map(|_| {
+                (dword, index) = (dword + 1, index + 1);
+                if below(4) == 0 {
+                    (slot, dword) = (below(5) as u8, below(6) as u32);
+                }
+                if below(9) == 0 {
+                    index = below(20) as u32;
+                }
+                let root = match below(8) {
+                    0 => RootType::Table,
+                    1 => RootType::Other(USER_VIEW_BIAS),
+                    2 => RootType::Other(USER_MEMORY_BASE),
+                    _ => RootType::Constants,
+                };
+                user(index, slot, root, dword)
+            })
+            .collect();
+        let roots: Vec<Root> = (0..below(5))
+            .map(|_| match below(5) {
+                0 => Root::None,
+                1 => Root::Table(0x1000 + below(64) * 32),
+                2 => Root::View(0x2000 + below(64)),
+                _ => Root::Constants((0..below(9) as u32).map(|i| 100 + i).collect()),
+            })
+            .collect();
+        let len = below(20) as usize;
+        let base = (below(2) == 0).then_some(77);
+        let heap = |h: u64| (h < 0x1400).then_some(0x1000);
+        let one = user_words(&data, len, &roots, heap, |_| None, base);
+        let runs = word_runs(&data);
+        (joined, all) = (joined + data.len() - runs.len(), all + data.len());
+        // (What it held before is of no matter.)
+        let mut by = user_words(&[], 30, &[], heap, |_| None, None).unwrap();
+        by.words.fill(9);
+        let done = user_words_by(
+            &mut by,
+            &data,
+            Some(&runs),
+            len,
+            &roots,
+            heap,
+            |_| None,
+            base,
+        );
+        assert_eq!(done.err(), one.as_ref().err().copied());
+        if let Ok(one) = one {
+            assert_eq!(by, one, "{data:?} over {roots:?}");
+        }
+    }
+    assert!(joined * 6 > all, "{joined} of {all}");
+}
+
+// `draw::facts` finds a stage's shader by the first letter of its name.
+#[test]
+fn vk_cpu_no_two_stages_begin_alike() {
+    let mut names = vec!["domain", "hull"];
+    names.extend(
+        [
+            Stage::Vertex,
+            Stage::Pixel,
+            Stage::Compute,
+            Stage::Geometry,
+            Stage::Mesh,
+            Stage::Amplification,
+        ]
+        .map(stage_name),
+    );
+    let first: std::collections::BTreeSet<u8> = names.iter().map(|n| n.as_bytes()[0]).collect();
+    assert_eq!(first.len(), names.len());
+}

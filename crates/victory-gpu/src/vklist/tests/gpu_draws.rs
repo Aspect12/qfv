@@ -259,3 +259,67 @@ fn gpu_vk_a_quad_mask_leaves_out_pixels_then_draws() {
     }
     vvl_clean();
 }
+
+// The recording that keeps each pipeline's facts (`draw::facts`) draws what the one
+// before did: pipelines in turn, targets of another format between them, in a list that
+// is recorded again after some of its pipelines were let go and others made.
+#[test]
+fn gpu_vk_dense_pipelines_in_turn_draw_with_their_own_facts() {
+    if !in_vk() {
+        return;
+    }
+    let b = backend();
+    let (rgba, bgra) = (render_target(28), render_target(87));
+    let (mut m0, mut m1) = (Vec::new(), Vec::new());
+    let (h0, h1) = (
+        make_rtv(rgba, Some([28, 4, 0, 0, 0, 0]), &mut m0),
+        make_rtv(bgra, None, &mut m1),
+    );
+    let a = allocator();
+    let l = new_list(a, std::ptr::null());
+    assert_eq!(close(l), S_OK);
+    let before = counts();
+    let mut fast = REC_SPLIT[SP_PIPE_FAST].load(Relaxed);
+    for round in 0..3 {
+        let psos: Vec<This> = (0..5)
+            .map(|n| triangle_pso(&format!("facts {round} {n}")))
+            .collect();
+        assert_eq!(reset(l, a, psos[0]), S_OK);
+        set_viewport(l, [0.0, 0.0, 64.0, 64.0, 0.0, 1.0]);
+        set_scissor(l, [0, 0, 64, 64]);
+        set_topology(l, 4);
+        let last = |round: u32| color(0.0, (round % 2) as f32, 1.0, 1.0);
+        for (i, h) in [&h0, &h1, &h0].into_iter().enumerate() {
+            set_targets(l, h);
+            for n in 0..20 {
+                set_pipeline(l, psos[(n + i) % 5]);
+                let c = if n == 19 {
+                    last(round)
+                } else {
+                    color(1.0, 0.0, 0.0, 1.0)
+                };
+                full_triangle(l, c);
+            }
+        }
+        assert_eq!(close(l), S_OK);
+        run(&[l]);
+        // (Blue and green change places in neither; red and blue do.)
+        let g = (round % 2) as u8 * 255;
+        assert_eq!(texel(&read_back(b, rgba), 9, 9), [0, g, 255, 255]);
+        assert_eq!(texel(&read_back(b, bgra), 9, 9), [255, g, 0, 255]);
+        for p in psos {
+            assert_eq!(release(p), 0);
+        }
+        let now = REC_SPLIT[SP_PIPE_FAST].load(Relaxed);
+        // (Three of the five may share two places.)
+        assert!(now - fast >= 18, "{} by the facts", now - fast);
+        fast = now;
+    }
+    let after = counts();
+    assert_eq!(after.draws - before.draws, 180);
+    assert_eq!(after.skipped, before.skipped, "nothing skipped");
+    for o in [l, a, rgba, bgra] {
+        assert_eq!(release(o), 0);
+    }
+    vvl_clean();
+}

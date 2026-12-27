@@ -42,8 +42,10 @@ pub mod clamp_pool;
 pub mod indirect;
 pub mod indirect_vis;
 mod lean;
+mod named;
 mod programs;
 pub mod rgb9e5;
+mod rooms;
 /// DLSS Ray Reconstruction's guides and the SR/RR bias mask (Wave C).
 pub mod rr_guides;
 pub mod rv_ring;
@@ -2842,14 +2844,14 @@ struct RvRec {
 }
 
 impl RvRec {
-    fn new() -> RvRec {
+    fn new(shadow: Vec<u8>) -> RvRec {
         RvRec {
             have: false,
             ring: 0,
             at: 0,
             valid: 0,
             content: [(0, 0); crate::shader::layout::ROOT_VIEW_BINDINGS as usize],
-            shadow: Vec::new(),
+            shadow,
         }
     }
 }
@@ -2863,7 +2865,7 @@ type VertexView = (vk::Buffer, u64, u64, u64);
 struct Shadow {
     // What the title set.
     pipeline: [Option<Pipeline>; 2],
-    args: [[StageArgs; 6]; 2],
+    args: rooms::ArgsTable,
     colors: Vec<ColorTarget>,
     depth: Option<DepthTarget>,
     viewports: Vec<vk::Viewport>,
@@ -2904,14 +2906,15 @@ struct Shadow {
 }
 
 impl Shadow {
-    fn new() -> Shadow {
+    fn new(rooms: &mut rooms::Rooms) -> Shadow {
+        use std::mem::take;
         Shadow {
             pipeline: [None; 2],
-            args: [[StageArgs::default(); 6]; 2],
-            colors: Vec::with_capacity(MAX_TARGETS),
+            args: take(&mut rooms.args),
+            colors: take(&mut rooms.colors),
             depth: None,
-            viewports: Vec::with_capacity(16),
-            scissors: Vec::with_capacity(16),
+            viewports: take(&mut rooms.viewports),
+            scissors: take(&mut rooms.scissors),
             topology: vk::PrimitiveTopology::TRIANGLE_LIST,
             blend: [1.0; 4],
             stencil_ref: 0,
@@ -3341,7 +3344,11 @@ pub struct Recorder {
     pass_dirty: bool,
     gpu_writes: Vec<victory_mem::Range>,
     named: Vec<victory_mem::Range>,
+    named_pages: named::NamedPages,
     named_weak: Vec<victory_mem::Range>,
+    /// None of the switches that look at every name, write and call is on
+    /// ([`lean::quiet`], asked once a recording).
+    quiet: bool,
     /// Strong names whose length is our guess (`strong::UNKNOWN_SRV`).
     named_unknown: Vec<victory_mem::Range>,
     staged: Vec<Ticket>,
@@ -3630,6 +3637,17 @@ impl Drop for Recorder {
             }
         }
         self.counts.add();
+        {
+            use std::mem::take;
+            rooms::give_back(rooms::Rooms {
+                args: take(&mut self.st.args),
+                named: take(&mut self.named_pages),
+                shadows: self.rv.each_mut().map(|r| take(&mut r.shadow)),
+                colors: take(&mut self.st.colors),
+                viewports: take(&mut self.st.viewports),
+                scissors: take(&mut self.st.scissors),
+            });
+        }
         // A list abandoned without `finish`: its arena is free again (its
         // buffers were never submitted; the pool's reset thread resets it).
         if let Some(mut a) = self.arena.take() {
@@ -3721,6 +3739,7 @@ impl Recorder {
             }
         };
         let limits = &dev.props.limits;
+        let mut rooms = rooms::take();
         static SEQ: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(1);
         // Boxed (WPR 1684: the ~14 KB recorder was memcpy'd at each list's
         // begin, close and discard); it stays at this address until dropped.
@@ -3753,14 +3772,15 @@ impl Recorder {
             pass_dirty: false,
             gpu_writes: Vec::new(),
             named: Vec::new(),
+            named_pages: std::mem::take(&mut rooms.named),
             named_weak: Vec::new(),
             named_unknown: Vec::new(),
             staged: Vec::new(),
             counters: ListCounters::default(),
-            rv: [RvRec::new(), RvRec::new()],
+            rv: std::mem::take(&mut rooms.shadows).map(RvRec::new),
             rv_clean: [false; 2],
             rv_limit: u64::from(limits.max_storage_buffer_range),
-            st: Shadow::new(),
+            st: Shadow::new(&mut rooms),
             max_fb: (limits.max_framebuffer_width, limits.max_framebuffer_height),
             precise_ok: dev.feats.core.features.occlusion_query_precise == vk::TRUE,
             pass_open: false,
@@ -3780,6 +3800,7 @@ impl Recorder {
             pass_work: 0,
             seg_work: 0,
             deferred_values: Vec::new(),
+            quiet: lean::quiet(),
             record_opt: record_opt_default(),
             heap_binds: [0; 2],
             w28a: w28a_default(),
@@ -3854,12 +3875,19 @@ impl Recorder {
     /// The frontend: the list names title range `r` (see the module notes).
     pub fn note_named(&mut self, r: victory_mem::Range) {
         crate::trace_hook::named(r.start, r.end.saturating_sub(r.start));
-        push_unless_last(&mut self.named, r);
+        self.named_pages.push(&mut self.named, r);
     }
 
     /// [`note_named`](Self::note_named), counting the pages per naming site
     /// (`VICTORY_VK_NAMED_SITES=1`).
     pub fn note_named_as(&mut self, r: victory_mem::Range, site: &'static str) {
+        if self.quiet {
+            // (The names of 1 to 16 MiB are looked at, below.)
+            let small = r.end.saturating_sub(r.start) <= 1 << 20;
+            if small && site != crate::mem::sparse::strong::UNKNOWN_SRV {
+                return self.note_named(r);
+            }
+        }
         if crate::vram::named_sites_on() {
             crate::vram::note_named_site(r.start, r.end.saturating_sub(r.start), site);
         }
@@ -3916,10 +3944,12 @@ impl Recorder {
     /// [`note_gpu_write`](Self::note_gpu_write), remembering which kind of
     /// write named `r` for the copy-back check (`VICTORY_VK_CB_VERIFY=1`).
     pub fn note_gpu_write_as(&mut self, r: victory_mem::Range, site: &'static str) {
-        if crate::mem::copyback::verify_on() {
-            crate::mem::copyback::note_write_site(r, site);
+        if !self.quiet {
+            if crate::mem::copyback::verify_on() {
+                crate::mem::copyback::note_write_site(r, site);
+            }
+            watch_write(r, site);
         }
-        watch_write(r, site);
         crate::mem::sparse::strong::kinds::note(r, site);
         self.note_gpu_write(r);
     }
@@ -5173,7 +5203,7 @@ impl Recorder {
             vk::PipelineBindPoint::COMPUTE => Bind::Compute,
             _ => Bind::Graphics,
         });
-        if self.st.pipeline[b] != Some(*p) {
+        if self.st.pipeline[b].as_ref() != Some(p) {
             self.st.pipeline[b] = Some(*p);
             self.st.facts[b] = lean::Facts::of(p, self.needs_rv(p));
             self.st.push_whole[b] = true;
@@ -5197,7 +5227,7 @@ impl Recorder {
         if first >= end {
             return;
         }
-        let dst = &mut self.st.args[b][stage as usize].words[first..end];
+        let dst = &mut self.st.args.stage(b, stage as usize).words[first..end];
         let src = &words[..end - first];
         if dst != src {
             dst.copy_from_slice(src);
@@ -5218,7 +5248,7 @@ impl Recorder {
             (index as usize) < MAX_VIEWS,
             "root view past the push block"
         );
-        let args = &mut self.st.args[b][stage as usize];
+        let args = self.st.args.stage(b, stage as usize);
         let i = index as usize;
         if i >= MAX_VIEWS {
             return;
@@ -5263,7 +5293,7 @@ impl Recorder {
             (index as usize) < MAX_VIEWS,
             "root view past the push block"
         );
-        let args = &mut self.st.args[b][stage as usize];
+        let args = self.st.args.stage(b, stage as usize);
         let i = index as usize;
         if i >= MAX_VIEWS {
             return;
@@ -5612,7 +5642,9 @@ impl Recorder {
         } else {
             stage_track::W_C
         });
-        self.card_mark(self.call_tag);
+        if !self.quiet {
+            self.card_mark(self.call_tag);
+        }
         if let Some(c) = &self.crumbs {
             let m = crate::sync::crumb(self.seq, self.segments.len() as u32, self.calls);
             // SAFETY: recording; the marker is an opaque value the driver
@@ -5671,7 +5703,9 @@ impl Recorder {
         if self.flush_compute() {
             self.crumb();
             self.card_groups(u64::from(x) * u64::from(y) * u64::from(z));
-            chain_trace::note(|| format!("dispatch {x}x{y}x{z} cb={:?}", self.cb));
+            if !self.quiet {
+                chain_trace::note(|| format!("dispatch {x}x{y}x{z} cb={:?}", self.cb));
+            }
             // SAFETY: recording outside a pass with the state emitted above.
             unsafe { self.dev.cmd_dispatch(self.cb, x, y, z) };
         } else {
@@ -5777,7 +5811,9 @@ impl Recorder {
         if max_count == 0 {
             return;
         }
-        chain_trace::note(|| format!("indirect {kind:?} max {max_count} (direct)"));
+        if !self.quiet {
+            chain_trace::note(|| format!("indirect {kind:?} max {max_count} (direct)"));
+        }
         self.seg_work += 1;
         // T2.6b: arguments may come from a value write just before (the
         // console's command processor runs both in order).
@@ -5791,26 +5827,9 @@ impl Recorder {
         } else {
             None
         };
-        // T2.7 (uProf 1777: `indirect_direct` 9% L1 misses): the five render
-        // workers added each call to one shared line; this thread's count
-        // goes in 64 at a time (the counter is a 10 s log line's).
-        {
-            std::thread_local! {
-                static HERE: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
-            }
-            let n = HERE
-                .try_with(|h| {
-                    let n = h.get() + 1;
-                    h.set(if n >= 64 { 0 } else { n });
-                    if n >= 64 { n } else { 0 }
-                })
-                .unwrap_or(1);
-            if n != 0 {
-                CLAMP_DIAG[2].fetch_add(n, std::sync::atomic::Ordering::Relaxed);
-            }
-        }
+        // (Counts of 10 s lines, added when the recording ends.)
+        self.counts.direct += 1;
         self.crumb();
-        indirect_vis::count(indirect_vis::Count::Calls);
         self.reads_indirect();
         let (args_buf, args_off) = args;
         match kind {
@@ -9835,14 +9854,8 @@ mod tests {
 /// 256, then powers of two).
 fn watch_write(r: victory_mem::Range, site: &'static str) {
     use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
-    static W: std::sync::OnceLock<Option<(u64, u64)>> = std::sync::OnceLock::new();
     static N: AtomicU64 = AtomicU64::new(0);
-    let Some((a, z)) = *W.get_or_init(|| {
-        let v = std::env::var("VICTORY_VK_WATCH_WRITE").ok()?;
-        let (a, z) = v.split_once('-')?;
-        let p = |x: &str| u64::from_str_radix(x.trim().trim_start_matches("0x"), 16).ok();
-        Some((p(a)?, p(z)?))
-    }) else {
+    let Some((a, z)) = watched_write() else {
         return;
     };
     if r.start < z && r.end > a {
@@ -9857,4 +9870,15 @@ fn watch_write(r: victory_mem::Range, site: &'static str) {
             );
         }
     }
+}
+
+/// The range of `VICTORY_VK_WATCH_WRITE`.
+fn watched_write() -> Option<(u64, u64)> {
+    static W: std::sync::OnceLock<Option<(u64, u64)>> = std::sync::OnceLock::new();
+    *W.get_or_init(|| {
+        let v = std::env::var("VICTORY_VK_WATCH_WRITE").ok()?;
+        let (a, z) = v.split_once('-')?;
+        let p = |x: &str| u64::from_str_radix(x.trim().trim_start_matches("0x"), 16).ok();
+        Some((p(a)?, p(z)?))
+    })
 }
