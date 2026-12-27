@@ -423,6 +423,33 @@ unsafe fn get_write_watch(f: usize, t: usize, buf: &mut [usize]) -> (usize, usiz
 struct HelperDrain {
     ww: Vec<usize>,
     dirty: Vec<u64>,
+    /// The pages that the last drain found.
+    last: Vec<u64>,
+}
+
+/// `[pages found by the helper's drains, of these the last drain's too]` since
+/// the last line.
+///
+/// Every page found is one page fault of whoever wrote it: the kernel can tell a
+/// second write only after its bit was reset. A bit left standing says nothing,
+/// so the page would have to be copied unasked, over what a shader may have
+/// written there since. Fewer faults thus take fewer drains, and `again` is the
+/// most that these could save; the rest was written once between two drains.
+#[cfg(windows)]
+static WW_PAGES: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
+/// The pages of `dirty`, and those of them that are in `last`, which is `dirty`
+/// afterwards.
+#[cfg(any(windows, test))]
+fn count_again(dirty: &[u64], last: &mut Vec<u64>) -> (u64, u64) {
+    last.resize(dirty.len(), 0);
+    let mut n = (0, 0);
+    for (d, l) in dirty.iter().zip(last) {
+        n.0 += u64::from(d.count_ones());
+        n.1 += u64::from((d & *l).count_ones());
+        *l = *d;
+    }
+    n
 }
 
 #[cfg(windows)]
@@ -459,6 +486,9 @@ impl HelperDrain {
                 self.dirty[p >> 6] |= 1 << (p & 63);
             }
         }
+        let (pages, again) = count_again(&self.dirty, &mut self.last);
+        WW_PAGES[0].fetch_add(pages, Relaxed);
+        WW_PAGES[1].fetch_add(again, Relaxed);
         let mut h = VK_RING_DIRTY_HUB.lock();
         if let Some(hub) = h.as_mut() {
             let to = hub.desc_dirty.iter_mut().zip(&mut hub.vram_dirty);
@@ -797,7 +827,7 @@ fn prefetch_lock() -> std::sync::MutexGuard<'static, Prefetch> {
 fn prefetch_report() -> String {
     let d: [u64; 10] = std::array::from_fn(|i| PREFETCH_DIAG[i].swap(0, Relaxed));
     format!(
-        "ww_async=on={} kicks={} early_kicks={} left={} left_asked={} drains={} drain_ms={:.0} used={} ready={} ring_ww_wait_ms={:.1} timeouts={} wait_cap_us={}",
+        "ww_async=on={} kicks={} early_kicks={} left={} left_asked={} drains={} drain_ms={:.0} used={} ready={} ring_ww_wait_ms={:.1} timeouts={} wait_cap_us={} pages={} again={}",
         ring_ww_async(),
         d[0],
         d[6],
@@ -809,7 +839,9 @@ fn prefetch_report() -> String {
         d[7],
         d[4] as f64 / 1e6,
         d[5],
-        prefetch_wait().as_micros()
+        prefetch_wait().as_micros(),
+        WW_PAGES[0].swap(0, Relaxed),
+        WW_PAGES[1].swap(0, Relaxed)
     )
 }
 
@@ -1260,6 +1292,16 @@ mod tests {
         }
         ring_home_pretend(0, 0);
         assert!(!ring_inside(at, len));
+    }
+
+    #[test]
+    fn a_page_found_twice_in_a_row_counts_as_again() {
+        let mut last = Vec::new();
+        assert_eq!(count_again(&[0b1011, 1 << 63], &mut last), (4, 0));
+        assert_eq!(count_again(&[0b0110, 1 << 63], &mut last), (3, 2));
+        assert_eq!(count_again(&[0, 0], &mut last), (0, 0));
+        // Not in the last one, though in one before it.
+        assert_eq!(count_again(&[0b0110, 0], &mut last), (2, 0));
     }
 
     #[cfg(windows)]
