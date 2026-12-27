@@ -6,6 +6,8 @@
 //! The console's own flags (bit 24 and up) are dropped first.
 #![allow(clippy::not_unsafe_ptr_arg_deref)]
 
+mod digest;
+
 use std::ffi::{CStr, c_void};
 use std::sync::OnceLock;
 
@@ -124,6 +126,9 @@ fn restore_flags(blob: *mut c_void, flags: u32) {
             let field = at + 8 + 20;
             if let Some(old) = word(bytes, field) {
                 bytes[field..field + 4].copy_from_slice(&((old as u32) | flags).to_le_bytes());
+                // The host's deserializer refuses a blob whose digest is not
+                // its bytes'.
+                digest::seal(bytes);
                 static TOLD: std::sync::atomic::AtomicBool =
                     std::sync::atomic::AtomicBool::new(false);
                 if !TOLD.swap(true, std::sync::atomic::Ordering::Relaxed) {
@@ -430,6 +435,72 @@ mod tests {
             let mut blob = std::ptr::null_mut();
             assert_eq!(serialize(&desc, 1, &mut blob, &mut error), S_OK);
             assert_eq!(read(blob), kept);
+        }
+    }
+
+    /// A blob whose flags were written back is the one a host that takes the
+    /// flags makes itself, digest included: the host's deserializer refuses a
+    /// container whose digest is not its bytes'. (Windows 10 refuses the flags,
+    /// so there is nothing to compare with there.)
+    #[cfg(windows)]
+    #[test]
+    fn blobs_with_restored_flags_are_the_hosts_own() {
+        use windows::Win32::Graphics::Direct3D12::ID3D12RootSignatureDeserializer;
+        use windows::core::Interface;
+        // The bytes of a blob, which is let go.
+        let take = |blob: *mut c_void| {
+            let blob = blob.cast_const().cast::<Object>();
+            let data = slot::<extern "system" fn(This) -> *const u8>(blob, 0x18)(blob);
+            let size = slot::<extern "system" fn(This) -> usize>(blob, 0x20)(blob);
+            // SAFETY: the blob's bytes, alive until its release below.
+            let bytes = unsafe { std::slice::from_raw_parts(data, size) }.to_vec();
+            slot::<extern "system" fn(This) -> u32>(blob, 0x10)(blob);
+            bytes
+        };
+        let iid = ID3D12RootSignatureDeserializer::IID;
+        let iid = guid(iid.data1, iid.data2, iid.data3, iid.data4);
+        let deserialize = |bytes: &[u8]| {
+            let mut out = std::ptr::null_mut();
+            let made = create_deserializer(bytes.as_ptr(), bytes.len(), &iid, &mut out);
+            if made == S_OK {
+                // SAFETY: the host handed out this interface; released here.
+                drop(unsafe { ID3D12RootSignatureDeserializer::from_raw(out) });
+            }
+            made
+        };
+        static HOST: OnceLock<Option<usize>> = OnceLock::new();
+        let host = host_export(&HOST, c"D3D12SerializeRootSignature").unwrap();
+        // Root constants (type, register, space, count, visibility): 0 to 7 of
+        // them, for blobs of every length of a last block.
+        let parameters: [[u32; 8]; 7] = std::array::from_fn(|i| [1, 0, i as u32, 0, 1, 0, 0, 0]);
+        for (flags, count) in [0x1, 0x400, 0x800, 0xc01]
+            .into_iter()
+            .flat_map(|f| (0..=7).map(move |n| (f, n)))
+        {
+            let desc = Desc {
+                parameter_count: count,
+                parameters: parameters.as_ptr().cast(),
+                sampler_count: 0,
+                samplers: std::ptr::null(),
+                flags,
+            };
+            let (mut blob, mut error) = (std::ptr::null_mut(), std::ptr::null_mut());
+            assert_eq!(serialize(&desc, 1, &mut blob, &mut error), S_OK);
+            let ours = take(blob);
+            let mut sealed = ours.clone();
+            digest::seal(&mut sealed);
+            assert_eq!(ours, sealed, "{flags:#x}: the digest is of these bytes");
+            // SAFETY: the export has this signature.
+            let theirs = unsafe {
+                std::mem::transmute::<usize, Serialize>(host)(&desc, 1, &mut blob, &mut error)
+            };
+            if theirs != S_OK {
+                continue;
+            }
+            assert_eq!(ours, take(blob), "{flags:#x}");
+            assert_eq!(deserialize(&ours), S_OK, "{flags:#x}");
+            sealed[4] ^= 1;
+            assert_eq!(deserialize(&sealed), E_INVALIDARG, "{flags:#x}");
         }
     }
 }
