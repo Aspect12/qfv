@@ -4,6 +4,27 @@
 
 use super::*;
 
+/// `VICTORY_VK_BARRIER_LIST_FAST` (on; `=0`: every list as before): the title
+/// opens many lists only to record the barriers that are pending. The recorder
+/// of such a list is kept by the thread for the next one
+/// (`Recorder::begin_again`), its end skips what it cannot have
+/// ([`Side::close_barriers`]), a reset clears the bind memos only if something
+/// was bound, and a barrier call looks each texture up once
+/// (`copies::barriers`).
+pub(super) fn barrier_list_fast() -> bool {
+    #[cfg(test)]
+    match FAST.load(Relaxed) {
+        0 => return false,
+        1 => return true,
+        _ => {}
+    }
+    crate::toggled!("VICTORY_VK_BARRIER_LIST_FAST", on)
+}
+
+/// Tests: [`barrier_list_fast`] off (0) or on (1), else by the environment.
+#[cfg(test)]
+pub(super) static FAST: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(2);
+
 impl Side {
     /// Begins a recording (`Recorder::begin`), or fails the list.
     pub(super) fn begin(&mut self) {
@@ -38,7 +59,12 @@ impl Side {
         let heaps = self.b.heap.addrs(&self.b.samplers);
         let opt = self.opt;
         let w28a = self.w28a;
-        self.phase = match Recorder::begin_on(
+        let open = if barrier_list_fast() {
+            Recorder::begin_again
+        } else {
+            Recorder::begin_on
+        };
+        self.phase = match open(
             &self.b.dev,
             &self.b.arenas,
             &self.b.writer,
@@ -68,6 +94,7 @@ impl Side {
     /// last holder (this, or the last execution still running) gives the
     /// arena and the textures back.
     pub(super) fn discard(&mut self) {
+        self.note_binds();
         self.flush_counts();
         self.res_flush();
         drop(std::mem::replace(&mut self.phase, Phase::Submitted));
@@ -257,6 +284,69 @@ impl Side {
         crate::vkrt::record(b, snap, rec, rt, op);
     }
 
+    /// Whether a stage was bound since the counts were last added up: then the
+    /// memos are to be cleared at the next reset. (A root call changes its
+    /// generation; a bind that finishes no stage leaves a memo at its default.)
+    /// Before every [`Side::flush_counts`].
+    fn note_binds(&mut self) {
+        let p = &self.pend;
+        let bound = p.binds | p.kept | p.split[SP_KEPT_X] != 0;
+        if bound || self.memo.iter().any(|m| m.base.is_some()) {
+            self.unbound_at = None;
+        }
+    }
+
+    /// Whether this recording did nothing that [`Side::close`] has to look after:
+    /// no failure, no work counted, nothing deferred, nothing to read back.
+    fn only_barriers(&self) -> bool {
+        let p = &self.pend;
+        p.draws | p.dispatches | p.ns | p.binds | p.kept | p.planned == 0
+            && p.quads.iter().chain(&p.split).all(|&n| n == 0)
+            && self.failed.is_none()
+            && self.rt_pending.is_none()
+            && self.twin_pending.is_empty()
+            && self.held_clear.is_none()
+            && self.rr_pending.is_none()
+            && self.rr_keep.is_empty()
+            && self.rt.is_none()
+            && self.back.is_empty()
+            && self.back_bound.is_empty()
+            && self.alias_draw_uavs.is_empty()
+            && self.alias_bound.is_empty()
+            && self.res_draws == 0
+    }
+
+    /// [`Side::close`] of a recording that has [`Side::only_barriers`].
+    fn close_barriers(&mut self) {
+        if !matches!(self.phase, Phase::Open(_)) {
+            return;
+        }
+        let Phase::Open(rec) = std::mem::replace(&mut self.phase, Phase::Submitted) else {
+            return;
+        };
+        self.twin_fresh.clear();
+        self.phase = match rec.finish_barriers() {
+            Ok(r) => {
+                count(C::Recorded, 1);
+                self.holds_cap = self.holds.len().min(4096);
+                let holds = Arc::new(ListKeep {
+                    // (Drained: the list keeps the room.)
+                    held: self.holds.drain(..).collect(),
+                    alias: std::mem::take(&mut self.alias),
+                    backs: None,
+                });
+                // (Nothing to keep: no box for it.)
+                let some = !(holds.held.is_empty() && holds.alias.is_empty());
+                let keep = some.then(|| Box::new(holds.clone()) as Box<_>);
+                Phase::Closed(self.b.submit.executable(r, keep), holds)
+            }
+            Err(e) => {
+                tracing::error!(error = %e, "vk: a list recording cannot finish");
+                Phase::Failed(format!("finish: {e}"))
+            }
+        };
+    }
+
     /// `Reset[X]`: the old recording is dropped, a new one begins with
     /// `pipeline` bound and nothing else.
     pub(crate) fn reset(&mut self, pipeline: This) {
@@ -272,7 +362,13 @@ impl Side {
                 }
             }
         }
-        self.memo = Default::default();
+        // (4 KB, which a list of barriers left as they were.)
+        let as_reset = Some((self.roots_gen, self.vb_gen));
+        if !barrier_list_fast() || self.unbound_at != as_reset {
+            self.memo = Default::default();
+            self.vertex = [VertexView::default(); 32];
+            self.unbound_at = as_reset;
+        }
         self.last_used = None;
         self.heaps = [0; 2];
         self.pipeline = pipeline as usize;
@@ -280,7 +376,6 @@ impl Side {
         self.quad_mask = u64::MAX;
         self.topology = 0;
         self.index = IndexView::default();
-        self.vertex = [VertexView::default(); 32];
         self.targets.clear();
         self.targets_gen = self.targets_gen.wrapping_add(1);
         self.values = values::State::default();
@@ -294,6 +389,10 @@ impl Side {
     /// `Close`: the recording becomes a `Recorded` (or the list's error).
     pub(crate) fn close(&mut self) {
         let _t = RecTimer(1, std::time::Instant::now());
+        if barrier_list_fast() && self.only_barriers() {
+            return self.close_barriers();
+        }
+        self.note_binds();
         self.flush_counts();
         self.res_flush();
         // Wave 17A: what the recording deferred goes in before its end.

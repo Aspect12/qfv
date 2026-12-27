@@ -8,6 +8,8 @@ use crate::object::{HRESULT, Iid, S_OK, slot};
 use crate::queue::for_tests::{queue, signal_fence};
 use crate::test_card::{backend, in_vk, in_vk_with, title, vvl_clean};
 
+mod barrier_only;
+
 // --- pure helpers ----------------------------------------------------------------------
 
 fn extent(width: u32, height: u32, depth: u32) -> vk::Extent3D {

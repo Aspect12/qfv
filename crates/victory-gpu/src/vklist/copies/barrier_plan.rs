@@ -12,20 +12,21 @@ use crate::few::Few;
 /// D3D12_BARRIER_LAYOUT_UNDEFINED.
 const UNDEFINED: i32 = -1;
 
-/// A barrier call, decoded.
+/// A barrier call, decoded. (Its longer lists are the thread's:
+/// [`BarrierPlan::give_back`].)
 pub(super) struct BarrierPlan {
     /// The recorder's barriers, in the call's order.
-    pub(super) list: Few<ConsoleBarrier, 32>,
+    pub(super) list: Vec<ConsoleBarrier>,
     /// Textures whose contents the call gives up (an aliasing barrier's, an
     /// enhanced one's from an undefined layout or with the discard flag).
     pub(super) discards: Few<usize, 4>,
     /// The enhanced discards with the subresources they name (Wave 17A).
     pub(super) discard_ranges: Vec<(usize, [u32; 4])>,
     /// Magenta fix: textures found in a read state (`alias_read_note`).
-    pub(super) reads: Few<usize, 16>,
+    pub(super) reads: Vec<usize>,
     /// Main 12-07: textures handed to a write (`true`) or whose shader writes
     /// a UAV barrier orders (`false`): `alias_barrier_note`.
-    pub(super) writes: Few<(usize, bool), 16>,
+    pub(super) writes: Vec<(usize, bool)>,
     /// T2.6c: every barrier is one of a texture: queued value writes, which
     /// land in buffer memory, need not be flushed before the call.
     pub(super) textures_only: bool,
@@ -35,6 +36,21 @@ pub(super) struct BarrierPlan {
     pub(super) coarse: u64,
     /// Barriers of a type this build does not know, recorded as nothing.
     pub(super) unknown: u64,
+}
+
+/// A plan's lists: `list`, `discard_ranges`, `reads`, `writes`.
+type Lists = (
+    Vec<ConsoleBarrier>,
+    Vec<(usize, [u32; 4])>,
+    Vec<usize>,
+    Vec<(usize, bool)>,
+);
+
+std::thread_local! {
+    /// The emptied lists of the last plan given back.
+    static ROOM: std::cell::Cell<Lists> = const {
+        std::cell::Cell::new((Vec::new(), Vec::new(), Vec::new(), Vec::new()))
+    };
 }
 
 /// Which reads before a barrier are noted (`vk_alias_own::readers_on`,
@@ -55,18 +71,32 @@ impl Readers {
 }
 
 impl BarrierPlan {
+    /// An empty plan, in the lists of the thread's last one.
     fn new() -> BarrierPlan {
+        let (list, discard_ranges, reads, writes) =
+            ROOM.try_with(std::cell::Cell::take).unwrap_or_default();
         BarrierPlan {
-            list: Few::new(UAV),
+            list,
             discards: Few::new(0),
-            discard_ranges: Vec::new(),
-            reads: Few::new(0),
-            writes: Few::new((0, false)),
+            discard_ranges,
+            reads,
+            writes,
             textures_only: true,
             buffers: false,
             coarse: 0,
             unknown: 0,
         }
+    }
+
+    /// Leaves its lists to the thread's next plan.
+    pub(super) fn give_back(self) {
+        let (mut list, mut ranges, mut reads, mut writes) =
+            (self.list, self.discard_ranges, self.reads, self.writes);
+        list.clear();
+        ranges.clear();
+        reads.clear();
+        writes.clear();
+        let _ = ROOM.try_with(|r| r.set((list, ranges, reads, writes)));
     }
 
     /// `ResourceBarrier`. `is_buffer` says whether the resource at an address

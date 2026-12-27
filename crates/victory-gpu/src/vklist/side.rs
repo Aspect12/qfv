@@ -109,6 +109,9 @@ pub(crate) struct Side {
     /// ([`BindMemo`]): a bind of the same pipeline under the same heaps
     /// gives the recorder again only the stages whose roots changed.
     pub(super) memo: [BindMemo; 2],
+    /// `memo` and `vertex` are as a reset leaves them while these generations
+    /// (roots, vertex buffers) stand ([`Side::note_binds`]).
+    pub(super) unbound_at: Option<([u64; 2], u64)>,
     /// T2.7: the vertex slots the input layout of pipeline `.0` reads
     /// (computed when the pipeline changes, not at every draw).
     pub(super) last_used: Option<(usize, u32)>,
@@ -287,6 +290,7 @@ pub(crate) fn new_side(pipeline: This, kind: u32) -> Option<Side> {
         last_vb_bound: None,
         last_ib_bound: None,
         memo: Default::default(),
+        unbound_at: None,
         last_used: None,
         spare_constants: Vec::new(),
         rt: None,
