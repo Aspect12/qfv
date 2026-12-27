@@ -50,12 +50,83 @@ fn vk_cpu_arch_a_plain_lanes_need_nothing_of_the_cpu() {
     for (k, w) in words.iter_mut().enumerate() {
         *w = cases[k % cases.len()].0;
     }
+    // The same of the records where they lie, for every run of lanes.
+    let mut page = [[0x5au8; 32]; GROUP_SLOTS as usize];
+    for (r, w) in page.iter_mut().zip(&words) {
+        for (b, w) in r.chunks_exact_mut(4).zip(w) {
+            b.copy_from_slice(&w.to_le_bytes());
+        }
+    }
+    for lane0 in 0..GROUP_SLOTS {
+        for take in 1..=GROUP_SLOTS - lane0 {
+            let src = page[lane0 as usize..(lane0 + take) as usize].as_flattened();
+            let was = plain_lanes(&x, &words, lane0, take);
+            assert_eq!(plain_run(&x, src, lane0), was, "{lane0} {take}");
+        }
+    }
     let m = plain_lanes(&x, &words, 3, 120);
     for lane in 0..GROUP_SLOTS as usize {
         let on = m[lane >> 6] >> (lane & 63) & 1 != 0;
         let want = (3..123).contains(&lane) && cases[lane % cases.len()].1;
         assert_eq!(on, want, "lane {lane}: {:x?}", words[lane]);
     }
+}
+
+/// What sorting a page's 128 records takes, decoded one by one and where they
+/// lie, over 4 MiB of them (the least of many turns: other work on the PC only
+/// adds). Prints; asserts nothing about time.
+#[test]
+#[ignore]
+fn vk_cpu_p99_bench_arch_a_plain_lanes() {
+    let mut stage = vec![0u128; xl::STAGE_RUNS * xl::RUN_BYTES / 16];
+    // SAFETY: the bytes outlive the core.
+    let x = unsafe { XCore::new(stage.as_mut_ptr().cast(), 256) };
+    let tag = crate::descriptor::VIEW_TAG;
+    let mut seed = 0x9E37_79B9_7F4A_7C15u64;
+    let mut pages = vec![[[0u8; 32]; GROUP_SLOTS as usize]; 1024];
+    for r in pages.iter_mut().flatten() {
+        seed ^= seed << 13;
+        seed ^= seed >> 7;
+        seed ^= seed << 17;
+        let n = (seed >> 40) as u32 % 2048;
+        x.shape_state[n as usize].store(1, Relaxed);
+        let w = match seed % 12 {
+            0..5 => [tag, n << 8, 1 << 30],
+            5..9 => [tag, n << 8 | 16, 2 << 30 | n << 8],
+            9..11 => [tag, n, 5],
+            _ => [0; 3],
+        };
+        for (b, w) in r.chunks_exact_mut(4).zip(w) {
+            b.copy_from_slice(&w.to_le_bytes());
+        }
+    }
+    let mut to = vec![0u8; 4096];
+    let mut least = [f64::MAX; 2];
+    for turn in 0..400 {
+        let lean = turn % 2 == 1;
+        let t = std::time::Instant::now();
+        for p in &pages {
+            let src = p.as_flattened();
+            to.copy_from_slice(src);
+            let m = if lean {
+                plain_run(&x, src, 0)
+            } else {
+                let mut words = [[0u32; 3]; GROUP_SLOTS as usize];
+                for (w, r) in words.iter_mut().zip(p) {
+                    *w = words32(r);
+                }
+                plain_lanes(&x, &words, 0, GROUP_SLOTS)
+            };
+            std::hint::black_box((&to, m));
+        }
+        let ns = t.elapsed().as_nanos() as f64 / pages.len() as f64;
+        let at = &mut least[usize::from(lean)];
+        *at = at.min(ns);
+    }
+    eprintln!(
+        "a page's copy and sort: {:.0} ns decoded, {:.0} ns where it lies",
+        least[0], least[1]
+    );
 }
 
 #[test]

@@ -93,6 +93,44 @@ pub(crate) fn qsub_coalesce_max() -> usize {
 /// The most jobs one coalesced `vkQueueSubmit2` carries.
 pub(crate) const COALESCE_MAX: usize = 16;
 
+/// `VICTORY_VK_QSUB_REGROUP` (on; `=0` / `off`: only jobs right behind each
+/// other are joined): a queued job for the queue of the call in hand joins it
+/// from behind up to [`PASS_MAX`] jobs for other queues, if it depends on none
+/// of them.
+///
+/// **Why** (run 2922: 7,140 calls a 10 s, 23 a frame). A release hands out the
+/// ring's DMA on the copy lane, then graphics and compute batches: jobs for one
+/// queue are seldom neighbours in the FIFO, so [`qsub_coalesce_max`] seldom had
+/// two to join, however long the FIFO was. Of two, three and five releases
+/// queued at once the 6, 9 and 15 calls are 3, for 10 to 20 % less of the
+/// driver's time, a third to a half and a third; one alone costs what it did
+/// (`vk_gpu_p99_bench_qsub_regroup`, 3070 Ti, Linux).
+///
+/// **Why it is sound.** What orders work of two queues is their semaphores, not
+/// the order of the calls. A job goes ahead of others only if they all go to
+/// another queue and none of them signals a semaphore that it waits for or
+/// signals (`QsubJob::passes`): each wait still follows its signal, and each
+/// queue and each timeline keeps its order. Nothing passes a flip or a bind,
+/// or waits for a job that is not queued yet; the jobs passed go next.
+/// [`QsubQueue::drain_to`] counts a job finished once all before it are.
+pub(crate) fn regroup_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        !matches!(
+            std::env::var("VICTORY_VK_QSUB_REGROUP")
+                .as_deref()
+                .map(str::trim),
+            Ok("0") | Ok("off")
+        )
+    })
+}
+
+/// The most jobs of other queues that one job passes.
+pub(crate) const PASS_MAX: usize = 8;
+
+/// Jobs that passed another queue's (the 10 s line's `passed=`).
+static QSUB_PASSED: AtomicU64 = AtomicU64::new(0);
+
 /// H29: `[calls that carried more than one job, jobs those calls carried]`
 /// (the 10 s line's `joined=`).
 pub(crate) static QSUB_JOINED: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
@@ -156,7 +194,7 @@ pub(crate) fn take_report(on: bool) -> String {
     let d: [u64; 9] = std::array::from_fn(|i| QSUB_DIAG[i].swap(0, Ordering::Relaxed));
     let j: [u64; 2] = std::array::from_fn(|i| QSUB_JOINED[i].swap(0, Ordering::Relaxed));
     format!(
-        "on={on} jobs={} submits={} flips={} drains={} drain_ms={:.1} call_ms={:.0} lock_ms={:.1} peak={} dropped={} joined={}/{} drains_by={} bind_part_free={} binds={} qsub_binds={}",
+        "on={on} jobs={} submits={} flips={} drains={} drain_ms={:.1} call_ms={:.0} lock_ms={:.1} peak={} dropped={} joined={}/{} passed={} drains_by={} bind_part_free={} binds={} qsub_binds={}",
         d[D_JOBS],
         d[D_SUBMITS],
         d[D_FLIPS],
@@ -168,6 +206,7 @@ pub(crate) fn take_report(on: bool) -> String {
         d[D_DROPPED],
         j[0],
         j[1],
+        QSUB_PASSED.swap(0, Ordering::Relaxed),
         by.join("/"),
         BIND_PART_FREE.swap(0, Ordering::Relaxed),
         QSUB_BINDS.swap(0, Ordering::Relaxed),
@@ -176,11 +215,15 @@ pub(crate) fn take_report(on: bool) -> String {
 }
 
 struct QState<T> {
-    items: VecDeque<T>,
-    /// Jobs pushed, and jobs finished (run or dropped). Sequence numbers
-    /// are 1-based: job `n` is finished once `done >= n`.
+    /// The queued jobs, each with its sequence number.
+    items: VecDeque<(u64, T)>,
+    /// Jobs pushed, and jobs finished (run or dropped) with every one before
+    /// them. Sequence numbers are 1-based: job `n` is finished once
+    /// `done >= n`.
     pushed: u64,
     done: u64,
+    /// Finished jobs that passed one which is not ([`regroup_on`]).
+    early: Vec<u64>,
     stop: bool,
     /// The worker has exited (stopped or panicked): nobody waits on it.
     dead: bool,
@@ -207,6 +250,7 @@ impl<T> QsubQueue<T> {
                 items: VecDeque::new(),
                 pushed: 0,
                 done: 0,
+                early: Vec::new(),
                 stop: false,
                 dead: false,
                 failed: false,
@@ -230,7 +274,7 @@ impl<T> QsubQueue<T> {
             self.cv.notify_all();
             return n;
         }
-        g.items.push_back(job);
+        g.items.push_back((n, job));
         QSUB_DIAG[D_JOBS].fetch_add(1, Ordering::Relaxed);
         QSUB_DIAG[D_PEAK].fetch_max(g.items.len() as u64, Ordering::Relaxed);
         drop(g);
@@ -340,24 +384,43 @@ impl<T> QsubQueue<T> {
     }
 
     /// The worker's next job (FIFO) and, behind it (H29), the queued jobs
-    /// `join` accepts (each against the one before it), up to `max` in all;
-    /// and whether an earlier one failed. Never waits for a job beyond the
-    /// first. `None` once stopped and empty.
-    fn pop_run(&self, max: usize, join: &impl Fn(&T, &T) -> bool) -> Option<(Vec<T>, bool)> {
+    /// `join` accepts (each against the one before it in the run), up to `max`
+    /// in all, with their sequence numbers; and whether an earlier one failed.
+    /// One that `join` refuses is passed over if every later one taken may go
+    /// ahead of it (`pass(later, it)`), else the run ends there. Never waits for
+    /// a job beyond the first. `None` once stopped and empty.
+    fn pop_run(
+        &self,
+        max: usize,
+        join: &impl Fn(&T, &T) -> bool,
+        pass: &impl Fn(&T, &T) -> bool,
+    ) -> Option<(Vec<u64>, Vec<T>, bool)> {
         let mut g = lock(&self.st);
         loop {
-            if let Some(first) = g.items.pop_front() {
-                let mut run = vec![first];
-                if !g.failed {
-                    while run.len() < max {
-                        let Some(next) = g.items.front() else { break };
-                        if !join(run.last().expect("non-empty"), next) {
+            if let Some((seq, first)) = g.items.pop_front() {
+                let (mut seqs, mut run) = (vec![seq], vec![first]);
+                // Jobs of the FIFO's front left where they are.
+                let mut left = 0;
+                while !g.failed && run.len() < max {
+                    let Some((_, next)) = g.items.get(left) else {
+                        break;
+                    };
+                    if !join(run.last().expect("non-empty"), next) {
+                        left += 1;
+                        if left > PASS_MAX {
                             break;
                         }
-                        run.push(g.items.pop_front().expect("front was Some"));
+                        continue;
                     }
+                    if !g.items.iter().take(left).all(|(_, over)| pass(next, over)) {
+                        break;
+                    }
+                    let (seq, next) = g.items.remove(left).expect("it was there");
+                    seqs.push(seq);
+                    run.push(next);
+                    QSUB_PASSED.fetch_add(u64::from(left > 0), Ordering::Relaxed);
                 }
-                return Some((run, g.failed));
+                return Some((seqs, run, g.failed));
             }
             if g.stop {
                 return None;
@@ -366,10 +429,18 @@ impl<T> QsubQueue<T> {
         }
     }
 
-    /// `n` jobs finished (one run's: a coalesced call carries several).
-    fn finish_n(&self, n: u64, failed: Option<String>) {
+    /// The jobs `seqs` finished (one run's: a coalesced call carries several).
+    fn finish(&self, seqs: &[u64], failed: Option<String>) {
         let mut g = lock(&self.st);
-        g.done += n;
+        g.early.extend_from_slice(seqs);
+        loop {
+            let next = g.done + 1;
+            let Some(at) = g.early.iter().position(|&s| s == next) else {
+                break;
+            };
+            g.early.swap_remove(at);
+            g.done = next;
+        }
         if let Some(e) = failed {
             g.failed = true;
             g.parked.get_or_insert(e);
@@ -384,6 +455,7 @@ impl<T> QsubQueue<T> {
         // Whatever is left is dropped unsubmitted: counted, so nobody waits.
         let left = g.items.len() as u64;
         g.items.clear();
+        g.early.clear();
         g.done = g.pushed;
         g.failed = true;
         // A clean stop (nothing left) parks nothing.
@@ -415,10 +487,23 @@ pub(crate) fn run<T>(q: &QsubQueue<T>, mut submit: impl FnMut(T) -> Result<(), S
 /// it), at most `max` together, through `submit_many` (FIFO order kept
 /// inside the run). A run that fails fails every job it carried; after a
 /// failure every later job is dropped unsubmitted, as in [`run`].
+#[cfg(test)]
 pub(crate) fn run_coalesced<T>(
     q: &QsubQueue<T>,
     max: usize,
     join: impl Fn(&T, &T) -> bool,
+    submit_many: impl FnMut(Vec<T>) -> Result<(), String>,
+) {
+    run_regrouped(q, max, join, |_: &T, _: &T| false, submit_many)
+}
+
+/// [`run_coalesced`] with jobs that `pass` others ([`regroup_on`]):
+/// `pass(a, b)` says whether `a`, queued behind `b`, may go ahead of it.
+pub(crate) fn run_regrouped<T>(
+    q: &QsubQueue<T>,
+    max: usize,
+    join: impl Fn(&T, &T) -> bool,
+    pass: impl Fn(&T, &T) -> bool,
     mut submit_many: impl FnMut(Vec<T>) -> Result<(), String>,
 ) {
     struct Dead<'a, T>(&'a QsubQueue<T>);
@@ -429,12 +514,12 @@ pub(crate) fn run_coalesced<T>(
     }
     let _dead = Dead(q);
     let max = max.max(1);
-    while let Some((jobs, failed)) = q.pop_run(max, &join) {
+    while let Some((seqs, jobs, failed)) = q.pop_run(max, &join, &pass) {
         let n = jobs.len() as u64;
         if failed {
             drop(jobs);
             QSUB_DIAG[D_DROPPED].fetch_add(n, Ordering::Relaxed);
-            q.finish_n(n, None);
+            q.finish(&seqs, None);
             continue;
         }
         if n > 1 {
@@ -443,9 +528,9 @@ pub(crate) fn run_coalesced<T>(
         }
         let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| submit_many(jobs)));
         match r {
-            Ok(r) => q.finish_n(n, r.err()),
+            Ok(r) => q.finish(&seqs, r.err()),
             Err(p) => {
-                q.finish_n(n, Some("the vk-qsub thread panicked".into()));
+                q.finish(&seqs, Some("the vk-qsub thread panicked".into()));
                 std::panic::resume_unwind(p);
             }
         }
@@ -535,6 +620,77 @@ mod tests {
         );
         assert_eq!(q.backlog(), 0);
         assert_eq!(q.take_failed(), None);
+    }
+
+    // Jobs `(queue, what it signals, what it waits for)`: a job joins the run
+    // from behind others only when it needs none of them, never past a flip
+    // (queue 9), and `drain_to` counts it only with all those before it.
+    #[test]
+    fn vk_cpu_qsub_regroup_passes_only_jobs_it_does_not_need() {
+        type Job = (u8, u32, u32);
+        let same = |a: &Job, b: &Job| a.0 == b.0 && a.0 != 9;
+        let free = |a: &Job, over: &Job| over.0 != 9 && over.0 != a.0 && a.2 != over.1;
+        let order = |jobs: &[Job], max: usize| {
+            let q = QsubQueue::new();
+            for &j in jobs {
+                q.push(j);
+            }
+            q.stop();
+            let mut runs = Vec::new();
+            run_regrouped(&q, max, same, free, |r| {
+                runs.push(r.iter().map(|j| j.1).collect::<Vec<_>>());
+                Ok(())
+            });
+            assert_eq!(q.backlog(), 0);
+            runs
+        };
+        // Three releases of a DMA, a graphics batch behind it and a compute one.
+        let releases: Vec<Job> = (0..3)
+            .flat_map(|r| {
+                [
+                    (2, 3 * r + 1, 0),
+                    (0, 3 * r + 2, 3 * r + 1),
+                    (1, 3 * r + 3, 0),
+                ]
+            })
+            .collect();
+        assert_eq!(
+            order(&releases, 16),
+            [vec![1, 4, 7], vec![2, 5, 8], vec![3, 6, 9]]
+        );
+        assert_eq!(order(&releases, 2)[0], [1, 4], "no more than `max`");
+        // Job 3 needs job 2, so neither it nor job 4 behind it goes ahead.
+        assert_eq!(
+            order(&[(0, 1, 0), (1, 2, 0), (0, 3, 2), (0, 4, 0)], 16),
+            [vec![1], vec![2], vec![3, 4]]
+        );
+        // Nothing passes a flip, nor more than `PASS_MAX` jobs.
+        assert_eq!(order(&[(0, 1, 0), (9, 2, 0), (0, 3, 0)], 16).len(), 3);
+        let far = |n: u32| {
+            let mut v = vec![(0, 1, 0)];
+            v.extend((0..n).map(|i| (1, 10 + i, 0)));
+            v.push((0, 2, 0));
+            order(&v, 1 + n as usize)[0].len()
+        };
+        assert_eq!((far(PASS_MAX as u32), far(PASS_MAX as u32 + 1)), (2, 1));
+    }
+
+    #[test]
+    fn vk_cpu_qsub_regroup_a_drain_counts_the_jobs_passed() {
+        let q = QsubQueue::<u8>::new();
+        for lane in [0, 1, 0, 1] {
+            q.push(lane);
+        }
+        let take = || q.pop_run(16, &|a, b| a == b, &|_, _| true).unwrap();
+        let (first, _, _) = take();
+        assert_eq!(first, [1, 3]);
+        q.finish(&first, None);
+        assert_eq!(q.backlog(), 3, "job 3 ran, job 2 before it did not");
+        let (second, _, _) = take();
+        assert_eq!(second, [2, 4]);
+        q.finish(&second, None);
+        assert_eq!(q.backlog(), 0);
+        assert_eq!(q.drain_to(4, DS_OTHER), 0);
     }
 
     // H29: a failed run fails its jobs; every later job is dropped, and a

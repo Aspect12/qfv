@@ -133,6 +133,9 @@ Common switches:
 | `VICTORY_VK_RING_WW_UNLOCKED=0` | `vk-ring-ww` holds the lock of the ring's dirty pages while it asks the write watch |
 | `VICTORY_VK_RING_WW_COALESCE=0` | Ask the ring's write watch for every flush, also when the card is far ahead and the next flush will likely share the release. The ring's line counts them (`left=`: left to the next flush, `left_asked=`: asked for by the release after all) |
 | `VICTORY_VK_ARENA_RELEASE_EVERY=<n>` | A command pool gives its memory back on every `n`th reuse (64); `0`: on every 8th and after each large recording, as before. `vk cmd arenas` counts both kinds (`w22a_kept_resets=`, `release_resets=`, `reset_ms=plain:/release:`) and the calls that memory is kept for (`kept_calls=`) |
+| `VICTORY_VK_QSUB_REGROUP=0` | Only submissions queued right behind each other for one queue share a `vkQueueSubmit2`; else one joins from behind work for other queues that it does not depend on. `vk submit split` counts them (`qsub_async=... passed=`, the calls: `submits=`) |
+| `VICTORY_VK_ARCH_A_LEAN=0` | The card's descriptor writer decodes every record of a page, not only those with something to do, and looks for the class of each in all its cases |
+| `VICTORY_VK_RECLAIM_REST=0` | A scan for cold pages that found few of those it was asked for is made again after 250 ms, not after a second (with the card over the pool's ceiling or 95 % of its budget it is always 250) |
 | `VICTORY_TITLE_WAITS=0` | Leave the game's own waits (`WaitForSingleObject`, `Sleep`, ...) out of the card timeline (`title:wait_obj`, `wait_multi`, `wait_addr`, `sleep`; `asleep on:`). They are timed only while a timeline is asked for |
 | `VICTORY_VK_BIND_EARLY=0` | Send a release's sparse binds after its hashes and copies, not before |
 | `VICTORY_VK_SPARSE_SPARES=<blocks>` | Blocks of the sparse pool made ahead of need on a thread of their own (4; none from 85 % of the budget); `0`: each in the release that needs it |

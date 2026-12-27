@@ -89,6 +89,8 @@ struct ColdScan {
     pool_free: u64,
     budget: victory_mem::Budget,
     want: usize,
+    /// The card was over the pool's ceiling (else over the early line only).
+    over: bool,
     cold: Vec<PhysPage>,
     /// The scan's cold age, and the frames since the most recently named of
     /// its pages was.
@@ -805,6 +807,10 @@ fn reclaim_cold(
         scan::Taken::Idle => {}
         scan::Taken::Running => return Vec::new(),
         scan::Taken::Done(s) => {
+            let rest = scan::rest_ms(s.cold.len(), s.want, s.over);
+            if rest > 250 {
+                NEXT_MS.store(now_ms + rest, Ordering::Relaxed);
+            }
             let freed = keep_scan(
                 engine,
                 s,
@@ -814,12 +820,9 @@ fn reclaim_cold(
                 eff_trigger,
                 eff_chunk,
             );
-            match &freed {
-                Some(f) => {
-                    PAGES.fetch_add(f.len() as u64, Ordering::Relaxed);
-                }
-                // Nothing is cold: not again at once.
-                None => NEXT_MS.store(now_ms + 1000, Ordering::Relaxed),
+            // (None: nothing is cold, not again at once by `rest_ms`.)
+            if let Some(f) = &freed {
+                PAGES.fetch_add(f.len() as u64, Ordering::Relaxed);
             }
             return freed.unwrap_or_default();
         }
@@ -902,6 +905,7 @@ fn reclaim_cold(
                 pool_free,
                 budget: b,
                 want,
+                over: fill > ceiling,
                 cold,
                 frames: eff_frames,
                 youngest: on.pages.cold_youngest(),
