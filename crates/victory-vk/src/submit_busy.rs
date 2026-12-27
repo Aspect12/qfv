@@ -26,6 +26,9 @@
 //! **Cost.** Two extra command buffers per submit info (~110 infos a frame
 //! at the 4K drive), recorded once at start; one `vkGetQueryPoolResults`
 //! per harvested pair on the watcher. No barrier, no wait, no extra submit.
+//! The card pays 0.33-0.38 ms a frame for the command buffers (RTX 3070 Ti),
+//! so only one frame in 16 is stamped ([`sample`],
+//! `VICTORY_VK_BUSY_STAMPS_SAMPLE`; `=1`: every frame, `=0`: none).
 //!
 //! **Not counted:** the copy and ring lanes (copy engines), the background
 //! compute queue (BCPack), items submitted outside `submit_infos` (the
@@ -50,6 +53,10 @@ use ash::vk;
 
 use crate::error::{Error, Result};
 
+mod sample;
+
+use sample::{Role, Sampler, Share, Which};
+
 /// Pairs per stream (each stream has `2 * SLOTS` command buffers and
 /// queries). ~55 infos a frame per stream at the 4K drive: the ring turns
 /// in ~18 frames, and pairs are harvested within a watcher look of landing.
@@ -68,16 +75,55 @@ pub fn on() -> bool {
     })
 }
 
+/// `VICTORY_VK_BUSY_STAMPS_SAMPLE`: one frame in this many is stamped
+/// (default 16; 1: every frame; 0: none).
+pub fn sample_every() -> u64 {
+    static N: OnceLock<u64> = OnceLock::new();
+    *N.get_or_init(|| {
+        parse_sample(
+            std::env::var("VICTORY_VK_BUSY_STAMPS_SAMPLE")
+                .ok()
+                .as_deref(),
+        )
+    })
+}
+
+fn parse_sample(v: Option<&str>) -> u64 {
+    match v.map(str::trim) {
+        Some("off") => 0,
+        v => v.and_then(|v| v.parse().ok()).unwrap_or(16),
+    }
+}
+
+/// Executing time from the sampled frames; `None`: every frame is stamped,
+/// and [`EXEC_NS`] has it.
+static SHARE: Mutex<Option<Share>> = Mutex::new(None);
+
+fn share() -> std::sync::MutexGuard<'static, Option<Share>> {
+    SHARE.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// ns the card had work of ours queued, since the start.
+fn queued_ns() -> u64 {
+    crate::submit::clock_ns().saturating_sub(crate::submit::card_idle_ns())
+}
+
 /// Nanoseconds the card had work of ours executing (the union over the
 /// graphics and compute queues of the harvested pairs), since the start.
+/// With sampled frames, the most that [`card_exec_ns`] has said.
 static EXEC_NS: AtomicU64 = AtomicU64::new(0);
 /// Infos stamped, infos sent unstamped (ring full), pairs harvested, pairs
 /// thrown away (a timestamp out of order or over a second long).
 static DIAG: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
 
-/// [`EXEC_NS`], a plain load (0 with the stamps off or unsupported).
+/// Nanoseconds the card had work of ours executing, since the start (0 with
+/// the stamps off or unsupported). It never falls.
 pub fn card_exec_ns() -> u64 {
-    EXEC_NS.load(Relaxed)
+    let sampled = share().map(|s| s.at(queued_ns()) as u64);
+    match sampled {
+        Some(ns) => ns.max(EXEC_NS.fetch_max(ns, Relaxed)),
+        None => EXEC_NS.load(Relaxed),
+    }
 }
 
 /// Whether the stamps run in this process now (a submitter made them, and
@@ -102,9 +148,13 @@ pub fn set_busy_stamps(on: bool) {
 /// submit line).
 pub(crate) fn report() -> String {
     let d: [u64; 4] = std::array::from_fn(|i| DIAG[i].swap(0, Relaxed));
+    // Its lock is let go before `card_exec_ns` takes it again.
+    let percent = share().map_or(100.0, |s| s.percent());
     format!(
-        "on={} stamped={} skipped={} harvested={} dropped={} exec_ms_total={:.0}",
+        "on={} sample={} share={:.1}% stamped={} skipped={} harvested={} dropped={} exec_ms_total={:.0}",
         active(),
+        sample_every(),
+        percent,
         d[0],
         d[1],
         d[2],
@@ -123,6 +173,8 @@ struct Pending {
     gate: Option<(usize, u64)>,
     /// Seen available at an earlier look (for pairs without a gate).
     seen: bool,
+    /// What it is to a sampled window.
+    role: Role,
 }
 
 /// One queue's stamps.
@@ -137,6 +189,8 @@ struct Stream {
     pending: VecDeque<Pending>,
     /// Harvested `(begin, end)` ticks, in queue order, not yet merged.
     done: VecDeque<(u64, u64)>,
+    /// The gate of the last call to it (`None` in it: it had none).
+    last: Option<Option<(usize, u64)>>,
 }
 
 struct Inner {
@@ -144,6 +198,10 @@ struct Inner {
     /// The end (ticks) of the merged interval in progress, all of it
     /// already counted.
     cur: Option<u64>,
+    /// Which frames are stamped; `None`: all.
+    sampler: Option<Sampler>,
+    /// The completed title-timeline values at the last harvest.
+    completed: [u64; 3],
 }
 
 /// Adds `[b, e)` (fed in order of `b`) to the union whose counted part ends
@@ -171,6 +229,8 @@ pub(crate) struct Stamps {
     query: vk::QueryPool,
     period_ns: f64,
     mask: u64,
+    /// Presents handed out ([`Stamps::frame`]).
+    frames: AtomicU64,
     inner: Mutex<Inner>,
 }
 
@@ -179,15 +239,23 @@ impl Stamps {
     /// is another queue), `None` when off, when a family has no timestamps,
     /// or a create call fails.
     pub(crate) fn new(dev: &crate::device::Device) -> Option<Stamps> {
-        if !on() {
+        #[cfg(test)]
+        let every = match tests::FORCE_SAMPLE.load(Relaxed) {
+            u64::MAX => sample_every(),
+            n => n,
+        };
+        #[cfg(not(test))]
+        let every = sample_every();
+        if !on() || every == 0 {
             return None;
         }
-        match Stamps::make(dev) {
+        match Stamps::make(dev, every) {
             Ok(s) => {
                 ACTIVE.store(1, Relaxed);
                 tracing::info!(
                     streams = s.inner.lock().map(|i| i.streams.len()).unwrap_or(0),
                     slots = SLOTS,
+                    one_frame_in = every,
                     "vk: card executing time from GPU timestamps (VICTORY_VK_BUSY_STAMPS)"
                 );
                 Some(s)
@@ -199,7 +267,7 @@ impl Stamps {
         }
     }
 
-    fn make(dev: &crate::device::Device) -> Result<Stamps> {
+    fn make(dev: &crate::device::Device, every: u64) -> Result<Stamps> {
         let d = &dev.device;
         // SAFETY: plain query.
         let families = unsafe {
@@ -304,19 +372,39 @@ impl Stamps {
                 next: 0,
                 pending: VecDeque::new(),
                 done: VecDeque::new(),
+                last: None,
             });
         }
+        *share() = (every > 1).then(|| Share::new(EXEC_NS.load(Relaxed), queued_ns()));
         Ok(Stamps {
             dev: d.clone(),
             query,
             period_ns: f64::from(dev.props.limits.timestamp_period),
             mask,
-            inner: Mutex::new(Inner { streams, cur: None }),
+            frames: AtomicU64::new(0),
+            inner: Mutex::new(Inner {
+                streams,
+                cur: None,
+                sampler: (every > 1).then(|| Sampler::new(every)),
+                completed: [0; 3],
+            }),
         })
     }
 
+    /// Whether a sampled window is open: it takes the card's idle time and the
+    /// clocks' offset from the watcher's looks, which must be close then.
+    pub(crate) fn measuring(&self) -> bool {
+        let g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        g.sampler.as_ref().is_some_and(Sampler::open)
+    }
+
+    /// A present was handed out: the next frame's infos follow.
+    pub(crate) fn frame(&self) {
+        self.frames.fetch_add(1, Relaxed);
+    }
+
     /// The stamped command-buffer lists of `infos` going to `queue` (`None`:
-    /// not a stamped queue, the infos go out as they are). `gate_of(i)`: the
+    /// not a stamped queue or frame, the infos go out as they are). `gate_of(i)`: the
     /// `(timeline, value)` info `i` signals on a title timeline, if any.
     /// Called right before the `vkQueueSubmit2` of those infos, under the
     /// queue's lock (the stamps' order on a queue is the submission order).
@@ -326,12 +414,39 @@ impl Stamps {
         cbs: impl ExactSizeIterator<Item = &'a [vk::CommandBufferSubmitInfo<'static>]>,
         gate_of: impl Fn(usize) -> Option<(usize, u64)>,
     ) -> Option<Vec<Vec<vk::CommandBufferSubmitInfo<'static>>>> {
-        if SET.load(Relaxed) == 1 {
+        let off = SET.load(Relaxed) == 1;
+        if off && share().is_none() {
             return None;
         }
         let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        let s = g.streams.iter_mut().find(|s| s.queue == queue)?;
+        let Inner {
+            streams,
+            sampler,
+            completed,
+            ..
+        } = &mut *g;
+        let qi = streams.iter().position(|s| s.queue == queue)?;
         let n = cbs.len();
+        let mut which = Which::All;
+        let mut mark = false;
+        if let Some(sm) = sampler {
+            if off {
+                sm.stop();
+                which = Which::None;
+            } else {
+                // Queues whose last gate has passed run nothing now.
+                let idle = |q: usize| match streams[q].last {
+                    None => true,
+                    Some(gate) => gate.is_some_and(|(t, v)| completed.get(t) >= Some(&v)),
+                };
+                (which, mark) = sm.call(qi, self.frames.load(Relaxed), streams.len(), idle);
+            }
+            streams[qi].last = Some((0..n).rev().find_map(&gate_of));
+        }
+        if which == Which::None {
+            return None;
+        }
+        let s = &mut streams[qi];
         // Each info's gate: its own value or the first one after it.
         let mut gates: Vec<Option<(usize, u64)>> = (0..n).map(&gate_of).collect();
         for i in (0..n.saturating_sub(1)).rev() {
@@ -341,9 +456,13 @@ impl Stamps {
         }
         let mut out = Vec::with_capacity(n);
         for (i, list) in cbs.enumerate() {
-            if list.is_empty() || s.pending.len() >= SLOTS as usize {
-                if !list.is_empty() {
+            let full = s.pending.len() >= SLOTS as usize;
+            if list.is_empty() || full || which == Which::None {
+                if !list.is_empty() && full && which != Which::None {
                     DIAG[1].fetch_add(1, Relaxed);
+                    if let Some(sm) = sampler {
+                        sm.void();
+                    }
                 }
                 out.push(list.to_vec());
                 continue;
@@ -360,8 +479,23 @@ impl Stamps {
                 slot,
                 gate: gates[i],
                 seen: false,
+                role: Role {
+                    bound: which == Which::Bound,
+                    mark,
+                },
             });
+            if std::mem::take(&mut mark)
+                && let Some(sm) = sampler
+            {
+                sm.mark_sent();
+            }
             DIAG[0].fetch_add(1, Relaxed);
+            if which == Which::Bound {
+                if let Some(sm) = sampler {
+                    sm.bound_sent(qi);
+                }
+                which = Which::None;
+            }
         }
         Some(out)
     }
@@ -370,7 +504,17 @@ impl Stamps {
     /// completed title-timeline values) and merges what both streams allow.
     pub(crate) fn harvest(&self, done: &[u64; 3]) {
         let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        for s in g.streams.iter_mut() {
+        g.completed = *done;
+        let Inner {
+            streams,
+            cur,
+            sampler,
+            ..
+        } = &mut *g;
+        if let Some(sm) = sampler {
+            sm.look(crate::submit::clock_ns(), crate::submit::card_idle_ns());
+        }
+        for (i, s) in streams.iter_mut().enumerate() {
             while let Some(p) = s.pending.front_mut() {
                 let q = s.base + 2 * p.slot;
                 // Per query `[timestamp, availability]` (ash: the slice's
@@ -403,21 +547,35 @@ impl Stamps {
                 // SAFETY: both queries landed and their command buffers are
                 // done (above); reset on the host before their next use.
                 unsafe { self.dev.reset_query_pool(self.query, q, 2) };
+                let role = p.role;
                 s.pending.pop_front();
                 DIAG[2].fetch_add(1, Relaxed);
                 let max_ticks = (1e9 / self.period_ns.max(1e-6)) as u64;
-                if e < b || e - b > max_ticks {
+                let ok = e >= b && e - b <= max_ticks;
+                if !ok {
                     DIAG[3].fetch_add(1, Relaxed);
-                    continue;
                 }
-                s.done.push_back((b, e));
+                if let Some(sm) = sampler {
+                    let at = crate::submit::clock_ns() as f64 - e as f64 * self.period_ns;
+                    sm.landed(i, role, ok.then_some((b, e)), at as i64);
+                } else if ok {
+                    s.done.push_back((b, e));
+                }
             }
+        }
+        if let Some(sm) = sampler {
+            let all_in = streams.iter().all(|s| s.pending.is_empty());
+            if let Some(x) = sm.finish(all_in, self.period_ns)
+                && let Some(s) = share().as_mut()
+            {
+                s.add(queued_ns(), x);
+            }
+            return;
         }
         // Merge by start: a stream may give its next interval only while
         // every other stream has a harvested one or nothing pending (an idle
         // stream holds nothing back). A stream stuck behind a far gate never
         // holds the other's harvest past a ring's worth.
-        let Inner { streams, cur } = &mut *g;
         let mut add = 0u64;
         loop {
             let ok = streams
@@ -466,8 +624,32 @@ impl Stamps {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
+
+    /// What a submitter made next takes for [`sample_every`] (`u64::MAX`: the
+    /// environment's).
+    pub(crate) static FORCE_SAMPLE: AtomicU64 = AtomicU64::new(u64::MAX);
+
+    #[test]
+    fn one_frame_in_16_is_stamped_unless_the_switch_says_otherwise() {
+        assert_eq!(parse_sample(None), 16);
+        assert_eq!(parse_sample(Some("junk")), 16);
+        assert_eq!(parse_sample(Some(" 1 ")), 1);
+        assert_eq!(parse_sample(Some("0")), 0);
+        assert_eq!(parse_sample(Some("off")), 0);
+    }
+
+    /// The 10 s line reads the total while sampling (it once waited for the
+    /// share's lock with that lock held).
+    #[test]
+    fn serial_the_report_can_be_made_while_sampling() {
+        let was = share().replace(Share::new(0, 0));
+        share().as_mut().unwrap().add(0, 0.5);
+        let line = report();
+        *share() = was;
+        assert!(line.contains("share=50.0%"), "{line}");
+    }
 
     /// Merging: overlapping, nested and touching intervals count once; a
     /// gap counts nothing.
