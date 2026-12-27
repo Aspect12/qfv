@@ -2732,7 +2732,10 @@ fn execute_in(request: &Request, buffers: &mut io::Buffers) -> Result<Option<Def
             let n = inflate_to_destination(source, out).map_err(|hr| fail(hr, "zlib"))?;
             // A zlib-only read of a file may be the title's button prompt
             // movie (`VICTORY_PROMPTS`): `prompts::at_read` looks at what
-            // was inflated.
+            // was inflated. Here, not in `inflate_to_destination`: the bytes
+            // are in `out` whether they were staged or inflated in place
+            // (`in_place`), and `into_destination` has yet to write a
+            // buffer's pages, tell the GPU side and complete the request.
             if options & (ZLIB | BCPACK | MEMORY_SOURCE) == ZLIB {
                 super::prompts::at_read(&mut out[..n]);
             }
@@ -4629,6 +4632,101 @@ mod tests {
         }
         assert_eq!(xmem::XMemFreePhysicalPages(3, a.as_ptr()), 1);
         assert_eq!(xmem::XMemFreePhysicalPages(1, b.as_ptr()), 1);
+    }
+
+    /// The prompt movie is replaced (`prompts::at_read`) wherever the title has
+    /// it inflated: in place, into a page window, a title address inside a
+    /// view, and the buffer for pages of two allocations; staged, into any
+    /// other address. The title sees its own bytes in none of them once the
+    /// read is done, and nothing beside them changes.
+    #[test]
+    fn the_prompt_movie_is_replaced_in_place_and_staged() {
+        use crate::modules::{prompts, xmem};
+        let movie = prompts::tests::prompt_movie();
+        let want = victory_game::prompt_glyphs::rebuild(&movie).unwrap();
+        assert_eq!(want.len(), movie.len());
+        assert_ne!(want, movie);
+        let packed = compress_zlib(&movie);
+        let (_dir, file) = file_with(&packed);
+        let allocate = |n: usize| {
+            let (mut pages, mut given) = (vec![0usize; n], n);
+            assert_eq!(
+                xmem::XMemAllocatePhysicalPages(0, &mut given, pages.as_mut_ptr()),
+                1
+            );
+            pages
+        };
+        let map = |pages: &[usize]| {
+            let mapped = xmem::XMemVirtualAlloc(
+                std::ptr::null_mut(),
+                pages.len() * PAGE,
+                0x2000 | 0x2040_0000, // reserve, 64 KiB pages
+                0,
+                0x04,
+            );
+            assert!(!mapped.is_null());
+            assert_eq!(
+                xmem::XMemMapPhysicalPages(mapped, pages.len(), pages.as_ptr()),
+                mapped
+            );
+            mapped
+        };
+        let (mut window, view, a, b) = (allocate(2), allocate(2), allocate(1), allocate(1));
+        let mut split = vec![a[0], b[0]];
+        let view_at = map(&view);
+        // Across the pages' border.
+        let at = PAGE - 100;
+        let n = movie.len();
+        let mut plain = vec![0u8; n + 64];
+        let mut from_memory = vec![0u8; n];
+        let (queue, array) = (new_queue(0), status_array(2));
+        for pages in [&mut window, &mut split] {
+            let to = pages.as_mut_ptr().cast();
+            let mut r = request(ZLIB | PAGE_DESTINATION, to, n, file, 0, packed.len());
+            r.page_offset = at as u64;
+            enqueue(queue, &r);
+        }
+        for to in [
+            view_at.wrapping_byte_add(at),
+            plain.as_mut_ptr().cast::<c_void>(),
+        ] {
+            enqueue(queue, &request(ZLIB, to, n, file, 0, packed.len()));
+        }
+        enqueue_status(queue, array, 0);
+        void(queue, 0x30);
+        assert_eq!(wait(array, 0), S_OK);
+        // Not a read of a file: left alone.
+        let memory = new_queue(1);
+        let to = from_memory.as_mut_ptr().cast();
+        let from = packed.as_ptr().cast();
+        let r = request(ZLIB | MEMORY_SOURCE, to, n, from, 0, packed.len());
+        enqueue(memory, &r);
+        enqueue_status(memory, array, 1);
+        void(memory, 0x30);
+        assert_eq!(wait(array, 1), S_OK);
+        assert!(from_memory == movie, "a memory source");
+
+        assert!(plain[..n] == want[..], "staged");
+        assert!(plain[n..].iter().all(|&b| b == 0));
+        let (window_at, split_at) = (map(&window), map(&split));
+        for (what, mapped) in [
+            ("a page window", window_at),
+            ("an address in a view", view_at),
+            ("pages of two allocations", split_at),
+        ] {
+            // SAFETY: both pages are mapped read-write.
+            let seen = unsafe { std::slice::from_raw_parts(mapped.cast::<u8>(), 2 * PAGE) };
+            assert!(seen[at..at + n] == want[..], "{what}");
+            assert!(seen[..at].iter().all(|&b| b == 0), "{what}: before");
+            assert!(seen[at + n..].iter().all(|&b| b == 0), "{what}: after");
+            assert_eq!(
+                xmem::XMemMapPhysicalPages(mapped, 2, std::ptr::null()),
+                mapped
+            );
+        }
+        for pages in [&window, &view, &a, &b] {
+            assert_eq!(xmem::XMemFreePhysicalPages(pages.len(), pages.as_ptr()), 1);
+        }
     }
 
     #[test]

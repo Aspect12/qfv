@@ -98,7 +98,10 @@ static FAMILY: OnceLock<Family> = OnceLock::new();
 pub(crate) fn choice() -> Choice {
     static CHOICE: OnceLock<Choice> = OnceLock::new();
     *CHOICE.get_or_init(|| {
-        let value = std::env::var("VICTORY_PROMPTS").unwrap_or_default();
+        // (Unset in tests: PlayStation, so that dstorage's do not depend on the
+        // pads of the PC they run on.)
+        let unset = if cfg!(test) { "playstation" } else { "" };
+        let value = std::env::var("VICTORY_PROMPTS").unwrap_or_else(|_| unset.into());
         let choice = parse(&value).unwrap_or_else(|| {
             tracing::warn!("prompts: VICTORY_PROMPTS=\"{value}\" not understood: auto");
             Choice::Auto
@@ -240,7 +243,7 @@ fn hook(
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
 
     fn device(vendor: u16, product: u16, bluetooth: bool) -> HidDevice {
@@ -403,7 +406,7 @@ mod tests {
     /// prompt_glyphs' own test movie): per button a sprite with a disc and a
     /// label, two labels for the triggers, exported under the names the
     /// title's prompts have.
-    fn prompt_movie() -> Vec<u8> {
+    pub(in crate::modules) fn prompt_movie() -> Vec<u8> {
         // Signature, version, length (set below), an empty frame rectangle,
         // frame rate, frame count.
         let mut m = vec![b'G', b'F', b'X', 8, 0, 0, 0, 0, 0, 0, 30, 1, 0];
