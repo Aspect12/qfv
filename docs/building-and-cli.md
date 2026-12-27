@@ -144,9 +144,21 @@ Common switches:
 | `VICTORY_VK_RING_KICK_ECL=0` | The ring's write watch is asked for a flush once its descriptor sync is done, not when it begins |
 | `VICTORY_VK_RING_WW_UNLOCKED=0` | `vk-ring-ww` holds the lock of the ring's dirty pages while it asks the write watch |
 | `VICTORY_VK_RING_WW_COALESCE=0` | Ask the ring's write watch for every flush, also when the card is far ahead and the next flush will likely share the release. The ring's line counts them (`left=`: left to the next flush, `left_asked=`: asked for by the release after all) |
-| `VICTORY_VK_ARENA_RELEASE_EVERY=<n>` | A command pool gives its memory back on every `n`th reuse (64); `0`: on every 8th and after each large recording, as before. `vk cmd arenas` counts both kinds (`w22a_kept_resets=`, `release_resets=`, `reset_ms=plain:/release:`) and the calls that memory is kept for (`kept_calls=`) |
+| `VICTORY_VK_ARENA_RELEASE_EVERY=<n>` | A command pool gives its memory back on every `n`th reuse (256); `0`: on every 8th and after each large recording, as before. `vk cmd arenas` counts both kinds (`w22a_kept_resets=`, `release_resets=`, `reset_ms=plain:/release:`) and the calls that memory is kept for (`kept_calls=`) |
 | `VICTORY_VK_ARENA_KEPT_CALLS=<n>` | How many thousands (of 1,024) of recorded calls all command pools together keep memory for (768, some 384 MB; 4096 at most); `256`: the bound before. Past it a pool gives its memory back after each large recording |
 | `VICTORY_VK_ARENA_WAKE_TRIM=0` | Wake the thread that resets command pools at each one that comes back, not only while it sleeps and fewer than 4 are ready or 8 wait |
+| `VICTORY_VK_SIGNAL_FOLD=0` | Each signal of the game's gets a command buffer and submit info of its own. Else signals in a row share one, with the barriers around them |
+| `VICTORY_VK_SKIP_EMPTY_PRELUDE=0` | Submit a prelude also when nothing was recorded into it, and let the queues wait for it |
+| `VICTORY_VK_BUSY_STAMPS_SAMPLE=<n>` | Stamp one frame in `n` for the card's executing time (16); `1`: every frame, `0`: none |
+| `VICTORY_VK_WATCH_COALESCE=0` | Wake `vk-submit-watch` for every value the card completes. Else, with no work held, it sleeps until the next one that stores to a fence of the game's, or the last that a queue was given |
+| `VICTORY_VK_TEX_SAFE_COPY=0` | Ask whether the pages of a small texture (256 KiB at most) in the game's heap are there before the CPU detiles it. Else its bytes are copied by a routine that stops at a missing page, and only a copy cut short asks |
+| `VICTORY_VK_TABLE_UAV_MEMO=0` | Read and plan every view of a dispatch's UAV tables anew. Else each recording thread keeps what a view's record names |
+| `VICTORY_VK_OVERLAY_FAST=0` | With HDR, convert and write every texel of the overlay at each present, not only the rows that changed |
+| `VICTORY_DESC_MARK_LAZY=0` | Mark the page of each descriptor table and view with a locked add, also when its mark is there already |
+| `VICTORY_DESC_FREELIST_BATCH=0` | Put each freed descriptor slot aside at once, under a priority raise of its own. Else they gather, and one push in 32 does it for all of them |
+| `VICTORY_DSP_TIERED=0` | Convolve long impulse responses (reverbs) in short partitions only, not in partitions of two lengths |
+| `VICTORY_XMA_SIMD=0` | Decode XMA audio with the plain transform, not the one that works in lanes. Both give the same samples |
+| `VICTORY_APU_QUICK=0` | Give a worker every Opus packet, also those that the decode cache holds, and make a stream's decoder with the stream, not when it first decodes |
 | `VICTORY_VK_VALUE_BARRIER_AFTER=0` | Put a barrier of the game's that flushes queued value writes ahead of them, not behind them in one with the barrier that shows them to their readers |
 | `VICTORY_VK_QSUB_REGROUP=0` | Only submissions queued right behind each other for one queue share a `vkQueueSubmit2`; else one joins from behind work for other queues that it does not depend on. `vk submit split` counts them (`qsub_async=... passed=`, the calls: `submits=`) |
 | `VICTORY_VK_ARCH_A_LEAN=0` | The card's descriptor writer decodes every record of a page, not only those with something to do, and looks for the class of each in all its cases |
