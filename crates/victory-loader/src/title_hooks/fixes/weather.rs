@@ -36,7 +36,7 @@
 //!   still runs, and is not touched again.
 //!
 //! What this fix does **not** do, though others do: set the season by the
-//! story's progress, which would go into the player's saves.
+//! story's progress. That is [`super::season`], with a switch of its own.
 //!
 //! The title guards this data by two locks. Its own weather code (what the
 //! timelines of cutscenes run) takes [`WEATHER_LOCK`], the scripts' commands
@@ -76,21 +76,21 @@ pub static HOOK: Hook = Hook {
 };
 
 /// The clock: eight words, a [`Date`].
-const CLOCK: usize = 0xAB5_CDC0;
+pub(super) const CLOCK: usize = 0xAB5_CDC0;
 /// The offsets of the schedule: days, and a part of a day (`f32`).
 const DAY_OFFSET: usize = 0xAB4_6140;
 const TIME_OFFSET: usize = 0xAB4_6144;
 /// The end of a hold in seconds since 1970 by the shifted clock (0: none).
-const HOLD_UNTIL: usize = 0xAB4_61C8;
+pub(super) const HOLD_UNTIL: usize = 0xAB4_61C8;
 /// A byte: a script has frozen the weather.
-const FROZEN: usize = 0xAB4_61D0;
+pub(super) const FROZEN: usize = 0xAB4_61D0;
 /// The type that a script's blend comes from (-1: none).
-const BLEND_FROM: usize = 0xAB4_61E8;
-/// The set of days in use: 0 to 3 are the seasons.
-const SEASON: usize = 0xAB4_6548;
+pub(super) const BLEND_FROM: usize = 0xAB4_61E8;
+/// The set of days in use: 0 to 3 are the seasons. Then the half of it.
+pub(super) const SEASON: usize = 0xAB4_6548;
 const SEASONS: u32 = 4;
-const WEATHER_LOCK: usize = 0xAB4_5E60;
-const SCRIPT_LOCK: usize = 0xAAD_44E0;
+pub(super) const WEATHER_LOCK: usize = 0xAB4_5E60;
+pub(super) const SCRIPT_LOCK: usize = 0xAAD_44E0;
 
 /// `is_over(clock) -> bool`: whether the hold's end is past.
 const IS_OVER: usize = 0x237_10A0;
@@ -245,11 +245,16 @@ const CLEAR_NEW: [u8; 19] = [
     0xE9, 0xE7, 0x86, 0x4B, 0xFE, // jmp hand_back
 ];
 
-fn plan(d: &mut Draft, _: &str) -> Result<String, Refused> {
+/// Compares what [`super::season`] uses of this too.
+pub(super) fn relies_on(d: &Draft) -> Result<(), Refused> {
     named(d, "forced weather's data", USES)?;
-    for (at, code) in LOCK_CODE {
-        d.relies_on("title's lock", at, code)?;
-    }
+    LOCK_CODE
+        .iter()
+        .try_for_each(|(at, code)| d.relies_on("title's lock", *at, code))
+}
+
+fn plan(d: &mut Draft, _: &str) -> Result<String, Refused> {
+    relies_on(d)?;
     d.code(
         "weather's day before",
         DAY_BEFORE,
@@ -289,7 +294,7 @@ fn report() -> String {
 /// The title's date: weekday, day, month, year, hour, minute, second, ms.
 #[repr(C)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct Date([i32; 8]);
+pub(super) struct Date(pub [i32; 8]);
 
 /// The title's function at `at`, as `$f`.
 macro_rules! title_fn {
@@ -299,6 +304,7 @@ macro_rules! title_fn {
         unsafe { std::mem::transmute::<usize, $f>(title($at)) }
     };
 }
+pub(super) use title_fn;
 
 /// The schedule's part of a day in seconds, rounded as the title does it.
 fn offset_seconds() -> i32 {
@@ -647,10 +653,10 @@ impl Lock {
 }
 
 /// A lock of the title's that this thread has, until it is dropped.
-struct Taken(usize);
+pub(super) struct Taken(usize);
 
 impl Taken {
-    fn now(at: usize) -> Option<Taken> {
+    pub(super) fn now(at: usize) -> Option<Taken> {
         let at = title(at);
         // SAFETY: the title's lock (planning compared its use and how it is
         // taken), which its threads change only by atomic means.

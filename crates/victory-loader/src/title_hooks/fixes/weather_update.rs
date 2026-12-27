@@ -1,20 +1,20 @@
-//! The title's weather update, where [`super::weather`] and [`super::rain`]
-//! both work: one detour for the two, the weather's data that they share, and
-//! a look at the title's memory that cannot fault.
+//! The title's weather update, where [`super::weather`], [`super::rain`] and
+//! [`super::season`] work: one detour for the three, the weather's data that
+//! they share, and a look at the title's memory that cannot fault.
 //!
-//! Either fix may be left out. Each asks for the detour as if it were alone
+//! Any of them may be left out. Each asks for the detour as if it were alone
 //! ([`Draft::shared_detour`]), and [`update`] runs the parts of those that are
 //! in ([`installed`]).
 //!
 //! The order in a frame (Tequila's): an expired hold ends, the title's own
-//! update, the rain for the weather that it chose, then a look at whether a
-//! lock was left behind. All of it is on the thread of the title's update.
+//! update, the rain for the weather that it chose, a look at whether a lock was
+//! left behind, and one at the season. All of it is on the thread of the title's update.
 
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 
 use super::super::{Draft, Refused, installed, title};
-use super::{rain, weather};
+use super::{rain, season, weather};
 
 /// `update()`: push rsi ; sub rsp, 50h.
 pub(super) const UPDATE: usize = 0x237_0F50;
@@ -103,11 +103,12 @@ pub(super) fn named(d: &Draft, what: &'static str, uses: &[Use]) -> Result<(), R
         .try_for_each(|(at, code, _)| d.relies_on(what, *at, code))
 }
 
-/// Which of the two fixes are in.
+/// Which of the three fixes are in.
 #[derive(Clone, Copy)]
 struct Parts {
     weather: bool,
     rain: bool,
+    season: bool,
 }
 
 /// The title's update with the parts of the fixes around it.
@@ -118,6 +119,7 @@ extern "win64" fn update() {
         Parts {
             weather: has(weather::HOOK.name),
             rain: has(rain::HOOK.name),
+            season: has(season::HOOK.name),
         }
     });
     around(
@@ -133,6 +135,7 @@ extern "win64" fn update() {
         },
         rain::after,
         weather::after,
+        season::after,
     );
 }
 
@@ -142,6 +145,7 @@ fn around(
     original: impl FnOnce(),
     rain: impl FnOnce(),
     lock: impl FnOnce(),
+    season: impl FnOnce(),
 ) {
     if parts.weather {
         hold();
@@ -152,6 +156,9 @@ fn around(
     }
     if parts.weather {
         lock();
+    }
+    if parts.season {
+        season();
     }
 }
 
@@ -362,6 +369,7 @@ mod tests {
             .iter()
             .chain(weather::USES)
             .chain(rain::USES)
+            .chain(season::USES)
             .chain(super::super::rain_range::USES)
         {
             assert_eq!(named_by(*at, code), *place, "+{at:#x}");
@@ -370,20 +378,27 @@ mod tests {
 
     #[test]
     fn each_part_runs_only_when_its_fix_is_in() {
-        for (weather, rain, want) in [
-            (true, true, "hold title rain lock"),
-            (true, false, "hold title lock"),
-            (false, true, "title rain"),
-            (false, false, "title"),
+        for (weather, rain, season, want) in [
+            (true, true, true, "hold title rain lock season"),
+            (true, true, false, "hold title rain lock"),
+            (true, false, false, "hold title lock"),
+            (false, true, false, "title rain"),
+            (false, false, true, "title season"),
+            (false, false, false, "title"),
         ] {
             let ran = RefCell::new(Vec::new());
             let run = |what| ran.borrow_mut().push(what);
             around(
-                Parts { weather, rain },
+                Parts {
+                    weather,
+                    rain,
+                    season,
+                },
                 || run("hold"),
                 || run("title"),
                 || run("rain"),
                 || run("lock"),
+                || run("season"),
             );
             assert_eq!(ran.into_inner().join(" "), want);
         }
@@ -405,10 +420,10 @@ mod tests {
         Some((info.image_base as usize, bytes))
     }
 
-    /// Each fix alone and both together get the detour, once in the title's
+    /// Each fix alone and all together get the detour, once in the title's
     /// code, and every byte that they expect is there.
     #[test]
-    fn the_title_takes_either_fix_alone_and_both() {
+    fn the_title_takes_each_fix_alone_and_all() {
         let Some((base, bytes)) = title_image() else {
             println!("VICTORY_TITLE_EXE is not set: nothing to check");
             return;
@@ -424,6 +439,8 @@ mod tests {
             &["weather"][..],
             &["rain"],
             &["weather", "rain"],
+            &["season-sync"],
+            &["weather", "rain", "season-sync"],
             &["rain-range"],
         ] {
             let (plan, outcomes) = plan_of(names);
@@ -448,7 +465,8 @@ mod tests {
             written.push(plan.edits.len());
         }
         // The weather's four calls, two rewrites and the detour; the detour.
-        assert_eq!(written, [8, 1, 9, 3]);
+        // The season has two more: the load and the clear.
+        assert_eq!(written, [8, 1, 9, 3, 12, 3]);
     }
 
     /// Of the clock's flags only one was ever taken for "stands still", and
@@ -457,6 +475,7 @@ mod tests {
     fn the_cheat_flag_is_not_used() {
         const CHEATED: usize = 0x7F0_28B3;
         let uses = USES.iter().chain(weather::USES).chain(rain::USES);
+        let uses = uses.chain(season::USES);
         assert!(uses.into_iter().all(|(.., place)| *place != CHEATED));
     }
 

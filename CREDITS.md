@@ -97,7 +97,13 @@ hashes in those comments identify the exact revisions.
   **VODKA** v0.9.0-rc.4 (GPL-3.0-or-later).
 - **[Tequila](https://github.com/recompdev/tequila)** (`be81e62`, `207a096`,
   GPL-3.0-or-later): when a weather lock counts as left behind, which types and
-  states are the story's, and the title's weather lock.
+  states are the story's, the title's weather lock, and a season that only moves
+  forward (`title_hooks/fixes/season.rs`, with `sov87/larp-weather-fix`).
+- **[Clancy](https://github.com/ka1qux/clancy-larp)** by ka1qux (`1409975`,
+  GPL-3.0-or-later): why a story list that was not cleared before a load must not
+  move the season, and the wait for quiet play.
+- **VI-Patch "Weather fix"** by ZiZc3, TaPiOn-, and idarius: which season belongs
+  to which chapter. No code of it is used.
 - **[sov87/larp-weather-fix](https://github.com/sov87/larp-weather-fix)**
   (`4a675df`, GPL-3.0-or-later): the places in the title and the faults behind
   the weather fix, on which both of the above build.

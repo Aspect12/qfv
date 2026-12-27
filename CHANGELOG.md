@@ -6,13 +6,14 @@ All notable changes to QFV are documented in this file.
 
 ### Weather & Rain Fixes
 
-Three faults of the game's own weather, mended and on by default (`=0` turns one off):
+Four faults of the game's own weather, mended and on by default (`=0` turns one off):
 
-- **Stuck weather (`VICTORY_FIX_WEATHER`):** A weather forced by a script goes back to the schedule on time, and one that a script left behind is let go after a few minutes of free roam. Missions, cutscenes, and story weather such as hurricanes are left alone, and the season in your save is never changed.
+- **Stuck weather (`VICTORY_FIX_WEATHER`):** A weather forced by a script goes back to the schedule on time, and one that a script left behind is let go after a few minutes of free roam. Missions, cutscenes, and story weather such as hurricanes are left alone.
 - **Missing rain (`VICTORY_FIX_RAIN`):** Rain, showers, and thunderstorms of the seasons now have falling rain, not just wet ground.
+- **Season stuck behind the story (`VICTORY_FIX_SEASON_SYNC`):** The weather's season moves forward to the one of the chapter you have reached, so spring rain and summer storms come when they should. Your next save keeps the new season, and turning the fix off later does not undo that. Set it to `0` before loading a save that you want left as it is.
 - **Jumping ground fog (`VICTORY_FIX_RAIN_RANGE`):** In rain, the height map behind the ground fog is always read with its own frame's range.
 
-`VICTORY_BENCH` leaves the first two out unless they are set to `1`, so benchmark routes stay comparable.
+`VICTORY_BENCH` leaves the first three out unless they are set to `1`, so benchmark routes stay comparable.
 
 ## v0.4.1 — 2026-12-26
 

@@ -161,9 +161,10 @@ Common switches:
 | `VICTORY_WAVE_LDS_SYNC=0` | Leave out the waits between the lanes of a console wave around thread-group memory, in groups that fit in one wave |
 | `VICTORY_AUDIO_CAPTURE=<file.wav>` | Record audio output |
 | `VICTORY_XMA_DUMP=<dir>` | Save the first 32 XMA voices' context and input |
-| `VICTORY_BENCH=<route file>` | Scripted benchmark route with per-segment frame statistics. Leaves out `VICTORY_FIX_WEATHER` and `VICTORY_FIX_RAIN` unless they are set to `1` |
+| `VICTORY_BENCH=<route file>` | Scripted benchmark route with per-segment frame statistics. Leaves out `VICTORY_FIX_WEATHER`, `VICTORY_FIX_RAIN`, and `VICTORY_FIX_SEASON_SYNC` unless they are set to `1` |
 | `VICTORY_FIX_WEATHER=0` | Leave a weather that a script forced and left behind as it is, and the title's faults on the way back to its schedule |
 | `VICTORY_FIX_RAIN=0` | Leave the seasons' wet weathers without falling rain, as the title has them |
+| `VICTORY_FIX_SEASON_SYNC=0` | Leave the weather's season as the save has it. On, it follows the story's chapter, and the next save keeps the new season even if the fix is switched off later |
 | `VICTORY_FIX_RAIN_RANGE=0` | Let the rain's height map be read with the next frame's range (the ground fog can jump for a frame) |
 
 Switches of the changes to the title's own code (for speed, for a card that is

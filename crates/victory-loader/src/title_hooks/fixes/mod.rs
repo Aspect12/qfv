@@ -5,9 +5,9 @@
 //! change is the smallest that ends the fault, mostly along a way that the title
 //! already has. None changes the picture or the game.
 //!
-//! The last three are faults of its weather, on a console too. They do change
+//! The last four are faults of its weather, on a console too. They do change
 //! the picture: that is what they are for. A benchmark compares pictures and
-//! frame times with those of other builds, so [`NOT_IN_A_BENCH`] names the two
+//! frame times with those of other builds, so [`NOT_IN_A_BENCH`] names those
 //! that change which weather there is; `VICTORY_BENCH` leaves them out unless
 //! their own switch asks for them.
 //!
@@ -21,6 +21,7 @@
 //! | `VICTORY_FIX_ELEMENT_POOL` | [`element_pool`]: a full pool traps |
 //! | `VICTORY_FIX_WEATHER` | [`weather`]: a forced weather does not let go |
 //! | `VICTORY_FIX_RAIN` | [`rain`]: rain types of the seasons without rain |
+//! | `VICTORY_FIX_SEASON_SYNC` | [`season`]: a season that stays behind the story |
 //! | `VICTORY_FIX_RAIN_RANGE` | [`rain_range`]: a height map read with the next frame's range |
 //!
 //! All are on ([`ON`]). A fix's own switch (`=0`) leaves it out, and
@@ -34,6 +35,7 @@ pub mod rain;
 pub mod rain_range;
 pub mod range_lock;
 pub mod reflect_free;
+pub mod season;
 pub mod weather;
 mod weather_update;
 
@@ -55,13 +57,14 @@ const ON: &[&str] = &[
     "weather",
     "rain",
     "rain-range",
+    "season-sync",
 ];
 
 /// Set to a route's file, it runs a benchmark.
 const BENCH: &str = "VICTORY_BENCH";
 
 /// The fixes that a benchmark goes without unless their own switch is set.
-const NOT_IN_A_BENCH: &[&str] = &["weather", "rain"];
+const NOT_IN_A_BENCH: &[&str] = &["weather", "rain", "season-sync"];
 
 /// Whether `hook` is on though its own switch is not set.
 pub(super) fn by_default(hook: &Hook, env: &dyn Fn(&str) -> Option<String>) -> bool {
@@ -90,7 +93,7 @@ mod tests {
             .is_some()
         };
         let fixes = HOOKS.iter().filter(|h| h.class == Class::Fix);
-        assert_eq!(fixes.clone().count(), 9);
+        assert_eq!(fixes.clone().count(), 10);
         // The speed hooks have a switch of their own: out of the way.
         let speed_off = ("VICTORY_TITLE_HOOKS", "0");
         for h in HOOKS {
@@ -133,6 +136,7 @@ mod tests {
         for (name, switch) in [
             ("weather", "VICTORY_FIX_WEATHER"),
             ("rain", "VICTORY_FIX_RAIN"),
+            ("season-sync", "VICTORY_FIX_SEASON_SYNC"),
         ] {
             assert!(ask(name, &[]));
             assert!(!ask(name, &[bench]));

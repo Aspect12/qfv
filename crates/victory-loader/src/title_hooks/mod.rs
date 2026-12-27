@@ -99,6 +99,7 @@ pub const HOOKS: &[&Hook] = &[
     &fixes::weather::HOOK,
     &fixes::rain::HOOK,
     &fixes::rain_range::HOOK,
+    &fixes::season::HOOK,
     &shared_table_race::HOOK,
 ];
 

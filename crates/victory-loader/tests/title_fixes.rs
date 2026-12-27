@@ -14,7 +14,11 @@ use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
 use std::time::Duration;
 
-use victory_loader::title_hooks::{self, fixes::weather, vram_budget};
+use victory_loader::title_hooks::{
+    self,
+    fixes::{season, weather},
+    vram_budget,
+};
 use victory_loader::{ImportResolver, Provenance, Resolution, UnimplementedPolicy, prepare};
 use victory_pe::ImportSymbol;
 use windows_sys::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryA};
@@ -146,11 +150,12 @@ fn each_fault_is_survived() {
             "element-pool",
             "weather",
             "rain",
-            "rain-range"
+            "rain-range",
+            "season-sync"
         ]
     );
     let t = Title(base);
-    let faults: [(&str, fn(Title)); 15] = [
+    let faults: [(&str, fn(Title)); 16] = [
         (
             "the mixer gives its lock back",
             the_mixer_gives_its_lock_back,
@@ -199,6 +204,7 @@ fn each_fault_is_survived() {
             "a height map keeps its frame's range",
             a_height_map_keeps_its_frames_range,
         ),
+        ("the season follows the story", the_season_follows_the_story),
     ];
     for (what, check) in faults {
         println!("{what}");
@@ -881,4 +887,131 @@ fn a_height_map_keeps_its_frames_range(t: Title) {
     range([310.0, -10.0]);
     assert_eq!(read(), [300.0, -20.0]);
     println!("{}", report("rain-range"));
+}
+
+/// The seasons in the title's places, by the names that it has for them, and
+/// the title's own list of the story, save and load.
+fn the_season_follows_the_story(t: Title) {
+    const WINTER: [u32; 3] = [0x3EAC_282A, 0xB0DC_B669, 0xD74C_17E3];
+    const SPRING: [u32; 3] = [0x6A4F_DBC9, 0x011C_FBC6, 0x6F9D_6D8A];
+    const SUMMER: [u32; 3] = [0x91F6_D955, 0xE402_EEEA, 0x968B_63D3];
+    const AUTUMN: [u32; 3] = [0x6C51_F409, 0xB0F3_4E0C, 0x2F8A_57A0];
+    const SEASON: usize = 0xAB4_6548;
+    const SLOTS: usize = 8;
+    let w = Weather::new(t);
+    // Four seasons with two halves each.
+    let sets = vec![0u64; 3 * 4].leak().as_mut_ptr() as usize;
+    let halves = vec![0u64; 5 * 8].leak().as_mut_ptr() as usize;
+    for (i, [season, early, late]) in [WINTER, SPRING, SUMMER, AUTUMN].into_iter().enumerate() {
+        // SAFETY: the memory of the two lists above.
+        unsafe {
+            let set = sets + 24 * i;
+            (set as *mut u32).write(season);
+            ((set + 8) as *mut usize).write(halves + 80 * i);
+            ((set + 16) as *mut u16).write(2);
+            for (j, name) in [early, late].into_iter().enumerate() {
+                let half = halves + 80 * i + 40 * j;
+                (half as *mut [u32; 2]).write([name, 100 + (i * 2 + j) as u32]);
+            }
+        }
+    }
+    t.set(0xAB4_6538, sets);
+    t.set(0xAB4_6540, 4u16);
+    // The list, as the title probes it: by the low bits, then the next.
+    let list = vec![0u32; 3 * SLOTS].leak().as_mut_ptr() as usize;
+    let story = |facts: &[u32]| {
+        // SAFETY: the memory of the list above.
+        let list = unsafe { std::slice::from_raw_parts_mut(list as *mut [u32; 3], SLOTS) };
+        list.fill([0; 3]);
+        for fact in facts {
+            let mut at = *fact as usize % SLOTS;
+            while list[at][0] != 0 {
+                at = (at + 1) % SLOTS;
+            }
+            list[at] = [*fact, 0xFFFF, 0];
+        }
+        t.set(0x9DF_7A2C, facts.len() as u32);
+    };
+    t.set(0x9DF_7A30, list);
+    t.set(0x9DF_7A28, SLOTS as u32);
+    let chapters = [
+        (0x0161_2DBB, [WINTER[0], WINTER[2]], [0u32, 1]),
+        (0x63F7_F2EB, [SPRING[0], SPRING[1]], [1, 0]),
+        (0x35C1_167E, [SPRING[0], SPRING[2]], [1, 1]),
+        (0x47B0_3A5C, [SUMMER[0], SUMMER[1]], [2, 0]),
+        (0x9817_5B29, [AUTUMN[0], AUTUMN[1]], [3, 0]),
+    ];
+    let facts: Vec<u32> = chapters.iter().map(|c| c.0).collect();
+    let free = [[0, u32::MAX]; 2];
+    let sync = || season::sync_now().expect("no lock is busy");
+    // The start, before the first chapter.
+    story(&[]);
+    t.set(SEASON, [0u32, 0]);
+    let start = (WINTER[0], WINTER[1]);
+    assert_eq!(sync(), (0, start, start));
+    let mut before = start;
+    for (i, (_, [season, half], place)) in chapters.into_iter().enumerate() {
+        // All chapters up to this one are in the list.
+        story(&facts[..=i]);
+        t.set(DAY_OFFSET, 3i32);
+        assert_eq!(sync(), (i + 1, before, (season, half)));
+        assert_eq!(t.get::<[u32; 2]>(SEASON), place);
+        // The title's own part of it: the schedule's offset goes.
+        assert_eq!(t.get::<i32>(DAY_OFFSET), 0);
+        assert_eq!(w.locks(), free);
+        before = (season, half);
+        // Not again, and not back.
+        assert_eq!(sync(), (i + 1, before, before));
+        story(&facts[..i]);
+        assert_eq!(sync(), (i, before, before));
+    }
+    // From the start to the last at once. Not in a mission; not a season that
+    // no chapter has.
+    story(&facts);
+    t.set(SEASON, [0u32, 0]);
+    t.set(0x98F_84A8, 1u8);
+    assert_eq!(sync(), (5, start, start));
+    t.set(0x98F_84A8, 0u8);
+    t.set(SEASON, [2u32, 1]);
+    let late_summer = (SUMMER[0], SUMMER[2]);
+    assert_eq!(sync(), (5, late_summer, late_summer));
+    t.set(SEASON, [0u32, 0]);
+    assert_eq!(sync().2, (AUTUMN[0], AUTUMN[1]));
+
+    // What the title puts into a save is the two names, and it takes them back.
+    let save = [0u32; 16].map(std::cell::Cell::new);
+    // SAFETY: the title's save and load of the clock and the season.
+    let (keep, load): (
+        extern "system" fn(*const std::cell::Cell<u32>),
+        extern "system" fn(*const std::cell::Cell<u32>) -> u64,
+    ) = unsafe { (t.function(0x288_0CB0), t.function(0x288_0D50)) };
+    // The save notes the session's number too.
+    const SESSION: usize = 0x9E2_4D98;
+    let mut session = [0u64; 0x40];
+    session[0x178 / 8] = 1;
+    t.set(SESSION, session.as_ptr() as usize);
+    keep(save.as_ptr());
+    t.set(SESSION, 0usize);
+    assert_eq!([save[10].get(), save[11].get()], [AUTUMN[0], AUTUMN[1]]);
+    t.set(SEASON, [0u32, 0]);
+    load(save.as_ptr());
+    assert_eq!(t.get::<[u32; 2]>(SEASON), [3, 0]);
+    // A save of the first chapter after play in the last. The title clears the
+    // list before a load: believed. If it did not, the save keeps its season.
+    save[10].set(WINTER[0]);
+    save[11].set(WINTER[1]);
+    let winter_after = |clear: bool| {
+        story(&facts);
+        season::played();
+        if clear {
+            // SAFETY: the title's own clear, with nothing registered.
+            unsafe { t.function::<extern "system" fn()>(0x3B2_6250)() };
+            assert_eq!(t.get::<u32>(0x9DF_7A2C), 0, "the list is not empty");
+            story(&facts[..1]);
+        }
+        load(save.as_ptr());
+        sync()
+    };
+    assert_eq!(winter_after(false), (5, start, start));
+    assert_eq!(winter_after(true), (1, start, (WINTER[0], WINTER[2])));
 }
