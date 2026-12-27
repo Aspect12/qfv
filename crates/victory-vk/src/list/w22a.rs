@@ -9,7 +9,7 @@
 //!   ~58k -> ~8-14k per 10 s, VRAM and commit maxima unchanged, picture
 //!   clean.
 //!   Since run 2906 (3.0-8.2 ms a frame still) a large recording's memory is
-//!   kept too, and given back on every 64th reuse ([`release_every`],
+//!   kept too, and given back on every 256th reuse ([`release_every`],
 //!   `VICTORY_VK_ARENA_RELEASE_EVERY`), within [`KEPT_CALLS`] for all pools
 //!   together ([`Kept`]); past that the rule above holds.
 //!
@@ -40,12 +40,14 @@ pub const DEFAULT: u32 = ALL;
 pub const ARENA_RELEASE_EVERY: u32 = 8;
 const LARGE: u32 = 4096;
 
-/// `VICTORY_VK_ARENA_RELEASE_EVERY` (64): an arena's pool gives its memory back
+/// `VICTORY_VK_ARENA_RELEASE_EVERY` (256; 64 before Goal25 wave 8B): an arena's pool gives its memory back
 /// on every so many reuses. `0`: the rule of before, on every 8th and after
 /// each large recording.
 ///
 /// Why: a reset that gives the memory back takes 14 us for 500 calls and 300
-/// for 12,000, one that keeps it 1 to 20 (`vk_gpu_p99_bench_arena_resets`).
+/// for 12,000, one that keeps it 1 to 20 (`vk_gpu_p99_bench_arena_resets`). On
+/// every 64th they were a sixth of all that resets take; what the pools hold
+/// together is bounded by [`KEPT_CALLS`], not by this.
 pub fn release_every() -> u32 {
     static N: OnceLock<u32> = OnceLock::new();
     *N.get_or_init(|| {
@@ -58,7 +60,7 @@ pub fn release_every() -> u32 {
 }
 
 fn every(v: Option<&str>) -> u32 {
-    v.and_then(|v| v.trim().parse().ok()).unwrap_or(64)
+    v.and_then(|v| v.trim().parse().ok()).unwrap_or(256)
 }
 
 /// The calls that all pools of a device keep memory for, at most, beyond what
@@ -196,7 +198,7 @@ mod tests {
     fn vk_cpu_p99_pools_keep_their_memory_within_a_bound() {
         assert_eq!(
             (every(None), every(Some("8")), every(Some("0"))),
-            (64, 8, 0)
+            (256, 8, 0)
         );
         // Pools of four sizes, some past the old rule, for 640 reuses each.
         let run = |every: u32, pools: u32| {
@@ -231,15 +233,16 @@ mod tests {
     /// given back: `vk_gpu_p99_bench_arena_resets`).
     #[test]
     fn vk_cpu_p99_more_kept_calls_are_fewer_releases() {
+        const FRAMES: u32 = 4000;
         assert_eq!(kept_of(None), KEPT_CALLS);
         assert_eq!(kept_of(Some("256")), 256 << 10);
         assert_eq!(kept_of(Some("999999999")), 4 << 20);
-        let run = |bound: u64| {
+        let run = |bound: u64, every: u32| {
             let kept = Kept::default();
             let mut free: Vec<(u32, u32)> = vec![(0, 0); 240];
             let mut busy = std::collections::VecDeque::new();
             let (mut us, mut most, mut seed) = (0.0, 0, 1u64);
-            for _ in 0..500 {
+            for _ in 0..FRAMES {
                 let mut lists = Vec::new();
                 for _ in 0..60 {
                     seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
@@ -255,7 +258,7 @@ mod tests {
                 if busy.len() > 3 {
                     for ((mut mine, reuse), calls) in busy.pop_front().unwrap() {
                         let held = mine.max(calls);
-                        let keep = kept.keep_within(bound, 64, reuse + 1, 1, calls, &mut mine);
+                        let keep = kept.keep_within(bound, every, reuse + 1, 1, calls, &mut mine);
                         us += match keep {
                             true => 1.0 + 0.8e-3 * f64::from(calls),
                             false => 3.0 + 25e-3 * f64::from(held),
@@ -266,15 +269,17 @@ mod tests {
                 }
             }
             eprintln!(
-                "{}K kept: {:.0} us a frame, {}K calls at most",
+                "{}K kept, every {every}: {:.0} us a frame, {}K calls at most",
                 bound >> 10,
-                us / 500.0,
+                us / f64::from(FRAMES),
                 most >> 10
             );
             (us, most)
         };
-        let (before, most_before) = run(256 << 10);
-        let (now, most) = run(KEPT_CALLS);
+        let (before, most_before) = run(256 << 10, 64);
+        let (now, most) = run(KEPT_CALLS, 64);
+        let (rarer, most_rarer) = run(KEPT_CALLS, every(None));
+        assert!(rarer < now && most_rarer < KEPT_CALLS + (64 << 10));
         assert!(now < 0.8 * before, "{before} {now}");
         assert!(most_before > 256 << 10, "the old rule keeps past its bound");
         assert!(most < KEPT_CALLS + (64 << 10), "{most}");
