@@ -242,10 +242,11 @@ fn a_swap_makes_its_views_first_and_repoints_once_lists_in_flight_are_done() {
 /// adopt (a slot showed the texture other slots of its key waited for) is
 /// queued, its views made, and the re-point of the waiting slots waits until
 /// everything submitted by then is done. Fails on the code before: `vkdesc`
-/// re-pointed inside the slot write. (The only test that queues an adopt: the
-/// queue is global.)
+/// re-pointed inside the slot write. (The queue is global: the tests that
+/// queue adopts hold [`ADOPTS`].)
 #[test]
 fn an_adopt_repoints_once_lists_in_flight_are_done() {
+    let _one = lock(&ADOPTS);
     let (t, card) = setup();
     let a = make(&t, 7);
     let image = image_of(&a);
@@ -278,6 +279,62 @@ fn an_adopt_repoints_once_lists_in_flight_are_done() {
     assert_eq!(repoints(&card), vec![Op::Repoint { key: key(7), image }]);
     t.adopt_step();
     assert_eq!(repoints(&card).len(), 1, "once");
+    assert_eq!(card.violations.load(Relaxed), 0);
+}
+
+/// One test at a time queues adopts.
+static ADOPTS: Mutex<()> = Mutex::new(());
+
+/// Many adopts behind one gate: the card is asked for the gate once a step,
+/// not once an adopt; all re-point when it is reached; one queued again
+/// meanwhile starts over behind a later gate, with the images both kept.
+#[test]
+fn serial_adopts_of_one_gate_ask_for_it_once() {
+    let _one = lock(&ADOPTS);
+    let (t, card) = setup();
+    let made: Vec<_> = (0..50).map(|n| make(&t, n)).collect();
+    card.set_epoch(7);
+    for (n, a) in made.iter().enumerate() {
+        assert!(crate::vk_tex::queue_adopt(key(n as u64), a));
+    }
+    let repoints = |card: &FakeCard| {
+        let log = card.log();
+        log.iter()
+            .filter(|op| matches!(op, Op::Repoint { .. }))
+            .count()
+    };
+    let asked = |card: &FakeCard| card.reached_calls.load(Relaxed);
+    t.adopt_step();
+    for _ in 0..3 {
+        let before = asked(&card);
+        t.adopt_step();
+        assert_eq!(asked(&card) - before, 1, "one gate");
+    }
+    assert_eq!((repoints(&card), lock(&t.adopt_wait).len()), (0, 50));
+    // Key 3 again, with an image to keep, behind gate 9 now.
+    let kept = made[3].texture();
+    let holders = Arc::strong_count(&kept);
+    assert!(crate::vk_tex::queue_adopt_keep(
+        key(3),
+        &made[3],
+        Some(kept.clone())
+    ));
+    assert!(crate::vk_tex::queue_adopt_keep(
+        key(3),
+        &made[3],
+        Some(kept.clone())
+    ));
+    crate::vk_tex::adopt_keep_if_queued(key(3), &kept);
+    assert_eq!(Arc::strong_count(&kept), holders + 1, "kept once");
+    card.set_epoch(9);
+    *card.reached_to.lock().unwrap() = e(7);
+    t.adopt_step();
+    assert_eq!((repoints(&card), lock(&t.adopt_wait).len()), (49, 1));
+    assert_eq!(Arc::strong_count(&kept), holders + 1, "still kept");
+    *card.reached_to.lock().unwrap() = e(9);
+    t.adopt_step();
+    assert_eq!((repoints(&card), lock(&t.adopt_wait).len()), (50, 0));
+    assert_eq!(Arc::strong_count(&kept), holders, "let go");
     assert_eq!(card.violations.load(Relaxed), 0);
 }
 
@@ -1956,4 +2013,82 @@ fn the_phase_twos_of_a_step_read_last_once_after_every_repoint() {
     }
     assert_eq!(t.counters().swaps_finished, 3);
     assert_eq!(card.violations.load(Relaxed), 0);
+}
+
+/// `serial_adopt_and_by_id_speed -- --ignored --nocapture`: queueing adopts
+/// from six threads, a step with many waiting behind one gate, and `by_id`
+/// beside a thread that holds the table half of the time.
+#[test]
+#[ignore]
+fn serial_adopt_and_by_id_speed() {
+    use std::time::{Duration, Instant};
+    let _one = lock(&ADOPTS);
+    let (t, card) = setup();
+    const N: u64 = 2400;
+    let made: Vec<_> = (0..N).map(|n| make(&t, n)).collect();
+    card.set_epoch(7);
+    let per: u64 = std::thread::scope(|s| {
+        let hs: Vec<_> = made
+            .chunks(400)
+            .enumerate()
+            .map(|(c, chunk)| {
+                s.spawn(move || {
+                    let from = Instant::now();
+                    for (n, a) in chunk.iter().enumerate() {
+                        crate::vk_tex::queue_adopt(key((c * 400 + n) as u64), a);
+                    }
+                    from.elapsed().as_nanos() as u64
+                })
+            })
+            .collect();
+        hs.into_iter().map(|h| h.join().unwrap()).sum()
+    });
+    eprintln!("queue_adopt, 6 threads, {N} keys: {} ns each", per / N);
+    t.adopt_step();
+    let (from, asked) = (Instant::now(), card.reached_calls.load(Relaxed));
+    for _ in 0..50 {
+        t.adopt_step();
+    }
+    eprintln!(
+        "adopt_step, {N} waiting: {:.1} us, {} gate looks",
+        from.elapsed().as_secs_f64() * 1e6 / 50.0,
+        (card.reached_calls.load(Relaxed) - asked) / 50
+    );
+    *card.reached_to.lock().unwrap() = e(7);
+    t.adopt_step();
+    let stop = AtomicBool::new(false);
+    let id = made[1000].texture_id();
+    let mut took = std::thread::scope(|s| {
+        s.spawn(|| {
+            let wait = |d: Duration| {
+                let from = Instant::now();
+                while from.elapsed() < d {
+                    std::hint::spin_loop();
+                }
+            };
+            while !stop.load(Relaxed) {
+                let held = lock(&t.table);
+                wait(Duration::from_micros(50));
+                drop(held);
+                wait(Duration::from_micros(50));
+            }
+        });
+        let took: Vec<u64> = (0..20_000)
+            .map(|_| {
+                let from = Instant::now();
+                assert!(t.by_id(id).is_some());
+                let ns = from.elapsed().as_nanos() as u64;
+                (0..200).for_each(|_| std::hint::spin_loop());
+                ns
+            })
+            .collect();
+        stop.store(true, Relaxed);
+        took
+    });
+    let mean = took.iter().sum::<u64>() / took.len() as u64;
+    took.sort_unstable();
+    eprintln!(
+        "by_id beside a table holder: mean {mean} ns, p99 {} ns",
+        took[took.len() * 99 / 100]
+    );
 }

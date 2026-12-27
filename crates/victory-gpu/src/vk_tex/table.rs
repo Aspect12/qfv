@@ -39,13 +39,9 @@ pub(super) enum Slot {
 pub(super) struct Table {
     /// The frontend's lookups: one strong Arc per key.
     pub(super) slots: HashMap<TexKey, Slot>,
-    /// The release hook's lookup. Weak: a texture whose last Arc dropped is
-    /// simply not found. Direct-indexed by id (vk-l3-desc-shrink: ids are
-    /// dense and never reused; no hashing).
-    pub(super) by_id: id_map::IdMap<VkTexture>,
     /// The textures `retire.rs` took out of the lookups above and has not
     /// put back or let go: what the release hook finds a mark's texture by
-    /// when `by_id` has none ([`Textures::missed`]).
+    /// when the id lookup has none ([`Textures::missed`]).
     pub(super) limbo: HashMap<TextureId, std::sync::Weak<VkTexture>>,
     /// Subresources `record_upload` did not do (card-owned or unmapped pages,
     /// a full ring): the hook adds them to its next call's work. An entry
@@ -95,6 +91,12 @@ pub(crate) struct Textures {
     pub(super) drainer: dead_drain::Drainer,
     /// See the module doc: map operations only.
     pub(super) table: Mutex<Table>,
+    /// The lookup by engine id ([`Textures::by_id`]). Weak: a texture whose
+    /// last Arc dropped is simply not found. Changed under `table`'s lock, in
+    /// step with it, and read without it: the lookup is the submit thread's
+    /// at every step of the entry, and the audit, the retire passes and the
+    /// release hook's walk hold `table` meanwhile. Its own locks are leaves.
+    pub(super) ids: id_map::IdMap<VkTexture>,
     /// Wave 13 + Wave H14b: 64-way cache-line-padded sharded read-mostly
     /// `FxHashMap` mirror of `Slot::Ready` entries so parallel `sync_pages`
     /// threads calling `lookup()` never serialize or false-share `SRWLOCK`s.
@@ -231,7 +233,7 @@ impl Textures {
             match (&made, ours) {
                 (Ok(a), true) => {
                     table.slots.insert(key, Slot::Ready(a.clone()));
-                    table.by_id.insert(a.texture_id(), Arc::downgrade(a));
+                    self.ids.insert(a.texture_id(), Arc::downgrade(a));
                     self.fast_shard(&key)
                         .write()
                         .unwrap_or_else(|e| e.into_inner())
@@ -544,7 +546,7 @@ impl Textures {
     pub(crate) fn clear_slots_for_test(&self) {
         let mut table = lock(&self.table);
         table.slots.clear();
-        table.by_id.clear();
+        self.ids.clear();
         for shard in self.fast_slots.0.iter() {
             shard.0.write().unwrap_or_else(|e| e.into_inner()).clear();
         }
@@ -631,13 +633,10 @@ impl Textures {
     /// 4x4 texels in a float format (the title's exposure values).
     pub(crate) fn tiny_float(&self) -> Vec<Arc<VkTexture>> {
         use ash::vk::Format as F;
-        let weak: Vec<_> = lock(&self.table)
-            .by_id
-            .iter()
-            .map(|(_, w)| w.clone())
-            .collect();
-        weak.into_iter()
-            .filter_map(|w| w.upgrade())
+        self.ids
+            .entries()
+            .into_iter()
+            .filter_map(|(_, w)| w.upgrade())
             .filter(|t| {
                 let d = &t.texture().desc;
                 d.extent.width <= 8
@@ -656,9 +655,8 @@ impl Textures {
 
     /// The release hook's lookup: the live texture with this engine id.
     pub(crate) fn by_id(&self, id: TextureId) -> Option<Arc<VkTexture>> {
-        // The table is let go before the upgrade: the Arc may be the last
-        // one (a release that raced) and its drop takes the dead queue's lock.
-        let weak = lock(&self.table).by_id.get(&id).cloned()?;
-        weak.upgrade()
+        // Upgraded with no lock held: the Arc may be the last one (a release
+        // that raced) and its drop takes the dead queue's lock.
+        self.ids.get(&id)?.upgrade()
     }
 }

@@ -630,12 +630,7 @@ impl Textures {
                 let blocks = card.drain_blocks();
                 let mut ids = std::collections::VecDeque::new();
                 if !blocks.is_empty() {
-                    let weak: Vec<(TextureId, Weak<VkTexture>)> = lock(&self.table)
-                        .by_id
-                        .iter()
-                        .map(|(k, w)| (k, w.clone()))
-                        .collect();
-                    for (id, w) in weak {
+                    for (id, w) in self.ids.entries() {
                         let Some(v) = w.upgrade() else { continue };
                         let t = v.texture();
                         if blocks.contains(&t.place.block) && tex::residency_eligible(t.desc.usage)

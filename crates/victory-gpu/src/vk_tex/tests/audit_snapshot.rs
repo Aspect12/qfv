@@ -241,7 +241,7 @@ fn a_texture_gone_from_the_table_in_a_batch_retires_its_new_image() {
         .expect("its new image");
     // Out of the id lookup only, as a release does first (its pending entry
     // stays, so phase 2 claims it).
-    lock(&t.table).by_id.remove(&gone);
+    t.ids.remove(&gone);
     let ids: Vec<TextureId> = all.iter().map(|a| a.texture_id()).collect();
     *card.reached_to.lock().unwrap() = e(10);
     assert_eq!(t.finish_swaps(&*card, &ids), 2);

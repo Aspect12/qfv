@@ -493,17 +493,19 @@ pub(super) extern "system" fn release_levels(texinfo: u64, entry: u64) -> u64 {
 /// 0x144FD2620: whether the old memory of a releasing job has no read
 /// still to land (the title asked whether its pages were I/O-pinned).
 pub(super) extern "system" fn release_ready(key: u64, levels: u64, old: u64) -> u64 {
-    let _t = layer::timed(layer::Spot::release_ready);
-    let t = at();
     let cur = (levels & 7) as u32;
     if cur == 0 {
         return 1;
     }
+    let t = at();
     let class = Class(t.g(t.m.globals.classes) + 56 * (key as usize & 0xFFF));
     let n = class.n();
     if n < cur && u64::from(n) < levels >> 61 {
         return 1;
     }
+    // From here on the records are locked (raised for the lock only: the title
+    // asks this of every job that waits, each tick).
+    let _t = layer::timed(layer::Spot::release_ready);
     // 0x144FD2697
     if !layer::is_handle(old) {
         warn(Warn::NotHandle, || {
@@ -518,7 +520,6 @@ pub(super) extern "system" fn release_ready(key: u64, levels: u64, old: u64) -> 
 /// whether the slot texture's handle has no read still to land (the title
 /// asked whether the dropped levels' pages were I/O-pinned).
 pub(super) extern "system" fn drop_ready(texinfo: u64, levels: u64) -> u64 {
-    let _t = layer::timed(layer::Spot::drop_ready);
     let t = at();
     let texinfo = texinfo as usize;
     let (cur, w) = ((levels & 7) as u32, (levels >> 61) as u32);
@@ -535,6 +536,8 @@ pub(super) extern "system" fn drop_ready(texinfo: u64, levels: u64) -> u64 {
         // 0x144FD272C
         return 1;
     }
+    // As in [`release_ready`].
+    let _t = layer::timed(layer::Spot::drop_ready);
     // 0x144FD2818, 0x144FD2762
     let handle = memory(t.slot(texinfo).texture());
     if !layer::is_handle(handle) {

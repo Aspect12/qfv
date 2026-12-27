@@ -480,8 +480,7 @@ impl Textures {
         let t0 = std::time::Instant::now();
         // Claim the new images: another thread's step skips an entry without
         // one. vk-audit-spike-killer: one `resid` lock and one walk of the
-        // swaps in flight for all of `ids` (was a lock and a walk each), and
-        // one `table` lock for their textures (was `by_id` each).
+        // swaps in flight for all of `ids` (was a lock and a walk each).
         let claimed: Vec<(TextureId, tex::Texture, u32)> = {
             let mut r = lock(&self.resid);
             let mut out = Vec::with_capacity(ids.len());
@@ -497,19 +496,11 @@ impl Textures {
         if claimed.is_empty() {
             return 0;
         }
-        let weaks: Vec<Option<Weak<VkTexture>>> = {
-            let table = lock(&self.table);
-            claimed
-                .iter()
-                .map(|(id, _, _)| table.by_id.get(id).cloned())
-                .collect()
-        };
-        // Upgraded with the table let go (an Arc may be the last one).
         let mut gone: Vec<(TextureId, tex::Texture)> = Vec::new();
         let mut to_swap: Vec<(TextureId, tex::Texture, u32, Arc<VkTexture>)> =
             Vec::with_capacity(claimed.len());
-        for ((id, new, to), w) in claimed.into_iter().zip(weaks) {
-            match w.and_then(|w| w.upgrade()) {
+        for (id, new, to) in claimed {
+            match self.by_id(id) {
                 Some(v) if v.last().is_none() => to_swap.push((id, new, to, v)),
                 _ => gone.push((id, new)),
             }
@@ -602,7 +593,7 @@ impl Textures {
             {
                 let mut table = lock(&self.table);
                 for (id, outstanding) in outstanding_all {
-                    if table.by_id.contains_key(&id) {
+                    if self.ids.contains_key(&id) {
                         table.pending.entry(id).or_default().extend(outstanding);
                     } else {
                         missed.push(id);

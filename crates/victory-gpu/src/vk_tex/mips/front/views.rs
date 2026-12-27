@@ -27,8 +27,13 @@ pub(super) fn texture_address(texture: usize) -> u64 {
 /// (`tex_ensure_d3d_resource_at_address`, which makes a resource object at
 /// it) and is given as it is.
 pub(super) extern "system" fn gpu_address(texture: u64) -> u64 {
-    let _t = layer::timed(layer::Spot::gpu_address);
     let address = texture_address(texture as usize);
+    // Nothing is locked for an address of memory.
+    let _t = if layer::is_handle(address) {
+        layer::timed(layer::Spot::gpu_address)
+    } else {
+        layer::timed_as_is(layer::Spot::gpu_address)
+    };
     if layer::is_handle(address) && !layer::is_loaded(address) {
         warn(Warn::AddressOfHandle, || {
             format!(
