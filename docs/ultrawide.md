@@ -102,9 +102,10 @@ On an RTX 5070 Ti with a 2560x1440 monitor:
 | Console and output | Looked at |
 |---|---|
 | Series S, 3440x1440 | scene, HUD, pause menu, pause map, black bars |
-| Series X, 3440x1440 | scene, HUD, pause menu, a submenu, loading art |
-| Series X, 2560x1440 | scene, HUD, pause menu, pause map |
+| Series X, 3440x1440 | scene, HUD, minimap, pause menu, a submenu, pause map, loading art |
+| Series X, 2560x1440 | scene, HUD, minimap, pause menu, pause map |
 | Series X, 3840x2160 | the same, for comparison |
+| Series X, 1920x1080 | scene, HUD, minimap, pause menu, pause map |
 | Series X, 1920x1080, render scale 1.0 | scene, HUD, loading screen |
 
 Not run on the card: 32:9, outputs above 4K, and three copies
