@@ -14,6 +14,8 @@ use crate::pipeline::{
 };
 use crate::test_card::{backend, in_vk, vvl_clean};
 
+mod diet;
+
 // Stage 1 of the 12-11 cleanup: the translation cache keys made while dxil-spirv was a
 // route (`C:/victory-cache/vk-w21a-fctrl` and its kin) must still hit, so the revision
 // string is what the direct route built then, character for character.

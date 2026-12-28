@@ -79,6 +79,9 @@ struct Reg {
 static REG: LazyLock<Mutex<Reg>> = LazyLock::new(|| Mutex::new(Reg::default()));
 static FRAME: AtomicU64 = AtomicU64::new(0);
 /// Reads from the cache, their words, and reads that failed.
+/// Stages held for good, as their words have no origin, and their words (0
+/// but for failed cache writes and replaced stages).
+static FOR_GOOD: [AtomicU64; 2] = [AtomicU64::new(0), AtomicU64::new(0)];
 static RELOADS: [AtomicU64; 3] = [AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0)];
 
 fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
@@ -120,6 +123,10 @@ impl Kept {
         {
             inner.last.store(now, Relaxed);
             return Kept(inner);
+        }
+        if origin.is_none() {
+            FOR_GOOD[0].fetch_add(1, Relaxed);
+            FOR_GOOD[1].fetch_add(spirv.words.len() as u64, Relaxed);
         }
         let inner = Arc::new(Inner {
             hot: Mutex::new(Hot {
@@ -166,13 +173,14 @@ impl Kept {
         RELOADS[0].fetch_add(1, Relaxed);
         RELOADS[1].fetch_add(read.words.len() as u64, Relaxed);
         let s = Arc::new(read);
-        hot.weak = Arc::downgrade(&s);
-        hot.strong = Some(s.clone());
-        drop(hot);
+        // Before anyone else can have them: a [`Kept`] made of words with no
+        // origin holds them for good.
         lock(&REG).origins.insert(
             Arc::as_ptr(&s) as usize,
             (Arc::downgrade(&s), origin.clone()),
         );
+        hot.weak = Arc::downgrade(&s);
+        hot.strong = Some(s.clone());
         Ok(s)
     }
 
@@ -243,6 +251,8 @@ pub fn cool(frame: u64) -> Cooled {
             stages = out.stages,
             held = out.held,
             held_mb = (out.held_words * 4) >> 20,
+            for_good_total = FOR_GOOD[0].load(Relaxed),
+            for_good_total_mb = (FOR_GOOD[1].load(Relaxed) * 4) >> 20,
             dropped_total = dropped,
             dropped_total_mb = (dropped_words * 4) >> 20,
             reloads = RELOADS[0].load(Relaxed),
@@ -335,6 +345,65 @@ mod tests {
         cool(base + 21 * COOL_FRAMES);
         let _ = std::fs::remove_dir_all(&dir2);
         assert!(kept2.get().is_err());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // Two threads that make pipelines of one stage at once: whoever has words
+    // whose origin was said first can let them go; the same words held before
+    // it was said stay for good (so `convert` says it first).
+    #[test]
+    fn vk_cpu_words_held_before_their_origin_is_said_never_go() {
+        if !on() {
+            return;
+        }
+        let (cache, key, dir) = cache_with(21, "order");
+        let early = Arc::new(stage(21));
+        let pinned = Kept::new(early.clone());
+        assert!(pinned.0.origin.is_none());
+        set_origin(&early, &cache, key);
+        let fine = Kept::new(early);
+        assert!(fine.0.origin.is_some());
+        assert!(!Arc::ptr_eq(&pinned.0, &fine.0));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // Thousands of cold stages read again by many threads at once, each making
+    // a new holder of what it read (as a pipeline made again does): every
+    // holder is the stage's one, so all the words go again.
+    #[test]
+    fn vk_cpu_words_read_again_by_many_threads_at_once_go_again() {
+        if !on() {
+            return;
+        }
+        let dir = std::env::temp_dir().join(format!("victory-vk-keep-many-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let cache = Arc::new(Cache::open(&dir).unwrap());
+        let kept: Vec<Kept> = (0..64u32)
+            .map(|n| {
+                let mut k = [0xa5u8; 32];
+                k[..4].copy_from_slice(&n.to_le_bytes());
+                cache.put(&Key(k), &stage(n)).unwrap();
+                let s = Arc::new(stage(n));
+                set_origin(&s, &cache, Key(k));
+                Kept::new(s)
+            })
+            .collect();
+        for _ in 0..20 {
+            for k in &kept {
+                lock(&k.0.hot).strong = None;
+            }
+            std::thread::scope(|s| {
+                for _ in 0..8 {
+                    s.spawn(|| {
+                        for (n, k) in kept.iter().enumerate() {
+                            let words = k.get().unwrap();
+                            assert_eq!(words.words, stage(n as u32).words);
+                            assert!(Arc::ptr_eq(&Kept::new(words).0, &k.0), "held apart");
+                        }
+                    });
+                }
+            });
+        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

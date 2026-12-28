@@ -39,13 +39,13 @@ enum Job {
     /// A pipeline's form: its stages in link order, its key without the mask.
     Form {
         b: &'static Backend,
-        stages: Vec<Prepared>,
+        stages: Vec<Arc<Prepared>>,
         key: Box<GraphicsKey>,
         asked: Asked,
     },
     /// Whether one of the stages writes memory.
     Writes {
-        stages: Vec<Prepared>,
+        stages: Vec<Arc<Prepared>>,
         writes: Arc<OnceLock<bool>>,
     },
 }
@@ -90,7 +90,7 @@ fn run(job: Job) {
             let _ = asked.set(made.ok());
         }
         Job::Writes { stages, writes } => {
-            let writes_memory = |p: &Prepared| match p.spirv.get() {
+            let writes_memory = |p: &Arc<Prepared>| match p.spirv.get() {
                 Ok(s) => victory_vk::shader::pipeline::writes_storage(&s.words),
                 Err(_) => true,
             };
@@ -100,7 +100,7 @@ fn run(job: Job) {
 }
 
 /// The ticket of the pipeline of `key` with a pixel program that looks at the mask.
-fn form(b: &Backend, stages: &[Prepared], key: GraphicsKey) -> Result<Ticket, Why> {
+fn form(b: &Backend, stages: &[Arc<Prepared>], key: GraphicsKey) -> Result<Ticket, Why> {
     let Form { key, programs, own } = form_of(b, stages, key)?;
     Ok(b.compile.graphics_with(&key, programs, Some(&own)))
 }
@@ -114,7 +114,7 @@ struct Form {
 }
 
 /// The form of the pipeline of `key`, made of `stages`.
-fn form_of(b: &Backend, stages: &[Prepared], mut key: GraphicsKey) -> Result<Form, Why> {
+fn form_of(b: &Backend, stages: &[Arc<Prepared>], mut key: GraphicsKey) -> Result<Form, Why> {
     let ends = stages
         .iter()
         .map(|p| p.root.push_base + p.root.push_bytes());
@@ -187,7 +187,7 @@ fn stages_and_key(
     depth: u32,
     samples: u32,
     ia_rects: bool,
-) -> Result<(Vec<Prepared>, GraphicsKey), Why> {
+) -> Result<(Vec<Arc<Prepared>>, GraphicsKey), Why> {
     let rects = state.topology == RECTANGLES || ia_rects;
     let bound = Bound::new(colors, depth, samples).with_rects(rects);
     let stages = g.all_stages(b, rects)?;
@@ -248,7 +248,8 @@ pub(crate) fn faded(
     let (g, state) = pso.drawable().ok()?;
     let rects = state.topology == RECTANGLES || ia_rects;
     let bound = Bound::new(colors, depth, samples).with_rects(rects);
-    let known = lock(&g.faded).get(&bound).cloned();
+    let found = |f: &[(Bound, Asked)]| f.iter().find(|(b, _)| *b == bound).map(|(_, a)| a.clone());
+    let known = found(&lock(&g.faded));
     let asked = known.unwrap_or_else(|| {
         let asked = Asked::default();
         match stages_and_key(pso.b, g, state, colors, depth, samples, ia_rects) {
@@ -267,7 +268,11 @@ pub(crate) fn faded(
             // (the whole form says why)
             Err(_) => drop(asked.set(None)),
         }
-        lock(&g.faded).insert(bound, asked.clone());
+        // (Two recordings at once may both have asked: the pool gives both one
+        // ticket, and the later one's is kept, as a map did.)
+        let mut faded = lock(&g.faded);
+        faded.retain(|(b, _)| *b != bound);
+        faded.push((bound.clone(), asked.clone()));
         asked
     });
     let ticket = (*asked.get()?)?;
@@ -285,7 +290,7 @@ impl VkPso {
             Default::default()
         });
         if first {
-            let mut stages = g.stages.clone();
+            let mut stages = g.stages.to_vec();
             stages.retain(|p| p.stage != Stage::Pixel);
             hand_over(Job::Writes {
                 stages,
