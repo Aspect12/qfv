@@ -120,6 +120,7 @@ pub fn environment(s: &Settings, cores: usize) -> Vec<(String, String)> {
         // Frame generation: left unset when off (the engine's default).
         if let Some(v) = s.dlss_fg.env() {
             set(&mut env, "VICTORY_DLSS_G", v);
+            set(&mut env, "VICTORY_DLSS_G_METER", s.dlss_fg_pacing.env());
         }
     } else {
         // The title's own upscaler by default: FidelityFX, the Series S
@@ -791,6 +792,7 @@ mod tests {
         // Off by default, and then left unset.
         assert_eq!(s.dlss_fg, DlssFrameGen::Off);
         assert_eq!(get(&environment(&s, 12), "VICTORY_DLSS_G"), None);
+        assert_eq!(get(&environment(&s, 12), "VICTORY_DLSS_G_METER"), None);
         for (fg, want) in [
             (DlssFrameGen::X2, "2"),
             (DlssFrameGen::X3, "3"),
@@ -802,7 +804,18 @@ mod tests {
                 ..Settings::default()
             };
             assert_eq!(get(&environment(&s, 12), "VICTORY_DLSS_G"), Some(want));
+            assert_eq!(get(&environment(&s, 12), "VICTORY_DLSS_G_METER"), Some("0"));
         }
+        let s_drv = Settings {
+            dlss: true,
+            dlss_fg: DlssFrameGen::X2,
+            dlss_fg_pacing: crate::dlss::DlssFgPacing::Driver,
+            ..Settings::default()
+        };
+        assert_eq!(
+            get(&environment(&s_drv, 12), "VICTORY_DLSS_G_METER"),
+            Some("1")
+        );
         // Chosen with DLSS off: not passed.
         let s = Settings {
             dlss: false,
@@ -810,6 +823,7 @@ mod tests {
             ..Settings::default()
         };
         assert_eq!(get(&environment(&s, 12), "VICTORY_DLSS_G"), None);
+        assert_eq!(get(&environment(&s, 12), "VICTORY_DLSS_G_METER"), None);
     }
 
     #[test]

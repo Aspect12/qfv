@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
-use crate::dlss::{DlssFrameGen, DlssMode, DlssPreset};
+use crate::dlss::{DlssFgPacing, DlssFrameGen, DlssMode, DlssPreset};
 use crate::graphics::{
     DEFAULT_RENDER_SCALE_PCT, Graphics, GraphicsPreset, RENDER_SCALE_PCT, Upscaler,
 };
@@ -429,6 +429,10 @@ pub struct Settings {
     /// game makes). Only with [`Settings::dlss`]; off by default.
     #[serde(default)]
     pub dlss_fg: DlssFrameGen,
+    /// `VICTORY_DLSS_G_METER`: CPU spacing (default) or driver present
+    /// metering (`VK_NV_present_metering`). Only with [`Settings::dlss_fg`].
+    #[serde(default)]
+    pub dlss_fg_pacing: DlssFgPacing,
     /// `VICTORY_HDR`: HDR10 output (auto: follow the desktop's HDR mode).
     #[serde(default)]
     pub hdr: HdrMode,
@@ -500,6 +504,7 @@ impl Default for Settings {
             dlss_preset: DlssPreset::default(),
             dlss_rr: false,
             dlss_fg: DlssFrameGen::Off,
+            dlss_fg_pacing: DlssFgPacing::Cpu,
             hdr: HdrMode::Auto,
             fps_limit: FpsLimit::default(),
             generic_hid_pads: true,
@@ -799,6 +804,7 @@ mod tests {
             dlss_preset: DlssPreset::K,
             dlss_rr: true,
             dlss_fg: DlssFrameGen::X4,
+            dlss_fg_pacing: DlssFgPacing::Driver,
             hdr: HdrMode::Off,
             fps_limit: FpsLimit::Fps90,
             generic_hid_pads: false,
@@ -832,6 +838,7 @@ mod tests {
         assert_eq!(t["dlss_preset"].as_str(), Some("k"));
         assert_eq!(t["dlss_rr"].as_bool(), Some(true));
         assert_eq!(t["dlss_fg"].as_str(), Some("4x"));
+        assert_eq!(t["dlss_fg_pacing"].as_str(), Some("driver"));
         assert_eq!(t["fps_limit"].as_str(), Some("fps90"));
         assert_eq!(t["graphics"]["grass_lod"].as_float(), Some(0.85));
         assert_eq!(
@@ -886,6 +893,7 @@ mod tests {
         assert_eq!(s.dlss_preset, DlssPreset::K);
         assert!(!s.dlss_rr);
         assert_eq!(s.dlss_fg, DlssFrameGen::Off);
+        assert_eq!(s.dlss_fg_pacing, DlssFgPacing::Cpu);
         assert_eq!(s.present, PresentMode::Immediate);
         assert_eq!(s.fps_limit, FpsLimit::Uncapped);
         assert!(s.generic_hid_pads);

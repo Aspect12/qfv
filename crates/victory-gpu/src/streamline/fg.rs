@@ -13,9 +13,15 @@
 //! 2. At the title's interface composite (the full-screen triangle that lays
 //!    its off-screen UI layer over the picture: VS `0602c2384acbb3b2` / PS
 //!    `a78d088fa55aa495` in SDR, run 2363; `VICTORY_DLSS_G_COMPOSITE`
-//!    overrides; HDR10 has no such draw, [`HDR_OUTPUT_PASS`], so frame
-//!    generation is off there): before the draw, the back buffer (the picture without the
-//!    HUD) and the UI layer are copied into our ring (`vklist::fg`).
+//!    overrides): before the draw, the back buffer (the picture without the
+//!    HUD) and the UI layer are copied into our ring (`vklist::fg`). In
+//!    HDR10, the title blends its SDR UI onto the linear `B10G11R11` scene
+//!    in [`HDR_UI_COMPOSITE`] (`PS_BlitUISDRToBackbuffer`) and then
+//!    tone-maps/PQ-encodes that scene into the `A2B10G10R10` back buffer in
+//!    [`HDR_OUTPUT_PASS`] (`PS_BlitHDRACES`); we save the HUD-less linear
+//!    scene and UI before [`HDR_UI_COMPOSITE`], let the real frame finish,
+//!    restore the HUD-less linear scene and re-run [`HDR_OUTPUT_PASS`] into
+//!    our own PQ HUD-less image.
 //! 3. At the flip ([`try_flip`]): one list of ours on the graphics queue,
 //!    `M` evaluates (`MultiFrameCount = M`, `MultiFrameIndex = 1..=M`) of the
 //!    HUD-less picture into `M` images; then [`Backend::present_fg`] shows
@@ -43,13 +49,14 @@
 use std::collections::VecDeque;
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering::Relaxed};
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Instant;
 
 use ash::vk;
 use ash::vk::Handle;
 use victory_vk::backend::{Backend, FlipPlane, FlipSource, Presented};
 
+use super::fg_hdr_ui::{HdrUiPass, ViewGuard};
 use super::ngx::{self, Feature};
 use super::ngx_abi::{self as n, Params, key};
 use super::plan::{self, Camera};
@@ -62,13 +69,21 @@ pub const FG_SIGNED: [&str; 1] = ["nvngx_dlssg.dll"];
 /// lays the UI over the finished picture (run 2363).
 pub const COMPOSITES: [(&str, &str); 1] = [("0602c2384acbb3b2", "a78d088fa55aa495")];
 
-/// HDR10's last pass into the back buffer (run 2428). It is no overlay: it
-/// samples the scene (t257, `B10G11R11` at output size) and two more views
-/// (t272/t274) and writes the whole PQ picture, so the back buffer before it
-/// holds an older frame with its HUD (run 2452's copy showed the HUD).
-/// Frame generation is off in HDR10 until the scene and UI are composed
-/// apart (re-running this pass with the UI views blank, into our image).
+/// HDR10's interface composite (`PS_BlitUISDRToBackbuffer_8e9c2e8a_Wrapped`,
+/// run 2428): premultiplied-alpha blends the SDR UI layer onto the linear
+/// `B10G11R11` scene buffer right before [`HDR_OUTPUT_PASS`] tone-maps and
+/// PQ-encodes it into the `A2B10G10R10` back buffer.
+pub const HDR_UI_COMPOSITE: (&str, &str) = ("88f437208de70cbf", "6cf64d35bc433830");
+
+/// HDR10's last pass into the back buffer (`PS_BlitHDRACES_8811c139_Wrapped`,
+/// run 2428 / 3046): reads `t257` (the `B10G11R11` scene buffer written by
+/// [`HDR_UI_COMPOSITE`]) and writes the `A2B10G10R10` PQ swapchain image.
 pub const HDR_OUTPUT_PASS: (&str, &str) = ("8652ce3974dde3c4", "76cf21306691cd0c");
+
+/// [`HDR_UI_COMPOSITE`]'s shaders.
+pub(crate) fn is_hdr_ui_composite(vs: &str, ps: &str) -> bool {
+    vs.starts_with(HDR_UI_COMPOSITE.0) && ps.starts_with(HDR_UI_COMPOSITE.1)
+}
 
 /// [`HDR_OUTPUT_PASS`]'s shaders.
 pub(crate) fn is_hdr_output_pass(vs: &str, ps: &str) -> bool {
@@ -89,7 +104,8 @@ pub struct Asked {
     /// `VICTORY_DLSS_G`: 0 off, 2/3/4 the multiplier (frames shown per
     /// title frame; capped by the card's `MultiFrameCountMax + 1`).
     pub multiplier: u32,
-    /// `VICTORY_DLSS_G_METER`: `auto` (default), `1`, `0`.
+    /// `VICTORY_DLSS_G_METER`: `0` / `off` (default: CPU spacing), `1` / `on` /
+    /// `auto` (driver `VK_NV_present_metering`).
     pub meter: Meter,
     /// `VICTORY_DLSS_G_COMPOSITE`: `vs:ps[,vs:ps]` (hash prefixes).
     pub composites: Vec<(String, String)>,
@@ -121,6 +137,17 @@ pub fn composites_of(v: &str) -> Vec<(String, String)> {
         .collect()
 }
 
+/// Parses `VICTORY_DLSS_G_METER`: defaults to [`Meter::Off`] (CPU spacing),
+/// which paces more evenly than `VK_NV_present_metering` under `IMMEDIATE`
+/// (run 3045 vs 3044). `1`/`on` or `auto` opts into driver present metering.
+pub fn meter_of(v: Option<&str>) -> Meter {
+    match v.map(str::trim) {
+        Some("1") | Some("on") => Meter::On,
+        Some("auto") => Meter::Auto,
+        _ => Meter::Off,
+    }
+}
+
 impl Asked {
     pub fn from_env() -> Asked {
         let var = |n: &str| std::env::var(n).ok();
@@ -135,11 +162,7 @@ impl Asked {
             });
         Asked {
             multiplier: var("VICTORY_DLSS_G").map_or(0, |v| multiplier_of(&v)),
-            meter: match var("VICTORY_DLSS_G_METER").as_deref().map(str::trim) {
-                Some("1") | Some("on") => Meter::On,
-                Some("0") | Some("off") => Meter::Off,
-                _ => Meter::Auto,
-            },
+            meter: meter_of(var("VICTORY_DLSS_G_METER").as_deref()),
             composites,
             verbose: var("VICTORY_DLSS_G_LOG").is_some_and(|v| v.trim() == "1"),
             capture: var("VICTORY_DLSS_G_CAPTURE").is_some_and(|v| v.trim() == "1"),
@@ -547,6 +570,15 @@ const COPY_DST: vk::ImageUsageFlags = vk::ImageUsageFlags::from_raw(
         | vk::ImageUsageFlags::TRANSFER_SRC.as_raw()
         | vk::ImageUsageFlags::SAMPLED.as_raw(),
 );
+/// Usage for UI layer copies: in HDR10 [`HdrUiPass`] updates this `R8G8B8A8`
+/// plane in place with the title's exact PQ UI contribution.
+const UI_USAGE: vk::ImageUsageFlags =
+    vk::ImageUsageFlags::from_raw(COPY_DST.as_raw() | vk::ImageUsageFlags::STORAGE.as_raw());
+/// Usage for HUD-less back-buffer copies: in HDR10 [`HDR_OUTPUT_PASS`] is
+/// re-rendered directly into this plane as a colour attachment.
+const HUDLESS_USAGE: vk::ImageUsageFlags = vk::ImageUsageFlags::from_raw(
+    COPY_DST.as_raw() | vk::ImageUsageFlags::COLOR_ATTACHMENT.as_raw(),
+);
 const GEN_USAGE: vk::ImageUsageFlags = vk::ImageUsageFlags::from_raw(
     vk::ImageUsageFlags::STORAGE.as_raw()
         | vk::ImageUsageFlags::SAMPLED.as_raw()
@@ -625,6 +657,17 @@ struct CompositeSnap {
     seq: u64,
 }
 
+/// One frame's HUD-less linear HDR scene and UI layer saved right before
+/// [`HDR_UI_COMPOSITE`], waiting for [`HDR_OUTPUT_PASS`] to re-run with the
+/// clean scene into a PQ HUD-less image.
+#[derive(Clone, Copy, Debug)]
+struct PendingHdr {
+    scene_id: u64,
+    list_id: usize,
+    hdr_scene: Plane,
+    ui: Option<Plane>,
+}
+
 /// Maximum camera views kept for consecutive-frame `ClipToPrevClip` pairing.
 const VIEW_RING: usize = 6;
 
@@ -634,11 +677,13 @@ const VIEW_RING: usize = 6;
 struct Inputs {
     depth: Option<Ring>,
     mv: Option<Ring>,
+    hdr_scene: Option<Ring>,
     hudless: Option<Ring>,
     ui: Option<Ring>,
     gens: Option<Ring>,
     upscales: VecDeque<UpscaleSnap>,
     composites: VecDeque<CompositeSnap>,
+    pending_hdr: VecDeque<PendingHdr>,
     seen_upscale: bool,
     seen_composite: bool,
     /// Rings replaced (sizes changed): destroyed a few flips later, once
@@ -649,6 +694,32 @@ struct Inputs {
 }
 
 impl Inputs {
+    fn push_pending_hdr(&mut self, snap: PendingHdr) {
+        // Do NOT dedup by `scene_id`: the title reuses the same linear
+        // `B10G11R11` scene buffer every frame, so parallel recording of
+        // frame N+1's UI composite before frame N's HDR output pass would
+        // otherwise clobber frame N's snapshot and cause periodic resets.
+        self.pending_hdr.push_back(snap);
+        while self.pending_hdr.len() > RING * 2 {
+            self.pending_hdr.pop_front();
+        }
+    }
+
+    fn pop_pending_hdr(&mut self, scene_ids: &[u64], list_id: usize) -> Option<PendingHdr> {
+        // Prefer an entry recorded on the same command list (exact match when
+        // both passes live in one list), otherwise take the earliest FIFO
+        // entry for a matching scene texture.
+        let pos = self
+            .pending_hdr
+            .iter()
+            .position(|p| p.list_id == list_id && scene_ids.contains(&p.scene_id))
+            .or_else(|| {
+                self.pending_hdr
+                    .iter()
+                    .position(|p| scene_ids.contains(&p.scene_id))
+            })?;
+        self.pending_hdr.remove(pos)
+    }
     fn push_view(&mut self, v: RrView) {
         if let Some(slot) = self.views.iter_mut().find(|p| p.frame == v.frame) {
             *slot = v;
@@ -857,7 +928,7 @@ pub(crate) fn composite_slots(
         &mut s.graveyard,
         target.format,
         target.extent,
-        COPY_DST,
+        HUDLESS_USAGE,
         vk::ImageAspectFlags::COLOR,
         RING,
     )
@@ -865,21 +936,28 @@ pub(crate) fn composite_slots(
     .ok()?
     .take();
     let u = match ui {
-        Some(u) => Some(
-            ring(
-                b,
-                &mut s.ui,
-                &mut s.graveyard,
-                u.format,
-                u.extent,
-                COPY_DST,
-                vk::ImageAspectFlags::COLOR,
-                RING,
+        Some(u) => {
+            let usage = if u.format == vk::Format::R8G8B8A8_UNORM {
+                UI_USAGE
+            } else {
+                COPY_DST
+            };
+            Some(
+                ring(
+                    b,
+                    &mut s.ui,
+                    &mut s.graveyard,
+                    u.format,
+                    u.extent,
+                    usage,
+                    vk::ImageAspectFlags::COLOR,
+                    RING,
+                )
+                .inspect_err(|e| super::once!(warn, "DLSS-G: no UI images: {e}"))
+                .ok()?
+                .take(),
             )
-            .inspect_err(|e| super::once!(warn, "DLSS-G: no UI images: {e}"))
-            .ok()?
-            .take(),
-        ),
+        }
         None => None,
     };
     s.push_composite(CompositeSnap {
@@ -889,6 +967,102 @@ pub(crate) fn composite_slots(
         seq,
     });
     Some((h, u))
+}
+
+/// The planes an HDR10 UI composite's linear scene (`scene_id`) and SDR UI
+/// layer go to before [`HDR_UI_COMPOSITE`] blends the UI onto the scene.
+pub(crate) fn hdr_ui_slots(
+    b: &Backend,
+    scene: &CopyFrom,
+    scene_id: u64,
+    list_id: usize,
+    ui: Option<&CopyFrom>,
+) -> Option<(Plane, Option<Plane>)> {
+    let mut g = inputs();
+    let s = g.get_or_insert_with(Default::default);
+    let sc = ring(
+        b,
+        &mut s.hdr_scene,
+        &mut s.graveyard,
+        scene.format,
+        scene.extent,
+        COPY_DST,
+        vk::ImageAspectFlags::COLOR,
+        RING,
+    )
+    .inspect_err(|e| super::once!(warn, "DLSS-G: no HDR scene images: {e}"))
+    .ok()?
+    .take();
+    let u = match ui {
+        Some(u) => {
+            let usage = if u.format == vk::Format::R8G8B8A8_UNORM {
+                UI_USAGE
+            } else {
+                COPY_DST
+            };
+            Some(
+                ring(
+                    b,
+                    &mut s.ui,
+                    &mut s.graveyard,
+                    u.format,
+                    u.extent,
+                    usage,
+                    vk::ImageAspectFlags::COLOR,
+                    RING,
+                )
+                .inspect_err(|e| super::once!(warn, "DLSS-G: no UI images: {e}"))
+                .ok()?
+                .take(),
+            )
+        }
+        None => None,
+    };
+    s.push_pending_hdr(PendingHdr {
+        scene_id,
+        list_id,
+        hdr_scene: sc,
+        ui: u,
+    });
+    Some((sc, u))
+}
+
+/// Pairs [`HDR_OUTPUT_PASS`] (writing PQ swapchain `target_id` while sampling
+/// one of `scene_ids`) with the HUD-less linear scene and UI saved at
+/// [`HDR_UI_COMPOSITE`], returning `(saved_hdr_scene, hudless_pq_dst,
+/// matched_scene_id, same_list)`.
+pub(crate) fn hdr_output_slots(
+    b: &Backend,
+    target: &CopyFrom,
+    target_id: u64,
+    scene_ids: &[u64],
+    list_id: usize,
+) -> Option<(Plane, Plane, u64, bool)> {
+    let mut g = inputs();
+    let s = g.get_or_insert_with(Default::default);
+    let pending = s.pop_pending_hdr(scene_ids, list_id)?;
+    let same_list = pending.list_id == list_id;
+    let seq = SEQ.fetch_add(1, Relaxed);
+    let h = ring(
+        b,
+        &mut s.hudless,
+        &mut s.graveyard,
+        target.format,
+        target.extent,
+        HUDLESS_USAGE,
+        vk::ImageAspectFlags::COLOR,
+        RING,
+    )
+    .inspect_err(|e| super::once!(warn, "DLSS-G: no HDR HUD-less images: {e}"))
+    .ok()?
+    .take();
+    s.push_composite(CompositeSnap {
+        hudless: h,
+        ui: pending.ui,
+        target_id,
+        seq,
+    });
+    Some((pending.hdr_scene, h, pending.scene_id, same_list))
 }
 
 // ---- the camera ----------------------------------------------------------
@@ -1005,6 +1179,8 @@ pub fn fg_camera(
 /// The feature, and what the flips keep between frames.
 struct State {
     feature: Option<Feature>,
+    /// HDR10 exact-PQ UI extraction compute pass, made once on first HDR flip.
+    hdr_ui: Option<Result<Arc<HdrUiPass>, ()>>,
     /// The next evaluate resets the history.
     reset: bool,
     last_flip: Option<Instant>,
@@ -1027,6 +1203,7 @@ struct State {
 
 static STATE: Mutex<State> = Mutex::new(State {
     feature: None,
+    hdr_ui: None,
     reset: true,
     last_flip: None,
     interval_ns: 16_666_667.0,
@@ -1263,6 +1440,32 @@ pub(crate) fn try_flip(
     };
     let frame_id = st.frame_id;
     let mut feature = st.feature.take();
+    // In HDR10, recover the title's exact PQ UI contribution into `fin.ui` in
+    // place so generated frames match the title's HDR UI brightness slider and
+    // LUT instead of pulsing against `VICTORY_HDR_PAPER_WHITE`.
+    let hdr_ui_pass: Option<(Arc<HdrUiPass>, ViewGuard, Plane)> = if hdr
+        && src.sampled
+        && let Some(u) = fin.ui
+        && u.format == vk::Format::R8G8B8A8_UNORM
+        && u.vk_extent() == src.extent
+    {
+        let pass = st
+            .hdr_ui
+            .get_or_insert_with(|| {
+                HdrUiPass::new(&b.dev).map(Arc::new).map_err(|e| {
+                    tracing::warn!("DLSS-G: HDR10 UI extraction pass unavailable: {e}");
+                })
+            })
+            .as_ref()
+            .ok()
+            .cloned();
+        pass.and_then(|p| {
+            let v = p.title_view(src.image, src.format)?;
+            Some((p, ViewGuard::new(b.dev.clone(), v), u))
+        })
+    } else {
+        None
+    };
     let d = &b.dev.device;
     let recorded = rec.external_foreign(|cb| -> Result<u32, String> {
         let cbr = cb.as_raw();
@@ -1352,6 +1555,11 @@ pub(crate) fn try_flip(
                 break;
             }
         }
+        if !n::failed(code)
+            && let Some((pass, view_guard, u)) = &hdr_ui_pass
+        {
+            pass.record(cb, view_guard.view, fin.hudless.view, u.view, u.extent);
+        }
         // The inputs back to GENERAL (the next copies), everything NGX
         // wrote seen by the flips' blits.
         let outs_b = [
@@ -1401,6 +1609,17 @@ pub(crate) fn try_flip(
         return Err((src, ui));
     }
     let ok = !n::failed(code);
+    let hdr_ui_pq = ok && hdr_ui_pass.is_some();
+    if let Some((_, view_guard, _)) = hdr_ui_pass {
+        let (dev, view) = view_guard.take();
+        b.submit.retire().after(
+            b.submit.handle().submitted(),
+            Box::new(move || {
+                // SAFETY: the submitted command buffer referencing `view` has passed.
+                unsafe { dev.device.destroy_image_view(view, None) };
+            }),
+        );
+    }
     if ok {
         st.evals += u64::from(m);
     } else {
@@ -1440,7 +1659,11 @@ pub(crate) fn try_flip(
                     src: None,
                     dest: None,
                     sampled: true,
-                    color_space: victory_vk::hdr::COLOR_SPACE_SDR,
+                    color_space: if hdr_ui_pq {
+                        victory_vk::hdr::COLOR_SPACE_HDR10
+                    } else {
+                        victory_vk::hdr::COLOR_SPACE_SDR
+                    },
                     keep: None,
                 });
                 (
@@ -1480,7 +1703,7 @@ pub(crate) fn try_flip(
     let title = (src.image, src.extent, src.format);
     let r = b.present_fg(frame as u32, gens, src, ui, pace);
     if crate::capture::wanted(frame) {
-        capture_planes(b, frame, &fin, hdr, title);
+        capture_planes(b, frame, &fin, hdr, hdr_ui_pq, title);
     }
     Ok(r.map(|(p, _)| p))
 }
@@ -1618,6 +1841,7 @@ fn capture_planes(
     frame: u64,
     fin: &FlipInputs,
     hdr: bool,
+    hdr_ui_pq: bool,
     title: (vk::Image, vk::Extent2D, vk::Format),
 ) {
     let after = b.submit.handle().submitted();
@@ -1659,8 +1883,11 @@ fn capture_planes(
     let h = rgba8(fin.hudless.format)
         .then(|| read(&fin.hudless))
         .flatten();
+    let raw_pq_hudless = (pq(fin.hudless.format) && (save || hdr))
+        .then(|| read(&fin.hudless))
+        .flatten();
     let pq_hudless = (save && h.is_none())
-        .then(|| viewable(&fin.hudless))
+        .then(|| raw_pq_hudless.as_deref().map(pq_view))
         .flatten();
     if save && let Some(px) = h.as_deref().or(pq_hudless.as_deref()) {
         crate::capture::save_as(
@@ -1687,8 +1914,18 @@ fn capture_planes(
                     .ok()
                     .map(|t| recompose_error(hp, &px, &t))
             });
-        match check {
-            Some((mean, max, n)) => tracing::info!(
+        let hdr_check = raw_pq_hudless
+            .as_ref()
+            .filter(|_| hdr && pq(title.2) && title.1 == u.vk_extent())
+            .and_then(|hp| {
+                b.read_back_aspect(title.0, title.1, 4, after, vk::ImageAspectFlags::COLOR)
+                    .ok()
+                    .map(|t| {
+                        recompose_error_hdr(hp, &px, &t, victory_vk::hdr::paper_white(), hdr_ui_pq)
+                    })
+            });
+        match (check, hdr_check) {
+            (Some((mean, max, n)), _) => tracing::info!(
                 frame,
                 covered_per_mille = covered * 1000 / (px.len() / 4).max(1),
                 mean = format_args!("{mean:.3}"),
@@ -1697,11 +1934,22 @@ fn capture_planes(
                 pass = mean <= 0.5 && max <= 2,
                 "DLSS-G ui check: the title's composite against the HUD-less copy with the UI layer over it (8-bit units)"
             ),
-            None => tracing::info!(
+            (None, Some((mean, max, n, peak_nits))) => tracing::info!(
+                frame,
+                covered_per_mille = covered * 1000 / (px.len() / 4).max(1),
+                hdr_ui_pq,
+                mean_10bit = format_args!("{mean:.2}"),
+                max_10bit = max,
+                pixels = n,
+                title_peak_ui_nits = format_args!("{peak_nits:.1}"),
+                paper_white_nits = format_args!("{:.1}", victory_vk::hdr::paper_white()),
+                "DLSS-G ui check (HDR10): title PQ backbuffer vs Composite::prepare_hdr over HUD-less PQ (10-bit PQ code units)"
+            ),
+            (None, None) => tracing::info!(
                 frame,
                 covered_per_mille = covered * 1000 / (px.len() / 4).max(1),
                 hdr,
-                "DLSS-G ui check: not compared (HDR10, or formats/sizes differ); the UI layer's covered pixels"
+                "DLSS-G ui check: not compared (formats/sizes differ); the UI layer's covered pixels"
             ),
         }
         if save {
@@ -1746,6 +1994,59 @@ pub fn recompose_error(hudless: &[u8], ui: &[u8], title: &[u8]) -> (f64, u8, usi
         }
     }
     (sum as f64 / (n.max(1) * 3) as f64, max, n)
+}
+
+/// HDR10 recomposition check: compares `Composite::prepare_hdr`'s linear
+/// BT.2020 blend of `hudless_pq` (`A2B10G10R10`) and premultiplied `ui`
+/// (`R8G8B8A8`, PQ-encoded when `ui_is_pq`, else sRGB at `paper_nits`) against
+/// `title_pq` in 10-bit PQ code units (`0..=1023`), and reports the title's
+/// peak opaque UI luminance in nits.
+pub fn recompose_error_hdr(
+    hudless_pq: &[u8],
+    ui: &[u8],
+    title_pq: &[u8],
+    paper_nits: f32,
+    ui_is_pq: bool,
+) -> (f64, u16, usize, f32) {
+    use victory_vk::hdr;
+    let paper = paper_nits / hdr::PQ_MAX_NITS;
+    let (mut sum, mut max, mut n) = (0u64, 0u16, 0usize);
+    let mut peak_nits = 0.0f32;
+    for ((h, u), t) in hudless_pq
+        .chunks_exact(4)
+        .zip(ui.chunks_exact(4))
+        .zip(title_pq.chunks_exact(4))
+    {
+        if u[3] == 0 {
+            continue;
+        }
+        n += 1;
+        let a = f32::from(u[3]) / 255.0;
+        let straight = [0, 1, 2].map(|c| (f32::from(u[c]) / 255.0 / a).clamp(0.0, 1.0));
+        let ui_light = if ui_is_pq {
+            straight.map(|c| hdr::pq_decode(c) * a)
+        } else {
+            let lin = straight.map(hdr::srgb_decode);
+            hdr::mul(&hdr::BT709_TO_BT2020, lin).map(|v| v * (paper * a))
+        };
+        let (hc, _) = hdr::unpack10(u32::from_le_bytes([h[0], h[1], h[2], h[3]]), false);
+        let (tc, _) = hdr::unpack10(u32::from_le_bytes([t[0], t[1], t[2], t[3]]), false);
+        let light = [0, 1, 2].map(|c| ui_light[c] + hdr::pq_decode(hc[c]) * (1.0 - a));
+        let pred = light.map(|l| (hdr::pq_encode(l) * 1023.0 + 0.5) as u16);
+        let actual = tc.map(|v| (v * 1023.0 + 0.5) as u16);
+        for c in 0..3 {
+            let d = pred[c].abs_diff(actual[c]);
+            sum += u64::from(d);
+            max = max.max(d);
+        }
+        if u[3] >= 250 {
+            let nits = (hdr::pq_decode(tc[0]) + hdr::pq_decode(tc[1]) + hdr::pq_decode(tc[2]))
+                / 3.0
+                * hdr::PQ_MAX_NITS;
+            peak_nits = peak_nits.max(nits);
+        }
+    }
+    (sum as f64 / (n.max(1) * 3) as f64, max, n, peak_nits)
 }
 
 /// Raw pointer helper for the matrices (row-major 16 floats).
@@ -1963,10 +2264,92 @@ mod tests {
     }
 
     #[test]
-    fn fg_default_composite_is_sdr_and_the_hdr_output_pass_is_not_one() {
+    fn fg_meter_defaults_to_cpu_spacing_and_parses_overrides() {
+        assert_eq!(meter_of(None), Meter::Off);
+        assert_eq!(meter_of(Some("0")), Meter::Off);
+        assert_eq!(meter_of(Some("off")), Meter::Off);
+        assert_eq!(meter_of(Some("1")), Meter::On);
+        assert_eq!(meter_of(Some("on")), Meter::On);
+        assert_eq!(meter_of(Some("auto")), Meter::Auto);
+    }
+
+    #[test]
+    fn fg_default_composite_is_sdr_and_hdr_passes_are_distinct() {
         assert_eq!(COMPOSITES, [("0602c2384acbb3b2", "a78d088fa55aa495")]);
+        assert!(is_hdr_ui_composite("88f437208de70cbf", "6cf64d35bc433830"));
         assert!(is_hdr_output_pass("8652ce3974dde3c4", "76cf21306691cd0c"));
+        assert!(!is_hdr_ui_composite("8652ce3974dde3c4", "76cf21306691cd0c"));
+        assert!(!is_hdr_output_pass("88f437208de70cbf", "6cf64d35bc433830"));
         assert!(!is_hdr_output_pass("0602c2384acbb3b2", "a78d088fa55aa495"));
         assert!(!COMPOSITES.iter().any(|(v, p)| is_hdr_output_pass(v, p)));
+        assert!(!COMPOSITES.iter().any(|(v, p)| is_hdr_ui_composite(v, p)));
+    }
+
+    #[test]
+    fn fg_pending_hdr_matches_scene_id_and_preserves_ui() {
+        let dummy = |raw: u64| Plane {
+            image: vk::Image::from_raw(raw),
+            memory: vk::DeviceMemory::null(),
+            view: vk::ImageView::null(),
+            format: vk::Format::B10G11R11_UFLOAT_PACK32,
+            extent: [3840, 2160],
+            aspect: vk::ImageAspectFlags::COLOR,
+            all: vk::ImageAspectFlags::COLOR,
+        };
+        let mut inp = Inputs::default();
+        inp.push_pending_hdr(PendingHdr {
+            scene_id: 42,
+            list_id: 100,
+            hdr_scene: dummy(1),
+            ui: Some(dummy(2)),
+        });
+        // A second frame reusing the same `scene_id` must NOT clobber frame N.
+        inp.push_pending_hdr(PendingHdr {
+            scene_id: 42,
+            list_id: 200,
+            hdr_scene: dummy(3),
+            ui: Some(dummy(4)),
+        });
+        assert!(inp.pop_pending_hdr(&[7, 8], 100).is_none());
+        let p2 = inp
+            .pop_pending_hdr(&[7, 42], 200)
+            .expect("list 200 matched exactly");
+        assert_eq!(p2.hdr_scene.image.as_raw(), 3);
+        assert_eq!(p2.ui.expect("ui preserved").image.as_raw(), 4);
+        let p1 = inp
+            .pop_pending_hdr(&[42], 999)
+            .expect("remaining FIFO entry matched");
+        assert_eq!(p1.hdr_scene.image.as_raw(), 1);
+        assert_eq!(p1.ui.expect("ui preserved").image.as_raw(), 2);
+        assert!(inp.pending_hdr.is_empty());
+    }
+
+    #[test]
+    fn fg_hdr_recompose_error_is_zero_for_linear_pq_blend() {
+        use victory_vk::hdr;
+        let paper = 200.0;
+        let hud_l = 0.01f32;
+        let hud_c = hdr::pq_encode(hud_l);
+        let hud_px = hdr::pack10([hud_c, hud_c, hud_c], 3, false).to_le_bytes();
+        // Opaque white SDR UI pixel at paper white (200 nits).
+        let ui_px = [255u8, 255, 255, 255];
+        let white_c = hdr::pq_encode(paper / hdr::PQ_MAX_NITS);
+        let title_px = hdr::pack10([white_c, white_c, white_c], 3, false).to_le_bytes();
+        let (mean, max, n, peak_nits) =
+            recompose_error_hdr(&hud_px, &ui_px, &title_px, paper, false);
+        assert_eq!(n, 1);
+        assert!(mean <= 1.0, "mean={mean}");
+        assert!(max <= 1, "max={max}");
+        assert!((peak_nits - paper).abs() < 5.0, "peak_nits={peak_nits}");
+        // Extracted PQ UI pixel (350 nits) matches regardless of `paper`.
+        let hi_c = hdr::pq_encode(350.0 / hdr::PQ_MAX_NITS);
+        let hi_title = hdr::pack10([hi_c, hi_c, hi_c], 3, false).to_le_bytes();
+        let hi_u8 = (hi_c * 255.0 + 0.5) as u8;
+        let pq_ui = [hi_u8, hi_u8, hi_u8, 255];
+        let (mean2, max2, n2, peak2) = recompose_error_hdr(&hud_px, &pq_ui, &hi_title, 150.0, true);
+        assert_eq!(n2, 1);
+        assert!(mean2 <= 2.5, "mean2={mean2}");
+        assert!(max2 <= 3, "max2={max2}");
+        assert!((peak2 - 350.0).abs() < 10.0, "peak2={peak2}");
     }
 }

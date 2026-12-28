@@ -477,8 +477,6 @@ pub(crate) fn rows_for(tab: Tab, cached: &CachedSettings) -> Vec<RowView> {
                             "Needs DLSS at launch".to_owned()
                         },
                     )
-                } else if hdr10 {
-                    (Availability::Unavailable, "Off (HDR10)".to_owned())
                 } else {
                     let m = crate::streamline::fg::current_multiplier();
                     let t = match m {
@@ -571,11 +569,7 @@ pub(crate) fn rows_for(tab: Tab, cached: &CachedSettings) -> Vec<RowView> {
                 RowView {
                     id: ItemId::DlssFg,
                     label: "DLSS Frame Generation",
-                    description: if hdr10 {
-                        "Direct NGX Frame Generation is currently SDR-only; switch to SDR to enable."
-                    } else {
-                        "Insert 1-3 AI-generated frames between title frames live (2x/3x/4x on RTX 50)."
-                    },
+                    description: "Insert 1-3 AI-generated frames between title frames live (2x/3x/4x on RTX 50; SDR and HDR10).",
                     availability: fg_avail,
                     control: ControlView::Stepper { text: fg_text },
                 },
@@ -1070,13 +1064,8 @@ pub(crate) fn adjust(
             Some(format!("RR preset: {label}"))
         }
         ItemId::DlssFg => {
-            let hdr10 = crate::backend::vk_if_made().is_some_and(|b| b.is_hdr10());
-            if !crate::streamline::fg::ready() || hdr10 {
-                return Some(if hdr10 {
-                    "Frame Gen unavailable in HDR10".into()
-                } else {
-                    "Frame Gen needs DLSS at launch".into()
-                });
+            if !crate::streamline::fg::ready() {
+                return Some("Frame Gen needs DLSS at launch".into());
             }
             let max_m = crate::streamline::fg::max_multiplier();
             let mut opts: Vec<u32> = vec![0, 2];
@@ -1586,7 +1575,7 @@ pub(crate) fn header_telemetry(extent: (u32, u32)) -> String {
     parts.push(res);
     let hdr10 = crate::backend::vk_if_made().is_some_and(|b| b.is_hdr10());
     parts.push(if hdr10 { "HDR10" } else { "SDR" }.to_owned());
-    if crate::streamline::fg::ready() && !hdr10 {
+    if crate::streamline::fg::ready() {
         let m = crate::streamline::fg::current_multiplier();
         if m >= 2 {
             parts.push(format!("FG {m}X"));

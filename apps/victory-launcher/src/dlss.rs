@@ -79,6 +79,34 @@ impl DlssFrameGen {
     }
 }
 
+/// `VICTORY_DLSS_G_METER`: how Frame Generation paces generated and real
+/// presents. CPU spacing is the default (smoother under `immediate`); Driver
+/// opts into `VK_NV_present_metering`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum DlssFgPacing {
+    #[default]
+    Cpu,
+    Driver,
+}
+
+impl DlssFgPacing {
+    pub const ALL: [DlssFgPacing; 2] = [DlssFgPacing::Cpu, DlssFgPacing::Driver];
+    /// `VICTORY_DLSS_G_METER`'s value.
+    pub fn env(self) -> &'static str {
+        match self {
+            DlssFgPacing::Cpu => "0",
+            DlssFgPacing::Driver => "1",
+        }
+    }
+    pub fn label(self) -> &'static str {
+        match self {
+            DlssFgPacing::Cpu => "CPU (Smooth)",
+            DlssFgPacing::Driver => "Driver (Metering)",
+        }
+    }
+}
+
 /// `VICTORY_DLSS_MODE`.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]

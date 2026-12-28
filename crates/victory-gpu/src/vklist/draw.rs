@@ -21,12 +21,35 @@ impl Side {
             mirror_cbv::check(self.pipeline as This, &self.roots[0], &self.heaps);
         }
         // DLSS Frame Generation: the HUD-less and UI copies before the
-        // title's interface composite (one atomic load when off).
-        if crate::streamline::fg::taking() && self.fg_is_composite(&draw) {
-            self.fg_on_composite();
+        // title's interface composite, or the HDR10 two-pass hook (one atomic
+        // load when off).
+        let fg_pass = if crate::streamline::fg::taking() {
+            self.fg_pass(&draw)
+        } else {
+            None
+        };
+        let fg_plain = match (&fg_pass, &draw) {
+            (
+                Some(fg::FgPass::HdrOutput),
+                Draw::Plain {
+                    vertices,
+                    instances,
+                    first,
+                    first_instance,
+                },
+            ) => Some((*vertices, *instances, *first, *first_instance)),
+            _ => None,
+        };
+        match fg_pass {
+            Some(fg::FgPass::SdrComposite) => self.fg_on_composite(),
+            Some(fg::FgPass::HdrUiComposite) => self.fg_on_hdr_ui_composite(),
+            _ => {}
         }
         if self.targets.e5.is_empty() || self.targets.bad {
             self.draw_counted(draw);
+            if let Some((v, i, f, fi)) = fg_plain {
+                self.fg_after_hdr_output(v, i, f, fi);
+            }
             return;
         }
         // R9G9B9E5 targets (`e5_targets`): their contents into the

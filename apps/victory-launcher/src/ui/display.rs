@@ -7,7 +7,7 @@ use rune_kit::NumberField;
 
 use crate::app::{self, App, Tone};
 use crate::config::{self, Console, FpsCap, FpsLimit, HdrMode, PresentMode, Resolution};
-use crate::dlss::{DlssFrameGen, DlssMode, DlssPreset};
+use crate::dlss::{DlssFgPacing, DlssFrameGen, DlssMode, DlssPreset};
 use crate::graphics::{self, Upscaler};
 use crate::theme::{mat, mk, ty};
 
@@ -320,6 +320,23 @@ fn rendering(s: &App, l: &Look, layer: &mut Vec<El>, width: f32) -> El {
                 |s, f| s.s.dlss_fg = f,
             ),
         ));
+        if st.dlss_fg != DlssFrameGen::Off {
+            rows.push(setting(
+                "dlss-fg-pacing-row",
+                "Frame Generation Pacing",
+                app::FG_PACING_NOTE,
+                enum_segments(
+                    "dlss-fg-pacing",
+                    "Frame Generation Pacing",
+                    if wide { 280.0 } else { 230.0 },
+                    &DlssFgPacing::ALL,
+                    |p| p.label().to_owned(),
+                    st.dlss_fg_pacing,
+                    true,
+                    |s, p| s.s.dlss_fg_pacing = p,
+                ),
+            ));
+        }
         rows.push(sdk(s, l));
     }
     section(l, "rendering", "Rendering & upscaling", None, rows)

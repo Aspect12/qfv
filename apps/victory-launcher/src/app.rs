@@ -1616,7 +1616,8 @@ pub const RR_MISSING: &str =
     "Ray Reconstruction files are missing, so Super Resolution will be used.";
 pub const FG_MISSING: &str =
     "Frame Generation files are missing, so frame generation will stay off.";
-pub const FG_NOTE: &str = "Generates 2x, 3x, or 4x frames (3x and 4x require an RTX 50 card). Works best with VSync and a VRR display, adds slight latency, and is disabled while HDR10 is on.";
+pub const FG_NOTE: &str = "Generates 2x, 3x, or 4x frames (3x and 4x require an RTX 50 card). Works in SDR and HDR10; best with VRR and adds slight latency.";
+pub const FG_PACING_NOTE: &str = "CPU spacing delivers steadier frame intervals and lower p99 stutter (recommended); Driver uses NVIDIA Vulkan present metering.";
 
 pub const BINDINGS_NOTE: &str = "Format: Control = Key, Key (one per line).\nSupports Mouse4, Mouse5, scroll wheel, and look Sensitivity (default 0.135).";
 

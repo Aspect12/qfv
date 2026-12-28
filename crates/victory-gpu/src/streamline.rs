@@ -52,6 +52,8 @@ pub mod check;
 // DLSS Frame Generation through NGX directly (`VICTORY_DLSS_G`, default
 // off): the generated frames are ours to pace and present.
 pub mod fg;
+// HDR10 UI extraction pass for frame generation.
+pub(crate) mod fg_hdr_ui;
 // The driver's NGX core, called directly (frame generation).
 pub(crate) mod ngx;
 /// NGX's ABI, written by hand.

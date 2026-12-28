@@ -2,6 +2,14 @@
 
 All notable changes to QFV are documented in this file.
 
+## Unreleased
+
+### DLSS Frame Generation (Quality, Pacing & HDR10)
+- **Fixed DLSS Frame Generation image quality and resets:** corrected direct NGX `DLSSG.MvecScaleX/Y` to render-pixel space (was 1,920×/1,080× too small at 4K, which suppressed object motion vectors and caused ghosting/smearing), passed the missing `DLSSG.MvecJittered` and `*Subrect` NGX keys, and replaced the single-slot record-to-flip input/camera handoff with bounded FIFO queues matched by target/frame order (eliminating periodic mid-drive FG resets).
+- **Fixed stats overlay flicker with Frame Generation:** generated flips now receive the same stats overlay buffer (`OVERLAY_RING` bumped from 3 to 5 for up to 4× FG), eliminating the 30 Hz overlay flash.
+- **Smoother default CPU frame pacing (`VICTORY_DLSS_G_METER=0` default) & launcher option:** fixed `vk-present` to wait on the blit timeline before CPU spacing (`fg::wait_turn`), made CPU spacing the default (halving missed present intervals from ~45% to ~15–26% and cutting base `p99` by ~14 ms vs `VK_NV_present_metering` under `IMMEDIATE`), and added a **Frame Generation Pacing** (`CPU (Smooth)` / `Driver (Metering)`) toggle in the launcher under *Display*.
+- **HDR10 Frame Generation support:** hooks Series X HDR10's two-pass UI/output pipeline (`PS_BlitUISDRToBackbuffer` + `PS_BlitHDRACES`) to render a clean HUD-less `A2B10G10R10` PQ frame for NGX, extracts the title's exact PQ UI contribution in place so generated frames match the in-game HDR UI brightness slider and LUT without HUD pulsing, and unlocks live Frame Generation toggling in HDR10 in the F1 menu.
+
 ## v0.4.2 — 2026-12-28
 
 Faster and smoother dense-city driving, lower memory footprint, complete ultrawide and native 4K support, PlayStation button prompts, phone camera photo copy-back, weather/rain/season fixes, and startup/driver crash fixes.
