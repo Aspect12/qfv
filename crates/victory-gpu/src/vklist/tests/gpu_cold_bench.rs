@@ -224,9 +224,9 @@ fn gpu_vk_cold_bench_dispatches() {
                 dispatch(l, 1, 1, 1);
             }
             if barrier {
-                // An unordered access barrier of no resource.
-                let one = [[2u32, 0, 0, 0, 0, 0, 0, 0]];
-                slot::<extern "system" fn(This, u32, *const [u32; 8]) -> u32>(l, 0xd0)(
+                // An unordered access barrier of no resource, aligned as the title's.
+                let one = [[2u64, 0, 0, 0]];
+                slot::<extern "system" fn(This, u32, *const [u64; 4]) -> u32>(l, 0xd0)(
                     l,
                     1,
                     one.as_ptr(),
