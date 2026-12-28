@@ -91,6 +91,7 @@ pub const KEY_SWITCHES: &[&str] = &[
     "VICTORY_SHADER_LOOP_LIMIT",
     "VICTORY_SHADER_OVERRIDES",
     "VICTORY_VK_FORCE_AF",
+    "VICTORY_VK_MESH_TRIM",
     "VICTORY_VK_ROBUST_NARROW",
     "VICTORY_SHADER_F16_NATIVE",
     "VICTORY_HOST_WAVE",
@@ -227,6 +228,11 @@ pub fn effective_switches(
         get("VICTORY_SHADER_GUARD_SIMPLIFY").as_deref(),
     ) {
         parts.push("guard-simplify=0".into());
+    }
+    // `VICTORY_VK_MESH_TRIM` re-keys the mesh stages it trims: stamped when it
+    // is not the default.
+    if let Some(part) = crate::vkpipe::mesh_trim_stamp(get("VICTORY_VK_MESH_TRIM").as_deref()) {
+        parts.push(part.into());
     }
     let raw = switches_line(RAW_SWITCHES, get);
     if !raw.is_empty() {
@@ -661,6 +667,14 @@ mod tests {
         assert_ne!(effective_switches(bare, 1, true, 0, "other", &none), a);
         let wave = |n: &str| (n == "VICTORY_HOST_WAVE").then(|| "32".to_owned());
         assert_ne!(effective_switches(bare, 1, true, 0, "vk", &wave), a);
+        let trim = |v: &str| {
+            let get = |n: &str| (n == "VICTORY_VK_MESH_TRIM").then(|| v.to_string());
+            effective_switches(bare, 1, true, 0, "vk", &get)
+        };
+        assert_eq!(trim("1"), a, "the default by name");
+        assert_ne!(trim("0"), a);
+        assert_ne!(trim("all"), a);
+        assert_ne!(trim("all"), trim("0"));
         // The anisotropy as its reader takes it.
         assert_eq!(force_af(None), 0);
         assert_eq!(force_af(Some("1")), 0);

@@ -6,6 +6,8 @@ use super::*;
 #[path = "meshtrim.rs"]
 mod meshtrim;
 
+pub(crate) use meshtrim::mesh_trim_stamp;
+
 /// The vk side of a new title pipeline of `shaders` (vertex or mesh, pixel,
 /// geometry; or one compute shader) and, for a graphics pipeline made from a
 /// stream, its `state`: `None` when this process is not on vk or the backend

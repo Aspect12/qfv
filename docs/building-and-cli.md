@@ -222,6 +222,7 @@ Common switches:
 | `VICTORY_TITLE_PHASE_ORDER=0` | Let the game's recording threads take its render phases in the order they are queued, not the longest first: [title-hooks.md](title-hooks.md#the-order-of-the-render-phases). `VICTORY_BENCH_AB` flips it. The `phase_order:` line of the log says how long a frame's recording took |
 | `VICTORY_TITLE_ASYNC_COMPUTE_MASK=0x<hex>` | The passes that the game sends to its asynchronous compute queue, a bit for each (unset: the game's own, `0xDE4F`; `0x0`: none) |
 | `VICTORY_DSTORAGE_CEILING=0` | Leave a storage worker at its own low priority while it holds the lock that the game's requests need |
+| `VICTORY_VK_MESH_TRIM=0` | Leave the mesh programs of depth and shadow passes with the outputs that only a pixel shader would read. `all`: take the unread ones out of the pipelines with a pixel shader too. The log counts them (`trimmed_pipelines=`), and a change of it makes the pipelines concerned anew |
 | `VICTORY_VK_SPARSE_COMPACT=0` | Do not move live pages out of thin blocks of the sparse pool when the card is nearly full |
 | `VICTORY_VK_MID_VRAM=0` | Give a 16 GB card the buffer sizes of a larger one (`VICTORY_VK_ALIAS_HDR_ZERO_CLEAR` then is off too) |
 | `VICTORY_VK_ALIAS_HDR_ZERO_CLEAR=0` | Keep the float HDR render targets off the shared target memory on cards of up to 17 GiB |

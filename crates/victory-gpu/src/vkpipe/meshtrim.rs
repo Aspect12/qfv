@@ -53,6 +53,15 @@ fn which_of(value: Option<&str>) -> Which {
     }
 }
 
+/// What the warm-up's stamp says of the switch: nothing for the default.
+pub(crate) fn mesh_trim_stamp(value: Option<&str>) -> Option<&'static str> {
+    match which_of(value) {
+        Which::None => Some("mesh-trim=0"),
+        Which::NoPixels => None,
+        Which::All => Some("mesh-trim=all"),
+    }
+}
+
 /// Pipelines with a trimmed mesh stage, the components their mesh programs
 /// handed on before and after, and the microseconds it took to see to that
 /// (the pipelines with nothing to trim included).
@@ -64,11 +73,14 @@ static MICROS: AtomicU64 = AtomicU64::new(0);
 /// Puts a trimmed mesh stage in the place of that of `stages` (a pipeline's,
 /// all of them), if it has one and `which` wants it. A stage that cannot be
 /// trimmed stays as it is.
-pub(super) fn trim_mesh(b: &Backend, stages: &mut [Prepared], shader: &Shader, which: Which) {
+pub(super) fn trim_mesh(b: &Backend, stages: &mut [Arc<Prepared>], shader: &Shader, which: Which) {
     let Some(at) = stages.iter().position(|p| p.stage == Stage::Mesh) else {
         return;
     };
-    let pixel = stages.iter().find(|p| p.stage == Stage::Pixel);
+    let pixel = stages
+        .iter()
+        .find(|p| p.stage == Stage::Pixel)
+        .map(|p| &**p);
     if which == Which::None || which == Which::NoPixels && pixel.is_some() {
         return;
     }
@@ -98,7 +110,7 @@ pub(super) fn trim_mesh(b: &Backend, stages: &mut [Prepared], shader: &Shader, w
         let name = shader.program_name();
         victory_vk::shader::pipeline::stats::note_program(&spirv, name.as_deref(), &shader.hash);
     }
-    stages[at] = stage;
+    stages[at] = share_stage(stage);
 }
 
 /// `mesh` without what `pixel` (none: nothing) does not read; `None` where

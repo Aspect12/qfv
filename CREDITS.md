@@ -116,7 +116,12 @@ hashes in those comments identify the exact revisions.
 - **[Tequila](https://github.com/recompdev/tequila)** (`be81e62`, `207a096`,
   GPL-3.0-or-later): when a weather lock counts as left behind, which types and
   states are the story's, the title's weather lock, and a season that only moves
-  forward (`title_hooks/fixes/season.rs`, with `sov87/larp-weather-fix`).
+  forward (`title_hooks/fixes/season.rs`, with `sov87/larp-weather-fix`). From
+  `91c48740f2d8` and `166490047c7d`: the idea of mesh programs without the
+  outputs that nothing reads (`vkpipe/meshtrim.rs`; no code of it is used).
+- **[Darner](https://git.gtahub.st/lllljj1991/Darner)** (`8967721fe0c0`,
+  GPL-3.0-or-later): the same idea, in its `emit/handed.rs`. No code of it is
+  used.
 - **[Clancy](https://github.com/ka1qux/clancy-larp)** by ka1qux (`1409975`,
   GPL-3.0-or-later): why a story list that was not cleared before a load must not
   move the season, and the wait for quiet play. From `6cb4853b10b2`: the order of
