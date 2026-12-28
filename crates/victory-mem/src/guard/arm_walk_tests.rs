@@ -108,7 +108,7 @@ fn arm_walks_leave_the_table_as_the_old_ones_did() {
                 "{what}, seed {seed} round {round} {new:?}"
             );
         };
-        let mut rng = Rng(seed * 0x9e37_79b9_7f4a_7c15);
+        let mut rng = Rng(seed.wrapping_mul(0x9e37_79b9_7f4a_7c15));
         let pages: Vec<_> = (0..PAGES).map(pg).collect();
         sides.iter().for_each(|t| drop(t.after_push(&pages, &[])));
         let mut bytes = vec![0u8; crate::PAGE as usize];
