@@ -21,14 +21,16 @@ struct Sent {
     class: usize,
     runs: u64,
     pages: u64,
+    rows: u64,
 }
 
 static SENT: Mutex<VecDeque<Sent>> = Mutex::new(VecDeque::new());
-/// Per class: `[binds, ns, the longest, runs, pages]`.
-static STATS: [[AtomicU64; 5]; WAITS + 1] = [const { [const { AtomicU64::new(0) }; 5] }; WAITS + 1];
+/// Per class: `[binds, ns, the longest, runs, pages, rows]`.
+static STATS: [[AtomicU64; 6]; WAITS + 1] = [const { [const { AtomicU64::new(0) }; 6] }; WAITS + 1];
 
-/// The driver has the bind that signals `value`.
-pub(super) fn sent(value: u64, runs: usize, pages: u64, waits: bool) {
+/// The driver has the bind that signals `value`: `runs` runs of `pages` pages in
+/// `rows` rows of addresses, which is as few runs as any backing could make.
+pub(super) fn sent(value: u64, runs: usize, pages: u64, rows: u64, waits: bool) {
     let mut s = SENT.lock().unwrap_or_else(PoisonError::into_inner);
     if s.len() >= 1024 {
         // Nothing asks what has landed (tests).
@@ -47,6 +49,7 @@ pub(super) fn sent(value: u64, runs: usize, pages: u64, waits: bool) {
         class,
         runs: runs as u64,
         pages,
+        rows,
     });
 }
 
@@ -62,15 +65,17 @@ pub(crate) fn landed(done: u64) {
         c[2].fetch_max(ns, Relaxed);
         c[3].fetch_add(b.runs, Relaxed);
         c[4].fetch_add(b.pages, Relaxed);
+        c[5].fetch_add(b.rows, Relaxed);
     }
 }
 
-/// `<class>:<binds>/<mean ms>/<max ms>/<mean runs>/<mean pages>` of each class
+/// `<class>:<binds>/<mean ms>/<max ms>/<mean runs>/<mean pages>/<mean
+/// rows>` of each class
 /// with any since the last call.
 pub(super) fn take_report() -> String {
     let mut out = Vec::new();
     for (i, c) in STATS.iter().enumerate() {
-        let v: [u64; 5] = std::array::from_fn(|k| c[k].swap(0, Relaxed));
+        let v: [u64; 6] = std::array::from_fn(|k| c[k].swap(0, Relaxed));
         if v[0] == 0 {
             continue;
         }
@@ -81,12 +86,13 @@ pub(super) fn take_report() -> String {
             i => format!("<={}", ENDS[i]),
         };
         out.push(format!(
-            "{name}:{}/{:.2}/{:.1}/{}/{}",
+            "{name}:{}/{:.2}/{:.1}/{}/{}/{}",
             v[0],
             v[1] as f64 / v[0] as f64 / 1e6,
             v[2] as f64 / 1e6,
             v[3] / v[0],
             v[4] / v[0],
+            v[5] / v[0],
         ));
     }
     out.join(" ")

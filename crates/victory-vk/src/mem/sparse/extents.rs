@@ -16,6 +16,9 @@
 //! holes, as before.
 //!
 //! No block is made that would not have been: only which free pages go differs.
+//! A release's pages go by [`rows`](super::rows) now; this is what is left with
+//! `VICTORY_VK_SPARSE_RECLAIM_EXTENTS=0`.
+//!
 //! Over the budget, where every empty block goes back to the driver, the holes
 //! are filled first whatever the size.
 
@@ -43,9 +46,9 @@ pub(super) fn wanted(n: usize) -> bool {
         && crate::mem::vram_pressure() < crate::mem::VramPressure::Over
 }
 
-/// The stretches to take `n` pages from (all there are, if they hold fewer).
-/// `free`: each block's free pages, in descending order.
-pub(super) fn plan(free: &[Vec<u32>], n: usize) -> Vec<Extent> {
+/// Every stretch, by block and page. `free`: each block's free pages, in
+/// descending order.
+pub(super) fn all(free: &[Vec<u32>]) -> Vec<Extent> {
     let mut all: Vec<Extent> = Vec::new();
     for (block, pages) in free.iter().enumerate() {
         let mut last: Option<Extent> = None;
@@ -64,6 +67,12 @@ pub(super) fn plan(free: &[Vec<u32>], n: usize) -> Vec<Extent> {
         }
         all.extend(last);
     }
+    all
+}
+
+/// The stretches to take `n` pages from (all there are, if they hold fewer).
+pub(super) fn plan(free: &[Vec<u32>], n: usize) -> Vec<Extent> {
+    let mut all = all(free);
     // The longest last; of the same length, that of the busiest block.
     all.sort_unstable_by_key(|e| {
         let left = free[e.block as usize].len();
