@@ -332,6 +332,14 @@ fn class_ok(c: victory_mem::Class) -> bool {
     )
 }
 
+/// `VICTORY_VK_DESC_RAM_DIET` (on; `=0`: as before): no page table for true
+/// Architecture A, and a staging shadow that only takes what the largest batch
+/// needs ([`crate::desc::xlat::XCore`]).
+pub(super) fn ram_diet() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("VICTORY_VK_DESC_RAM_DIET").map_or(true, |v| v.trim() != "0"))
+}
+
 impl PageTable {
     /// # Safety
     /// `entries` points at `PAGE_ENTRIES` zeroed, 8-aligned `u64`s that
@@ -345,6 +353,25 @@ impl PageTable {
             generation: AtomicUsize::new(0),
             held: Mutex::new(None),
         }
+    }
+
+    /// A table of no pages, for a writer that asks for none (true
+    /// Architecture A): nothing is ever ready or published. ([`Self::new`]'s
+    /// are 64 MiB here and as many on the card's side.)
+    pub fn none() -> PageTable {
+        PageTable {
+            entries: std::ptr::null_mut(),
+            shadow: Box::default(),
+            ready: Box::default(),
+            poison: Box::default(),
+            generation: AtomicUsize::new(0),
+            held: Mutex::new(None),
+        }
+    }
+
+    /// Whether it is [`Self::none`].
+    pub fn is_none(&self) -> bool {
+        self.shadow.is_empty()
     }
 
     fn bit(bits: &[AtomicU64], p: usize) -> bool {
@@ -411,7 +438,7 @@ impl PageTable {
     /// (CHECK, tests): 0 when not published.
     pub fn card_of(&self, address: u64) -> u64 {
         let p = (address >> PAGE_SHIFT) as usize;
-        if p >= PAGE_ENTRIES || !Self::bit(&self.ready, p) {
+        if p >= self.shadow.len() || !Self::bit(&self.ready, p) {
             return 0;
         }
         let e = self.shadow[p].load(Ordering::Acquire);
@@ -544,7 +571,7 @@ impl PageTable {
     /// sync then skips the resolve that would try to publish it).
     pub fn cold(&self, generation: usize, address: u64) -> bool {
         let p = (address >> PAGE_SHIFT) as usize;
-        p >= PAGE_ENTRIES || (self.generation() == generation && Self::bit(&self.poison, p))
+        p >= self.shadow.len() || (self.generation() == generation && Self::bit(&self.poison, p))
     }
 
     /// Makes `table` the generation, re-checking every published (or
@@ -552,6 +579,9 @@ impl PageTable {
     /// table's, or 0 when another thread is re-checking (the caller then
     /// uses the CPU path).
     pub fn sync_gen(&self, table: &Arc<AddrTable>) -> usize {
+        if self.is_none() {
+            return 0;
+        }
         let want = Arc::as_ptr(table) as usize;
         if self.generation() == want {
             return want;
@@ -1805,7 +1835,7 @@ impl GpuDesc {
             None => None,
         };
         // The host only publishes/cancels entries with stores. The compute
-        // pass consumes and clears them. PageTable is unused by Arch A.
+        // pass consumes and clears them.
         let bytes = (RING_ENTRIES * 16) as u64;
         let ring = match dev.shader_input(bytes, "desc_ops").map_or_else(
             || mapped_zeroed(dev, bytes),
@@ -1823,7 +1853,10 @@ impl GpuDesc {
                 return Err(e);
             }
         };
-        let table = match mapped_zeroed(dev, (PAGE_ENTRIES * 8) as u64) {
+        // Arch A has no page table: 128 MiB here (64 of them written, for the
+        // card) that nothing reads.
+        let paged = xg.is_none() || !ram_diet();
+        let table = match mapped_zeroed(dev, if paged { (PAGE_ENTRIES * 8) as u64 } else { 8 }) {
             Ok(t) => t,
             Err(e) => {
                 dev.free(&ring);
@@ -1915,8 +1948,12 @@ impl GpuDesc {
         if xg.as_ref().is_some_and(|x| x.cache_stage) {
             core.x.as_mut().unwrap().cache_stage();
         }
-        // SAFETY: as above.
-        let pages = unsafe { PageTable::new(table.mapped.cast::<u64>()) };
+        let pages = if paged {
+            // SAFETY: as above.
+            unsafe { PageTable::new(table.mapped.cast::<u64>()) }
+        } else {
+            PageTable::none()
+        };
         Ok(GpuDesc {
             core,
             pages,
@@ -2188,6 +2225,22 @@ mod tests {
         for (slot, w) in &s.overflow {
             heap[*slot as usize] = words_bytes(*w);
         }
+    }
+
+    // Arch A's: no page is ever ready, published or cleared, whoever asks.
+    #[test]
+    fn vk_cpu_a_page_table_of_no_pages_answers_as_one_with_none_ready() {
+        let pt = PageTable::none();
+        assert!(pt.is_none());
+        assert_eq!(
+            (pt.card_of(0x3_0000), pt.entry(3), pt.generation()),
+            (0, 0, 0)
+        );
+        assert!(pt.cold(0, 0x3_0000) && !pt.ready(0, 0x3_0000, 16));
+        pt.publish(0, 0x3_0000, 16, 0, 1 << 20, 1 << 30);
+        pt.poison_span(0, 0x3_0000, 16, 0, 1 << 20);
+        pt.arena_removed(0, u64::MAX);
+        assert_eq!(pt.card_of(0x3_0000), 0);
     }
 
     #[test]
