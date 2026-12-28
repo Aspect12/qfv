@@ -360,12 +360,37 @@ pub mod key {
     pub const NOT_RENDERING_GAME_FRAMES: &CStr = c"DLSSG.NotRenderingGameFrames";
     pub const ORTHO: &CStr = c"DLSSG.OrthoProjection";
     pub const MVEC_DILATED: &CStr = c"DLSSG.MvecDilated";
+    pub const MVEC_JITTERED: &CStr = c"DLSSG.MvecJittered";
     pub const MENU_DETECTION: &CStr = c"DLSSG.MenuDetectionEnabled";
     pub const AUTOMODE_OVERRIDE_RESET: &CStr = c"DLSSG.AutomodeOverrideReset";
     pub const MIN_DEPTH_SEPARATION: &CStr = c"DLSSG.MinRelativeLinearDepthObjectSeparation";
     pub const FRAME_ID: &CStr = c"DLSSG.BackbufferFrameID";
     pub const ENABLE_INTERP: &CStr = c"DLSSG.EnableInterp";
     pub const IS_RECORDING: &CStr = c"DLSSG.IsRecording";
+    pub const BACKBUFFER_SUBRECT: [&CStr; 4] = [
+        c"DLSSG.BackbufferSubrectBaseX",
+        c"DLSSG.BackbufferSubrectBaseY",
+        c"DLSSG.BackbufferSubrectWidth",
+        c"DLSSG.BackbufferSubrectHeight",
+    ];
+    pub const OUTPUT_INTERPOLATED_SUBRECT: [&CStr; 4] = [
+        c"DLSSG.OutputInterpolatedSubrectBaseX",
+        c"DLSSG.OutputInterpolatedSubrectBaseY",
+        c"DLSSG.OutputInterpolatedSubrectWidth",
+        c"DLSSG.OutputInterpolatedSubrectHeight",
+    ];
+    pub const DEPTH_SUBRECT: [&CStr; 4] = [
+        c"DLSSG.DepthSubrectBaseX",
+        c"DLSSG.DepthSubrectBaseY",
+        c"DLSSG.DepthSubrectWidth",
+        c"DLSSG.DepthSubrectHeight",
+    ];
+    pub const MVECS_SUBRECT: [&CStr; 4] = [
+        c"DLSSG.MVecsSubrectBaseX",
+        c"DLSSG.MVecsSubrectBaseY",
+        c"DLSSG.MVecsSubrectWidth",
+        c"DLSSG.MVecsSubrectHeight",
+    ];
 }
 
 /// A parameter map NGX allocated: the calls through its vtable.

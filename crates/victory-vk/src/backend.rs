@@ -182,6 +182,7 @@ pub struct FlipSource {
 /// `buffer` at `offset`, `pitch` bytes a row. The flip keeps `buffer` until
 /// it has run, so the caller may write it again once [`OverlayBuf::with_bytes`]
 /// finds no other holder.
+#[derive(Clone)]
 pub struct FlipOverlay {
     pub buffer: Arc<OverlayBuf>,
     pub offset: u64,

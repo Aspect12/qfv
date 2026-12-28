@@ -9,8 +9,8 @@ use super::*;
 // ---- the stats overlay (Vulkan) ----------------------------------------
 
 /// Host-visible buffers the overlay rotates through: one being written, the
-/// others in the air.
-const OVERLAY_RING: usize = 3;
+/// others in the air (sized for up to 4x FG with N-2 title frames in flight).
+const OVERLAY_RING: usize = 5;
 
 /// A buffer of the overlay's ring and the version of the card
 /// (`stats_draw::Overlay::version`) it holds, None if it is new: a buffer

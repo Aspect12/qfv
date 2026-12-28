@@ -40,6 +40,7 @@
 //! loop, `FlipMeterFG_Vk`), Zexyen/Hotel-Luigi (the format and storage
 //! traps on Vulkan). NVIDIA's headers are not copied (`ngx_abi`).
 
+use std::collections::VecDeque;
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering::Relaxed};
 use std::sync::{Mutex, OnceLock};
@@ -596,13 +597,6 @@ impl Ring {
     }
 }
 
-/// A copy into a ring slot: which plane, and the sequence it was taken at.
-#[derive(Clone, Copy, Debug)]
-struct Taken {
-    plane: Plane,
-    seq: u64,
-}
-
 /// The camera as the upscale named it, with the multipliers DLSS SR uses.
 #[derive(Clone, Copy, Debug)]
 struct CamNote {
@@ -611,7 +605,31 @@ struct CamNote {
     mvec_mul: [f32; 2],
 }
 
-/// The inputs taken this frame, and the rings they are in.
+/// One frame's upscale copies (depth, motion vectors, camera), recorded before
+/// the frame's interface composite and flip.
+#[derive(Clone, Copy, Debug)]
+struct UpscaleSnap {
+    depth: Plane,
+    mv: Plane,
+    cam: CamNote,
+    seq: u64,
+}
+
+/// One frame's HUD-less back buffer (of title texture `target_id`) and UI
+/// layer copies, recorded at the interface composite.
+#[derive(Clone, Copy, Debug)]
+struct CompositeSnap {
+    hudless: Plane,
+    ui: Option<Plane>,
+    target_id: u64,
+    seq: u64,
+}
+
+/// Maximum camera views kept for consecutive-frame `ClipToPrevClip` pairing.
+const VIEW_RING: usize = 6;
+
+/// The inputs taken this frame (and up to `RING` frames in flight), and the
+/// rings they are in.
 #[derive(Default)]
 struct Inputs {
     depth: Option<Ring>,
@@ -619,21 +637,100 @@ struct Inputs {
     hudless: Option<Ring>,
     ui: Option<Ring>,
     gens: Option<Ring>,
-    last_depth: Option<Taken>,
-    last_mv: Option<Taken>,
-    last_cam: Option<CamNote>,
-    /// The HUD-less copy and the back buffer's texture id it was taken
-    /// from; the UI layer's copy, if the composite had one.
-    last_hudless: Option<(Taken, u64)>,
-    last_ui: Option<Taken>,
-    /// The sequence of the last flip that used inputs (inputs older than it
-    /// are stale).
-    flip_seq: u64,
+    upscales: VecDeque<UpscaleSnap>,
+    composites: VecDeque<CompositeSnap>,
+    seen_upscale: bool,
+    seen_composite: bool,
     /// Rings replaced (sizes changed): destroyed a few flips later, once
     /// everything submitted by then has run.
     graveyard: Vec<(u64, Vec<Plane>)>,
-    /// The camera views of the last two frames (reflections' view block).
-    views: [Option<RrView>; 2],
+    /// Recent camera views (reflections' view block), ordered by `frame`.
+    views: VecDeque<RrView>,
+}
+
+impl Inputs {
+    fn push_view(&mut self, v: RrView) {
+        if let Some(slot) = self.views.iter_mut().find(|p| p.frame == v.frame) {
+            *slot = v;
+            return;
+        }
+        let pos = self
+            .views
+            .iter()
+            .position(|p| p.frame > v.frame)
+            .unwrap_or(self.views.len());
+        self.views.insert(pos, v);
+        while self.views.len() > VIEW_RING {
+            self.views.pop_front();
+        }
+    }
+
+    fn push_upscale(&mut self, snap: UpscaleSnap) {
+        self.seen_upscale = true;
+        self.upscales.push_back(snap);
+        while self.upscales.len() > RING {
+            self.upscales.pop_front();
+        }
+    }
+
+    fn push_composite(&mut self, snap: CompositeSnap) {
+        self.seen_composite = true;
+        // If the same back buffer is composited again before being flipped,
+        // replace its stale snapshot rather than keeping a duplicate.
+        self.composites.retain(|c| c.target_id != snap.target_id);
+        self.composites.push_back(snap);
+        while self.composites.len() > RING {
+            self.composites.pop_front();
+        }
+    }
+
+    /// Matches a flip of `target_id` to its recorded composite and upscale,
+    /// leaving newer frames' snapshots intact when frame N+1 records ahead of
+    /// frame N's flip.
+    fn pop_match(&mut self, target_id: u64) -> Result<(CompositeSnap, UpscaleSnap), &'static str> {
+        if !self.seen_composite {
+            return Err("no interface composite seen");
+        }
+        let Some(ci) = self
+            .composites
+            .iter()
+            .position(|c| c.target_id == target_id)
+        else {
+            return Err(if self.composites.is_empty() {
+                "no interface composite this frame"
+            } else {
+                "the composite's target is not the presented texture"
+            });
+        };
+        if !self.seen_upscale {
+            return Err("no upscale seen");
+        }
+        let comp_seq = self.composites[ci].seq;
+        // Prefer the latest upscale recorded before this composite; fall back
+        // to the oldest pending upscale if parallel list recording logged the
+        // composite slightly ahead of the upscale.
+        let ui = self
+            .upscales
+            .iter()
+            .rposition(|u| u.seq < comp_seq)
+            .or_else(|| (!self.upscales.is_empty()).then_some(0))
+            .ok_or("no upscale this frame")?;
+        let comp = self.composites.drain(..=ci).last().expect("ci in bounds");
+        let up = self.upscales.drain(..=ui).last().expect("ui in bounds");
+        Ok((comp, up))
+    }
+}
+
+/// Picks the earliest consecutive camera pair `(now, prev)` (`now.frame ==
+/// prev.frame + 1`) whose `now.frame` has not been used by an earlier flip.
+fn pick_view_pair(views: &VecDeque<RrView>, last_view: Option<u64>) -> Option<(RrView, RrView)> {
+    for w in views.iter().zip(views.iter().skip(1)) {
+        let (&p, &v) = w;
+        if v.frame == p.frame + 1 && last_view.is_none_or(|l| v.frame > l) {
+            return Some((v, p));
+        }
+    }
+    None
 }
 
 static INPUTS: Mutex<Option<Inputs>> = Mutex::new(None);
@@ -674,17 +771,12 @@ fn ring<'a>(
     Ok(slot.as_mut().expect("made above"))
 }
 
-/// The camera view of a frame (the reflections' view block), kept with
-/// the one before it.
+/// The camera view of a frame (the reflections' view block), kept in frame
+/// order for consecutive-frame `ClipToPrevClip` pairing.
 pub(crate) fn note_view(v: RrView) {
     let mut g = inputs();
     let s = g.get_or_insert_with(Default::default);
-    if s.views[1].is_some_and(|p| p.frame == v.frame) {
-        s.views[1] = Some(v);
-    } else {
-        s.views[0] = s.views[1];
-        s.views[1] = Some(v);
-    }
+    s.push_view(v);
 }
 
 /// What an image copy into a plane needs.
@@ -735,12 +827,15 @@ pub(crate) fn upscale_slots(
     .inspect_err(|e| super::once!(warn, "DLSS-G: no motion vector images: {e}"))
     .ok()?
     .take();
-    s.last_depth = Some(Taken { plane: d, seq });
-    s.last_mv = Some(Taken { plane: m, seq });
-    s.last_cam = Some(CamNote {
-        cam,
-        jitter_mul,
-        mvec_mul,
+    s.push_upscale(UpscaleSnap {
+        depth: d,
+        mv: m,
+        cam: CamNote {
+            cam,
+            jitter_mul,
+            mvec_mul,
+        },
+        seq,
     });
     Some((d, m))
 }
@@ -787,8 +882,12 @@ pub(crate) fn composite_slots(
         ),
         None => None,
     };
-    s.last_hudless = Some((Taken { plane: h, seq }, target_id));
-    s.last_ui = u.map(|plane| Taken { plane, seq });
+    s.push_composite(CompositeSnap {
+        hudless: h,
+        ui: u,
+        target_id,
+        seq,
+    });
     Some((h, u))
 }
 
@@ -826,16 +925,18 @@ pub struct FgCamera {
     pub fov: f32,
     pub aspect: f32,
     pub depth_inverted: bool,
+    pub mvec_jittered: bool,
     /// The matrices came from two views (else the identity: the motion
     /// vectors carry the camera's motion).
     pub from_views: bool,
 }
 
-/// The camera of an evaluate: SR's constants (projection, jitter, motion
-/// scale), and with the views of this frame and the one before, the
-/// right-handed projection of the title's scales and
-/// `clipToPrevClip = clipToView(N) · viewToWorld(N) · worldToView(N-1) ·
-/// viewToClip(N-1)` (row vectors), and its inverse.
+/// The camera of an evaluate: SR's projection and pixel-space jitter/motion
+/// scale (direct NGX `DLSSG.MvecScaleX/Y` takes render-pixel scale, unlike
+/// Streamline's UV-normalized `sl::Constants::mvecScale`), and with the views
+/// of this frame and the one before, the right-handed projection of the
+/// title's scales and `clipToPrevClip = clipToView(N) · viewToWorld(N) ·
+/// worldToView(N-1) · viewToClip(N-1)` (row vectors), and its inverse.
 pub fn fg_camera(
     c: &Camera,
     jitter_mul: [f32; 2],
@@ -844,13 +945,17 @@ pub fn fg_camera(
     prev: Option<&RrView>,
 ) -> FgCamera {
     let k = c.constants(jitter_mul, mvec_mul);
+    let mvec_scale = [0, 1].map(|i| {
+        let s = c.motion_scale[i];
+        (if s.is_finite() && s != 0.0 { s } else { 1.0 }) * mvec_mul[i]
+    });
     let mut out = FgCamera {
         view_to_clip: k.camera_view_to_clip,
         clip_to_view: k.clip_to_camera_view,
         clip_to_prev_clip: plan::IDENTITY,
         prev_clip_to_clip: plan::IDENTITY,
         jitter: k.jitter_offset,
-        mvec_scale: k.mvec_scale,
+        mvec_scale,
         pos: k.camera_pos,
         up: k.camera_up,
         right: k.camera_right,
@@ -860,6 +965,7 @@ pub fn fg_camera(
         fov: k.camera_fov,
         aspect: k.camera_aspect_ratio,
         depth_inverted: c.depth_inverted(),
+        mvec_jittered: c.flags & plan::FFX_MOTION_VECTORS_JITTER_CANCELLATION != 0,
         from_views: false,
     };
     let (Some(now), Some(prev)) = (now, prev) else {
@@ -980,7 +1086,7 @@ fn layout(
 }
 
 /// The inputs of this flip of texture `target_id`, if all are there and
-/// fresh (taken since the last flip that used inputs).
+/// matched to this frame.
 struct FlipInputs {
     hudless: Plane,
     ui: Option<Plane>,
@@ -988,7 +1094,7 @@ struct FlipInputs {
     mv: Plane,
     cam: CamNote,
     gens: Vec<Plane>,
-    views: [Option<RrView>; 2],
+    views: VecDeque<RrView>,
 }
 
 fn take_inputs(b: &Backend, target_id: u64, m: u32) -> Result<FlipInputs, &'static str> {
@@ -1013,22 +1119,8 @@ fn take_inputs(b: &Backend, target_id: u64, m: u32) -> Result<FlipInputs, &'stat
             }),
         );
     }
-    let fresh = |seq: u64| seq > s.flip_seq;
-    let (h, id) = s.last_hudless.ok_or("no interface composite seen")?;
-    if !fresh(h.seq) {
-        return Err("no interface composite this frame");
-    }
-    if id != target_id {
-        return Err("the composite's target is not the presented texture");
-    }
-    let d = s.last_depth.ok_or("no upscale seen")?;
-    let mv = s.last_mv.ok_or("no upscale seen")?;
-    let cam = s.last_cam.ok_or("no upscale seen")?;
-    if !fresh(d.seq) {
-        return Err("no upscale this frame");
-    }
-    let ui = s.last_ui.filter(|u| u.seq == h.seq).map(|u| u.plane);
-    let hp = h.plane;
+    let (comp, up) = s.pop_match(target_id)?;
+    let hp = comp.hudless;
     let gens = ring(
         b,
         &mut s.gens,
@@ -1041,15 +1133,14 @@ fn take_inputs(b: &Backend, target_id: u64, m: u32) -> Result<FlipInputs, &'stat
     )?
     .planes[..m as usize]
         .to_vec();
-    s.flip_seq = SEQ.fetch_add(1, Relaxed);
     Ok(FlipInputs {
         hudless: hp,
-        ui,
-        depth: d.plane,
-        mv: mv.plane,
-        cam,
+        ui: comp.ui,
+        depth: up.depth,
+        mv: up.mv,
+        cam: up.cam,
         gens,
-        views: s.views,
+        views: s.views.clone(),
     })
 }
 
@@ -1122,15 +1213,12 @@ pub(crate) fn try_flip(
     let render = fin.cam.cam.render;
     let fkey = (fin.hudless.extent, fin.hudless.format.as_raw(), render);
     let hdr = victory_vk::hdr::is_hdr10(src.color_space);
-    // The camera pair: two consecutive frames' views, the newer not used
-    // by a flip before (else the identity).
-    let pair = match fin.views {
-        [Some(p), Some(v)] if v.frame == p.frame + 1 && Some(v.frame) != st.last_view => {
-            st.last_view = Some(v.frame);
-            Some((v, p))
-        }
-        _ => None,
-    };
+    // The camera pair: earliest unused consecutive frames' views (else the
+    // identity).
+    let pair = pick_view_pair(&fin.views, st.last_view);
+    if let Some((v, _)) = pair {
+        st.last_view = Some(v.frame);
+    }
     let cam = fg_camera(
         &fin.cam.cam,
         fin.cam.jitter_mul,
@@ -1234,6 +1322,10 @@ pub(crate) fn try_flip(
             cam.prev_clip_to_clip,
         ];
         set_common(&e, &cam, hdr, frame_id, render);
+        set_subrect(&e, key::BACKBUFFER_SUBRECT, fin.hudless.extent);
+        set_subrect(&e, key::OUTPUT_INTERPOLATED_SUBRECT, fin.hudless.extent);
+        set_subrect(&e, key::DEPTH_SUBRECT, fin.depth.extent);
+        set_subrect(&e, key::MVECS_SUBRECT, fin.mv.extent);
         e.set_ptr(key::BACKBUFFER, (&raw mut back).cast());
         e.set_ptr(key::DEPTH, (&raw mut depth).cast());
         e.set_ptr(key::MVECS, (&raw mut mv).cast());
@@ -1357,7 +1449,7 @@ pub(crate) fn try_flip(
                         extent: g.vk_extent(),
                         format: g.format,
                         keep: None,
-                        overlay: None,
+                        overlay: src.overlay.clone(),
                         sampled: true,
                         color_space: src.color_space,
                     },
@@ -1429,6 +1521,13 @@ pub(crate) fn set_common_for_check(
     set_common(e, cam, hdr, frame_id, render);
 }
 
+fn set_subrect(e: &Params, keys: [&std::ffi::CStr; 4], extent: [u32; 2]) {
+    e.set_u32(keys[0], 0);
+    e.set_u32(keys[1], 0);
+    e.set_u32(keys[2], extent[0]);
+    e.set_u32(keys[3], extent[1]);
+}
+
 /// The keys every evaluate sets the same way.
 fn set_common(e: &Params, cam: &FgCamera, hdr: bool, frame_id: u64, render: [u32; 2]) {
     e.set_f32(key::JITTER_X, cam.jitter[0]);
@@ -1453,6 +1552,7 @@ fn set_common(e: &Params, cam: &FgCamera, hdr: bool, frame_id: u64, render: [u32
     e.set_u32(key::NOT_RENDERING_GAME_FRAMES, 0);
     e.set_u32(key::ORTHO, 0);
     e.set_u32(key::MVEC_DILATED, 0);
+    e.set_u32(key::MVEC_JITTERED, u32::from(cam.mvec_jittered));
     e.set_u32(key::MENU_DETECTION, 0);
     e.set_u32(key::AUTOMODE_OVERRIDE_RESET, 0);
     e.set_f32(key::MIN_DEPTH_SEPARATION, 40.0);
@@ -1710,6 +1810,86 @@ mod tests {
         assert_eq!(c.prev_clip_to_clip, plan::IDENTITY);
         assert!(c.depth_inverted);
         assert_eq!(c.jitter, [0.25, -0.5]);
+        // Direct NGX DLSSG.MvecScaleX/Y is in render-pixel space (not UV / size).
+        assert_eq!(c.mvec_scale, [1.0, 1.0]);
+        assert!(!c.mvec_jittered);
+    }
+
+    #[test]
+    fn fg_camera_scales_mvec_in_pixel_space_and_tracks_jittered_flag() {
+        let mut cam = camera();
+        cam.motion_scale = [1.0, -1.0];
+        cam.flags |= plan::FFX_MOTION_VECTORS_JITTER_CANCELLATION;
+        let c = fg_camera(&cam, [1.0, 1.0], [1.0, 2.0], None, None);
+        assert_eq!(c.mvec_scale, [1.0, -2.0]);
+        assert!(c.mvec_jittered);
+    }
+
+    #[test]
+    fn fg_inputs_match_out_of_order_frame_recording_without_reset() {
+        let dummy = |raw: u64| Plane {
+            image: vk::Image::from_raw(raw),
+            memory: vk::DeviceMemory::null(),
+            view: vk::ImageView::null(),
+            format: vk::Format::R8G8B8A8_UNORM,
+            extent: [3840, 2160],
+            aspect: vk::ImageAspectFlags::COLOR,
+            all: vk::ImageAspectFlags::COLOR,
+        };
+        let note = CamNote {
+            cam: camera(),
+            jitter_mul: [1.0, 1.0],
+            mvec_mul: [1.0, 1.0],
+        };
+        let mut inp = Inputs::default();
+        // Frame 1 records upscale (seq 1) and composite into backbuffer A=10 (seq 2).
+        inp.push_upscale(UpscaleSnap {
+            depth: dummy(101),
+            mv: dummy(102),
+            cam: note,
+            seq: 1,
+        });
+        inp.push_composite(CompositeSnap {
+            hudless: dummy(103),
+            ui: Some(dummy(104)),
+            target_id: 10,
+            seq: 2,
+        });
+        // Frame 2 records ahead of Frame 1's flip: upscale (seq 3) and composite B=20 (seq 4).
+        inp.push_upscale(UpscaleSnap {
+            depth: dummy(201),
+            mv: dummy(202),
+            cam: note,
+            seq: 3,
+        });
+        inp.push_composite(CompositeSnap {
+            hudless: dummy(203),
+            ui: Some(dummy(204)),
+            target_id: 20,
+            seq: 4,
+        });
+        // Frame 1 flips target_id=10: gets its exact depth/mv/hudless, leaving Frame 2 intact.
+        let (c1, u1) = inp.pop_match(10).expect("frame 1 matches");
+        assert_eq!(c1.hudless.image, vk::Image::from_raw(103));
+        assert_eq!(u1.depth.image, vk::Image::from_raw(101));
+        // Frame 2 flips target_id=20: gets its exact depth/mv/hudless with zero drop/reset.
+        let (c2, u2) = inp.pop_match(20).expect("frame 2 matches");
+        assert_eq!(c2.hudless.image, vk::Image::from_raw(203));
+        assert_eq!(u2.depth.image, vk::Image::from_raw(201));
+    }
+
+    #[test]
+    fn fg_view_ring_pairs_frames_in_order_when_next_frame_arrives_early() {
+        let mut inp = Inputs::default();
+        inp.push_view(view([0.0, 0.0, 0.0], 0.0, 10));
+        inp.push_view(view([1.0, 0.0, 0.0], 0.1, 11));
+        // Frame 12 records its view before Frame 11 flips.
+        inp.push_view(view([2.0, 0.0, 0.0], 0.2, 12));
+        let (v1, p1) = pick_view_pair(&inp.views, None).expect("pair 11/10");
+        assert_eq!((p1.frame, v1.frame), (10, 11));
+        let (v2, p2) = pick_view_pair(&inp.views, Some(v1.frame)).expect("pair 12/11");
+        assert_eq!((p2.frame, v2.frame), (11, 12));
+        assert!(pick_view_pair(&inp.views, Some(v2.frame)).is_none());
     }
 
     #[test]

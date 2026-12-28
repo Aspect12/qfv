@@ -2907,7 +2907,9 @@ impl Shared {
         // behind its submission), so the wait ends by itself; it is bounded
         // anyway (`PRESENT_GATE_NS`, then the present goes as before).
         let mut ready_ns = 0;
-        if (op.paced || present_gate() || present_wait_before_khr()) && op.value != 0 {
+        let fg_cpu_pace = op.pace.is_some() && meter.is_none();
+        if (op.paced || fg_cpu_pace || present_gate() || present_wait_before_khr()) && op.value != 0
+        {
             let t_gate = std::time::Instant::now();
             let _ = self.tl[qi].wait(&self.dev, op.value, PRESENT_GATE_NS)?;
             ready_ns = crate::pace::clock_ns();
