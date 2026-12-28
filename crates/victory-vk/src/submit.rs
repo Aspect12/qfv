@@ -2676,6 +2676,7 @@ impl Shared {
             None => self.done[crate::submit_core::TRANSFER].load(Ordering::Acquire),
         };
         crate::list::card_gap::waits::bind_landed(done);
+        crate::mem::sparse::land::landed(done);
         done
     }
 
@@ -3184,7 +3185,7 @@ impl Shared {
         transfer: Option<(&mut Core, &mut [u64; 3])>,
         ring_prev: u64,
         zero: &[(vk::Buffer, u64)],
-        copies: Option<&crate::mem::release::RingCopies>,
+        copies: &[crate::mem::release::RingCopies],
     ) -> Result<(Scratch, u64)> {
         use crate::submit_core::TRANSFER;
         let ring_lane = self.ring_lane();
@@ -3222,9 +3223,9 @@ impl Shared {
             );
             RING_TX_DIAG[1].fetch_add(zero.len() as u64, Ordering::Relaxed);
         }
-        if let Some(c) = copies.filter(|c| !c.regions.is_empty()) {
+        for c in copies.iter().filter(|c| !c.regions.is_empty()) {
             // SAFETY: recording; both buffers live and shared with the copy
-            // lane's family (`RingVram::new`).
+            // lane's family (`RingVram::new`, `sparse::fill_lane`).
             unsafe { d.cmd_copy_buffer(cb, c.src, c.dst, &c.regions) };
             RING_TX_DIAG[0].fetch_add(1, Ordering::Relaxed);
             RING_TX_DIAG[3].fetch_add(c.regions.len() as u64, Ordering::Relaxed);
@@ -3854,7 +3855,8 @@ impl Shared {
                 let zero = crate::mem::host_import::take_ring_zero();
                 if !zero.is_empty() || copies.is_some() {
                     let t_dma = std::time::Instant::now();
-                    let (tsc, v) = self.ring_dma(d, transfer, *ring_tx, &zero, copies.as_ref())?;
+                    let (tsc, v) =
+                        self.ring_dma(d, transfer, *ring_tx, &zero, copies.as_slice())?;
                     *ring_tx = v;
                     dma.push((tsc, v));
                     cg::host(cg::Host::RingEarly, t_dma);
@@ -3932,6 +3934,7 @@ impl Shared {
                     && self.card_busy(&given),
                 early: early.then_some(&send),
                 hot,
+                fill_lane: self.ring_lane().is_some(),
                 between: Some(&mut between),
             };
             laps.lap("lanes");
@@ -3962,6 +3965,13 @@ impl Shared {
                     sent[2] = v;
                 }
                 self.bind_probe(bind_tx, bind_probes, v)?;
+            }
+            // Before anything else on the ring's lane: they run while the bind
+            // lands (`sparse::fill_lane`), and this batch waits for both.
+            if !p.fill_dma.is_empty() {
+                let (tsc, v) = self.ring_dma(d, None, *ring_tx, &[], &p.fill_dma)?;
+                *ring_tx = v;
+                ring_dma.push((tsc, v));
             }
             mem.record(d, pre, &p);
             if dump {
@@ -4008,7 +4018,7 @@ impl Shared {
             let copies = p.ring_copies.take();
             if !zero.is_empty() || copies.is_some() {
                 let (tsc, v) =
-                    self.ring_dma(d, Some((core, sent)), *ring_tx, &zero, copies.as_ref())?;
+                    self.ring_dma(d, Some((core, sent)), *ring_tx, &zero, copies.as_slice())?;
                 *ring_tx = v;
                 ring_dma.push((tsc, v));
             }
@@ -7816,6 +7826,7 @@ mod tests {
     }
 
     mod alloc_tests;
+    mod fill_lane_tests;
     mod fold_tests;
 
     /// Forces [`merge_infos`] on for the merged-run test (card tests run one

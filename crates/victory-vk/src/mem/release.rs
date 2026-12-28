@@ -61,7 +61,7 @@ use crate::device::{Buf, Device};
 use crate::error::{Error, Result};
 use crate::list::Recorded;
 use crate::mem::sparse::hold::Names;
-use crate::mem::sparse::{BindWhat, FullWhy, SparsePool};
+use crate::mem::sparse::{BindWhat, FullWhy, SparsePool, fill_lane};
 use crate::mem::staging::{StagingRing, Ticket};
 use crate::submit::Retire;
 
@@ -363,6 +363,10 @@ pub struct Prepared {
     /// this release's batch, which waits for them on the transfer timeline
     /// (and so does every other queue's next batch).
     pub ring_copies: Option<RingCopies>,
+    /// The fills of many newly backed pages (`sparse::fill_lane`), not in
+    /// `copies`: the submitter sends them on the ring's lane, and the batch
+    /// waits for them as for a ring DMA.
+    pub(crate) fill_dma: Vec<RingCopies>,
     /// A handle copy of the device, for the retire closures `after` makes.
     device: ash::Device,
     /// The sparse pool's buffer (the copies' destination).
@@ -2604,6 +2608,9 @@ pub struct BeforeOpts<'a> {
     pub early: Option<SendBind<'a>>,
     /// The hot runs' hash, begun already ([`hot_early::start`]).
     pub(crate) hot: Option<hot_early::HotTicket>,
+    /// The ring DMA has a queue and a timeline of its own, for
+    /// [`Prepared::fill_dma`] (`sparse::fill_lane`).
+    pub fill_lane: bool,
     /// Called between two steps, with no lock held
     /// (`crate::submit::ring_overlap_on`).
     pub between: Option<&'a mut dyn FnMut()>,
@@ -2834,6 +2841,7 @@ impl MemRelease {
             defer_remap_flush,
             early,
             hot,
+            fill_lane,
             between,
         } = opts;
         let nothing: &mut dyn FnMut() = &mut || {};
@@ -3039,6 +3047,7 @@ impl MemRelease {
         // What to copy: each backed page whole, then the push runs. A page
         // with no pool address bound to its backing cannot be copied to: it
         // is left out.
+        let mut fill_at = crate::mem::sparse::PageMap::<Backing>::default();
         let (fills, pushes, moves) = {
             let mut pool = lock_pool(&self.sparse);
             let handed = pool.handed();
@@ -3080,6 +3089,10 @@ impl MemRelease {
                 .iter()
                 .filter_map(|&(p, b)| pool.target(b).map(|o| (p, o)))
                 .collect();
+            if fill_lane && fills.len() >= fill_lane::MIN && fill_lane::on() {
+                let at = |&(_, b): &(PhysPage, Backing)| pool.target(b).map(|o| (o, b));
+                fill_at = backed.iter().filter_map(at).collect();
+            }
             let mut pushes: Vec<(PhysRange, u64)> = Vec::with_capacity(plan.push.runs.len());
             let mut k = 0;
             let mut off = None;
@@ -3151,6 +3164,8 @@ impl MemRelease {
             err: None,
         };
         let mut zeros: Vec<u64> = Vec::new();
+        // The fills' copies, if they do not go into the prelude.
+        let mut fill_ops: Vec<CopyOp> = Vec::new();
         let mut gone = vec![false; pages.len()];
         // Guards before bytes (module doc): the protect of the pushed pages is
         // done before their first byte is read, that of a filled page before
@@ -3221,6 +3236,10 @@ impl MemRelease {
                         }
                     }
                 }
+            }
+            if !fill_at.is_empty() {
+                // (Before the pushes: none of those is joined to a fill.)
+                fill_ops = std::mem::take(&mut sink.copies);
             }
             let nf = jobs.len();
             let armed = &armed;
@@ -3546,6 +3565,26 @@ impl MemRelease {
             return Err(e);
         }
 
+        let mut fill_dma = Vec::new();
+        if !fill_ops.is_empty() {
+            let ops: Vec<fill_lane::Fill> = (fill_ops.iter())
+                .map(|c| fill_lane::Fill {
+                    src: c.src,
+                    src_offset: c.src_offset,
+                    dst: c.dst_offset,
+                    len: c.len,
+                })
+                .collect();
+            match lock_pool(&self.sparse).fill_copies(dev, &ops, &fill_at) {
+                Some(c) => fill_dma = c,
+                // Into the prelude after all, ahead of the pushes.
+                None => {
+                    fill_ops.append(&mut sink.copies);
+                    sink.copies = fill_ops;
+                }
+            }
+        }
+
         between();
         // The binds in one flush (the transfer queue is touched only here).
         // H29: a remap batch, when the caller asks, is left queued for its
@@ -3683,6 +3722,7 @@ impl MemRelease {
             queue_idx: 0,
             ring_transfer: false,
             ring_copies: None,
+            fill_dma,
             device: dev.device.clone(),
             pool: pool_buffer,
             moves,
@@ -3713,6 +3753,7 @@ impl MemRelease {
     /// queues read what this release wrote (Neon 12-03, bug B).
     pub fn writes_anything(&self, p: &Prepared) -> bool {
         !p.copies.is_empty()
+            || !p.fill_dma.is_empty()
             || !p.zeros.is_empty()
             || !p.moves.is_empty()
             || !p.uploads.is_empty()
@@ -3729,7 +3770,12 @@ impl Prepared {
 
     /// What `record` writes: copies, their KiB, pages zeroed.
     pub(crate) fn pushed(&self) -> [usize; 3] {
-        let bytes: u64 = self.copies.iter().map(|c| c.len).sum();
+        let lane = self
+            .fill_dma
+            .iter()
+            .flat_map(|c| &c.regions)
+            .map(|r| r.size);
+        let bytes: u64 = self.copies.iter().map(|c| c.len).chain(lane).sum();
         [self.copies.len(), (bytes >> 10) as usize, self.zeros.len()]
     }
 }
