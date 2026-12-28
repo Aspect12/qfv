@@ -2941,12 +2941,15 @@ impl MemRelease {
 
         // Back the newly named pages (the pool lock is not held below).
         let t_back = std::time::Instant::now();
+        // (Looked up before the pool is locked: the table has a lock of its own.)
+        let rows = (!plan.back.is_empty() && crate::mem::sparse::rows::on())
+            .then(|| crate::mem::sparse::rows::of(&engine.pages, &plan.back));
         let (pool_buffer, backed) = {
             let mut pool = lock_pool(&self.sparse);
             let backed = if plan.back.is_empty() {
                 Vec::new()
             } else {
-                pool.back(dev, &plan.back)?
+                pool.back_rows(dev, &plan.back, rows.as_deref())?
             };
             (pool.buffer, backed)
         };

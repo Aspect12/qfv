@@ -38,6 +38,7 @@ pub mod hold;
 pub(crate) mod land;
 pub mod later;
 pub(crate) mod many;
+pub(crate) mod rows;
 mod spare;
 pub mod strong;
 
@@ -1038,6 +1039,14 @@ impl BindCall {
         self.binds.len()
     }
 
+    /// Rows of addresses that the runs make: the fewest runs they could be.
+    fn rows(&self) -> u64 {
+        // (By address: `BindQueue::drain_into`.)
+        let more = (self.binds.windows(2))
+            .filter(|w| w[0].resource_offset + w[0].size != w[1].resource_offset);
+        more.count() as u64 + u64::from(!self.binds.is_empty())
+    }
+
     pub fn what(&self) -> BindWhat {
         self.what
     }
@@ -1086,6 +1095,7 @@ impl BindCall {
             self.value,
             self.binds.len(),
             self.binds.iter().map(|b| b.size / PAGE).sum(),
+            self.rows(),
             matches!(self.what, BindWhat::RemapWaits | BindWhat::RemapFull),
         );
         r.map_err(|r| Error::vk("vkQueueBindSparse", r))
@@ -1391,14 +1401,36 @@ impl SparsePool {
 
     /// A backing for each of `pages` (the engine's `plan.back`), in order:
     /// reclaimed backings from the busiest block first (many: from the longest
-    /// free stretches, [`extents`]), then new ones from blocks allocated as
+    /// free stretches, [`extents`]; a release: by [`rows`]), then new ones from blocks allocated as
     /// needed. Queues no binds.
     pub fn back(&mut self, dev: &Device, pages: &[PhysPage]) -> Result<Vec<(PhysPage, Backing)>> {
+        self.back_rows(dev, pages, None)
+    }
+
+    /// [`back`](Self::back), and with `row_lens` ([`rows::of`]) each row of
+    /// addresses in as few stretches as there are free pages for ([`rows`]).
+    pub(crate) fn back_rows(
+        &mut self,
+        dev: &Device,
+        pages: &[PhysPage],
+        row_lens: Option<&[u32]>,
+    ) -> Result<Vec<(PhysPage, Backing)>> {
         let mut out: Vec<(PhysPage, Backing)> = Vec::with_capacity(pages.len());
-        // Many pages: the longest stretches first ([`extents`]). What is left
-        // after that needs new blocks.
-        if extents::wanted(pages.len()) {
-            let plan = extents::plan(&self.free_by_block, pages.len());
+        // By rows ([`rows`]), or many pages: the longest stretches first
+        // ([`extents`]). What is left after that needs new blocks.
+        let plan = if let Some(lens) = row_lens {
+            debug_assert_eq!(lens.iter().sum::<u32>() as usize, pages.len());
+            while self.free_count < pages.len() {
+                // (One that fails leaves those before it as free pages.)
+                self.new_block(dev)?;
+            }
+            rows::plan(&self.free_by_block, lens)
+        } else if extents::wanted(pages.len()) {
+            extents::plan(&self.free_by_block, pages.len())
+        } else {
+            Vec::new()
+        };
+        if !plan.is_empty() {
             extents::take(&mut self.free_by_block, &plan);
             let taken = (plan.iter()).flat_map(|e| {
                 (e.start..e.start + e.len).map(|page| Backing {
@@ -1408,6 +1440,9 @@ impl SparsePool {
             });
             out.extend(pages.iter().copied().zip(taken));
             self.free_count -= out.len();
+        }
+        if out.len() == pages.len() {
+            return Ok(out);
         }
         // The busiest block stays that until its last page is taken, so the
         // blocks are looked over once, not once a page (hundreds of blocks,
