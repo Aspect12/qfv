@@ -90,10 +90,10 @@ pub(super) fn forget_unless(resource: usize, used: impl Fn(u32) -> bool) -> bool
         let (view, generation) = views.list[i as usize].clone();
         // Entries freed through a view's other resource may hold another
         // view by now.
-        if views.index.get(&view) != Some(&i) || !owners(&view).contains(&resource) {
+        if views.index.get(&views.list, &view) != Some(i) || !owners(&view).contains(&resource) {
             continue;
         }
-        views.index.remove(&view);
+        views.index.remove(&view, i);
         // (Below the bits that say a record is no table entry.)
         views.list[i as usize].1 = ((generation + 1) & GENERATIONS).max(1);
         set_live(i, 0);
@@ -225,9 +225,10 @@ pub(crate) fn live_entries(cap: u32) -> Vec<(u32, u32)> {
     let views = views_read();
     views
         .index
-        .values()
-        .filter(|&&i| i < cap)
-        .filter_map(|&i| views.list.get(i as usize).map(|&(_, g)| (i, g)))
+        .entries()
+        .into_iter()
+        .filter(|&i| i < cap)
+        .filter_map(|i| views.list.get(i as usize).map(|&(_, g)| (i, g)))
         .collect()
 }
 

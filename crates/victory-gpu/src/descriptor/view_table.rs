@@ -6,6 +6,7 @@
 use super::*;
 
 mod entries;
+mod index;
 
 /// Every distinct view in use; a descriptor holds a tag, an index into it
 /// and the entry's generation, which survive titles copying descriptors as
@@ -33,7 +34,7 @@ mod entries;
 pub(super) struct Views {
     /// Each entry's view and generation.
     pub(super) list: Vec<(View, u32)>,
-    pub(super) index: std::collections::BTreeMap<View, u32>,
+    pub(super) index: index::Index,
     /// Entries naming each resource.
     pub(super) by_resource: std::collections::BTreeMap<usize, Vec<u32>>,
     pub(super) free: Vec<u32>,
@@ -48,7 +49,7 @@ pub(super) struct Views {
 /// or shape) and a released resource take it alone.
 pub(super) static VIEWS: std::sync::RwLock<Views> = std::sync::RwLock::new(Views {
     list: Vec::new(),
-    index: std::collections::BTreeMap::new(),
+    index: index::Index::new(),
     by_resource: std::collections::BTreeMap::new(),
     free: Vec::new(),
     shapes: Vec::new(),
@@ -85,15 +86,15 @@ impl Views {
 
     /// The record words of `view` as a table entry, if it has one.
     pub(super) fn entry_of(&self, view: &View) -> Option<[u32; 2]> {
-        let &i = self.index.get(view)?;
+        let i = self.index.get(&self.list, view)?;
         Some([i, self.list[i as usize].1])
     }
 
     /// The record words of `view` as a table entry: its entry (a new or a
     /// freed one if the view is not there yet) and that entry's generation.
     pub(super) fn entry(&mut self, view: View) -> [u32; 2] {
-        let i = match self.index.get(&view) {
-            Some(&i) => i,
+        let i = match self.index.get(&self.list, &view) {
+            Some(i) => i,
             None => {
                 let i = match self.free.pop() {
                     Some(i) => {
@@ -111,7 +112,7 @@ impl Views {
                 for r in owners(&view).into_iter().filter(|&r| r != 0) {
                     self.by_resource.entry(r).or_default().push(i);
                 }
-                self.index.insert(view, i);
+                self.index.insert(&view, i);
                 set_live(i, self.list[i as usize].1);
                 // T3.1: noted only (under this lock nothing is translated);
                 // `record` or the next sync makes the view table's entry.
