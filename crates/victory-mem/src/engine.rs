@@ -111,6 +111,8 @@ pub mod p99;
 #[cfg(all(test, not(loom)))]
 mod p99_tests;
 pub mod prearm;
+#[cfg(all(test, not(loom)))]
+mod release_bench;
 mod tex_bypass;
 #[cfg(test)]
 mod watch_bench;
@@ -2878,6 +2880,8 @@ impl Engine {
                 let mut carry = locked(&self.carry);
                 if carry.hot.is_empty() {
                     Vec::new()
+                } else if p99::claim_merge_on() {
+                    p99::take_claimed(&mut carry.hot, &units, &unbacked_pages)
                 } else {
                     let (on, off): (Vec<PhysRange>, Vec<PhysRange>) =
                         std::mem::take(&mut carry.hot).into_iter().partition(|r| {
