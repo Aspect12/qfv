@@ -176,6 +176,9 @@ Common switches:
 | `VICTORY_VK_BUSY_STAMPS_SAMPLE=<n>` | Stamp one frame in `n` for the card's executing time (16); `1`: every frame, `0`: none |
 | `VICTORY_VK_TEX_SAFE_COPY=0` | Ask whether the pages of a small texture (256 KiB at most) in the game's heap are there before the CPU detiles it. Else its bytes are copied by a routine that stops at a missing page, and only a copy cut short asks |
 | `VICTORY_VK_TABLE_UAV_MEMO=0` | Read and plan every view of a dispatch's UAV tables anew. Else each recording thread keeps what a view's record names |
+| `VICTORY_VK_TABLE_UAV_ENTRIES=0` | Read a view anew also where its record names an entry of the views' table (a view at a texture handle), as for nearly every texture the game writes. Else a thread keeps what it names while the entry has its generation (needs `VICTORY_VK_TABLE_UAV_MEMO`) |
+| `VICTORY_VK_DISPATCH_FACTS=0` | Look what a dispatch asks of its pipeline up in the pipeline, its shader and the shader's facts each time. Else it is kept with the pipeline, and in each recording beside the resolved one |
+| `VICTORY_VK_TARGET_IDS=0` | Look every pipeline up again after each call that sets render targets. Else targets of the same formats and sample count share a number in a recording, and a pipeline is looked up again only when that changes |
 | `VICTORY_VK_OVERLAY_FAST=0` | With HDR, convert and write every texel of the overlay at each present, not only the rows that changed |
 | `VICTORY_DESC_MARK_LAZY=0` | Mark the page of each descriptor table and view with a locked add, also when its mark is there already |
 | `VICTORY_DESC_FREELIST_BATCH=0` | Put each freed descriptor slot aside at once, under a priority raise of its own. Else they gather, and one push in 32 does it for all of them |
@@ -192,6 +195,8 @@ Common switches:
 | `VICTORY_VK_RECLAIM_REST=0` | A scan for cold pages that found few of those it was asked for is made again after 250 ms, not after a second (with the card over the pool's ceiling or 95 % of its budget it is always 250) |
 | `VICTORY_TITLE_WAITS=0` | Leave the game's own waits (`WaitForSingleObject`, `Sleep`, ...) out of the card timeline (`title:wait_obj`, `wait_multi`, `wait_addr`, `sleep`; `asleep on:`). They are timed only while a timeline is asked for |
 | `VICTORY_VK_BIND_EARLY=0` | Send a release's sparse binds after its hashes and copies, not before |
+| `VICTORY_VK_SPARSE_EXTENTS=0` | Back a large burst of new pages (32 or more) from the holes of the fullest blocks first, not from the longest free stretches. The time a sparse bind takes grows with its runs. The log sorts binds by them (`sparse_flush[...]`: `land_by_runs=[<class>:<binds>/<mean ms>/<longest ms>/<mean runs>/<mean pages>]`) |
+| `VICTORY_VK_FILL_LANE=0` | Fill large bursts of new pages (64 or more) in the prelude, after their sparse bind has landed, not on the ring copy's queue while it lands |
 | `VICTORY_VK_SPARSE_SPARES=<blocks>` | Blocks of the sparse pool made ahead of need on a thread of their own (4; none from 85 % of the budget); `0`: each in the release that needs it |
 | `VICTORY_VK_ARM_HELP=0` | Only the `vk-arm` helper sets a release's write guards; the submit thread and the copy pool wait for it |
 | `VICTORY_VK_ARM_COALESCE=0` | Set the write guards of new pages 8 at a time in the order they were backed, not a run of up to 64 at once |
@@ -199,12 +204,18 @@ Common switches:
 | `VICTORY_VK_PREARM_NEW_VIEW=0` | Do not guard a new view of such a page when it is mapped |
 | `VICTORY_MEM_PROTECT_CEILING=0` | Do not raise the threads that hold the memory engine's and the page table's locks (`VICTORY_LOCK_CEILING=0` turns off this and every other such raise) |
 | `VICTORY_MEM_GUARD_SLAB=0` | Keep the entries of the write guards' table in the hash map itself, which moves them all as it grows, not in chunks that stay where they are |
+| `VICTORY_TITLE_LARGE_PAGES_EARLY=0` | Make each of the game's memory pools in 2 MiB pages when the game asks for it, not all at its first reservation. Later there may not be enough unbroken memory left (`VICTORY_TITLE_LARGE_PAGES=0`: no 2 MiB pages for the game's pools) |
+| `VICTORY_VK_ARCH_A_AVX2=0` | Copy the records of a page for that writer first and sort them after, not both in one pass |
 | `VICTORY_VK_STAGE_CARVE=0` | A staging piece of its own for each run of bytes a release uploads |
 | `VICTORY_VK_STAGING_SPARE=0` | Make a staging slab only when an upload finds the others full |
 | `VICTORY_VK_STAGING_SPARE_ASIDE=0` | Make the spare staging slab on the submit watcher, from half a slab free, and not while the PC is short of memory |
 | `VICTORY_VK_HOT_EARLY=0` | Hash the often-written pages after the ring's copy is sent, not beside it |
 | `VICTORY_MEM_NAME_COVER=0` | Name every range of a release's lists, also those inside a wide one named before |
 | `VICTORY_MEM_TAKE_DENSE=0` | Look a named page's backing up by the page, not by its address |
+| `VICTORY_MEM_ARM_WALK=0` | Look the pages that a release guards up one at a time, and the often-written ones again for the next release's list |
+| `VICTORY_MEM_HOT_AGE_WIDE=0` | Age the often-written 4 KiB units one at a time, not those of a page together |
+| `VICTORY_MEM_HOT_MERGE=0` | Sort the whole list of often-written pages again whenever a page joins it, not merge the new ones in |
+| `VICTORY_MEM_CLAIM_MERGE=0` | Search a claim's pages once for every often-written run, not walk both lists together |
 | `VICTORY_VK_STAMP_AFTER_SUBMIT=0` | Note what each batch reads right after it is handed out, not once the whole group is |
 | `VICTORY_VK_STAMP_MANY=0` | Note it a range at a time, not in one pass |
 | `VICTORY_VK_STAMP_LAST=0` | Note what a list split over several batches reads with each of them, not only with the last one on its queue |
@@ -215,7 +226,11 @@ Common switches:
 | `VICTORY_ALIAS_CUTS=0` | Commit a page of game memory again through QFV's own view of it, though the game's mapping has done it, and the other way round |
 | `VICTORY_DSTORAGE_LATE_PRIO=2` | Run the storage workers for reads that have waited too long at the level of the game's recording and job threads, as in v0.4.1, not one below (`1`, the default; `0`: normal). `VICTORY_BENCH_AB` flips between 1 (on) and 2 (off). The `dstorage: last` line has it (`late_prio=`) |
 | `VICTORY_HOOK_STREAM_LATE=1` | Give the game's streaming thread a processor in short bursts while it is late and starved (off by default). `VICTORY_HOOK_STREAM_LATE_MS` (80), `_PRIO` (2), `_BURST_MS` (12), `_COOLDOWN_MS` (24) and `_STARVE_PCT` (30) tune it, and `VICTORY_HOOK_STREAM_LATE_SMART=0` is v0.4.1's way: [title-hooks.md](title-hooks.md#streaming-textures-and-world-in-time) |
+| `VICTORY_TITLE_PHASE_ORDER=0` | Let the game's recording threads take its render phases in the order they are queued, not the longest first: [title-hooks.md](title-hooks.md#the-order-of-the-render-phases). `VICTORY_BENCH_AB` flips it. The `phase_order:` line of the log says how long a frame's recording took |
+| `VICTORY_TITLE_ASYNC_COMPUTE_MASK=0x<hex>` | The passes that the game sends to its asynchronous compute queue, a bit for each (unset: the game's own, `0xDE4F`; `0x0`: none) |
 | `VICTORY_DSTORAGE_CEILING=0` | Leave a storage worker at its own low priority while it holds the lock that the game's requests need |
+| `VICTORY_VK_MESH_TRIM=0` | Leave the mesh programs of depth and shadow passes with the outputs that only a pixel shader would read. `all`: take the unread ones out of the pipelines with a pixel shader too. The log counts them (`trimmed_pipelines=`), and a change of it makes the pipelines concerned anew |
+| `VICTORY_VK_W30_BDA_GROUP=0` | Ask for each 32-bit word that a shader reads through a root view's address whether it is inside the view, not once for the words of a row. The values are the same. The log counts the shaders changed (`vk bda_group`: `modules=`, `groups=`, `loads_coalesced=`), and a change of it makes the pipelines concerned anew |
 | `VICTORY_VK_SPARSE_COMPACT=0` | Do not move live pages out of thin blocks of the sparse pool when the card is nearly full |
 | `VICTORY_VK_MID_VRAM=0` | Give a 16 GB card the buffer sizes of a larger one (`VICTORY_VK_ALIAS_HDR_ZERO_CLEAR` then is off too) |
 | `VICTORY_VK_ALIAS_HDR_ZERO_CLEAR=0` | Keep the float HDR render targets off the shared target memory on cards of up to 17 GiB |

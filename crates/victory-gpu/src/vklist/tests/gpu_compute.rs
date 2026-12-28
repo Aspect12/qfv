@@ -425,3 +425,104 @@ fn gpu_vk_root_views_at_unaligned_addresses_get_their_bias() {
     }
     vvl_clean();
 }
+
+// A dispatch by what its pipeline keeps writes what one by the pipeline itself does, and
+// what it writes comes back to the title: more programs than a list's cache has places,
+// each through another table and root, some again with other roots, some as the one before.
+#[test]
+fn gpu_vk_a_dispatch_by_facts_writes_what_one_without_does() {
+    use super::super::dispatch::{FACTS_SET, dispatch_facts_on};
+    use super::super::draw::kept_is_found;
+    if !in_vk() {
+        return;
+    }
+    backend();
+    const PROGRAMS: usize = 40;
+    const CALLS: usize = 100;
+    let base = title();
+    let heap = make_heap(256, base);
+    let (tables, roots) = (base + MIB, base + 4 * MIB);
+    for i in 0..CALLS as u32 {
+        create_raw_uav(heap.handle(i), (tables + i as usize * 0x4000) as u64, 64);
+    }
+    let psos: Vec<This> = (0..PROGRAMS)
+        .map(|n| {
+            let name = format!("dispatch by facts {n}").into_bytes();
+            let mut t = translated(
+                hex(CS_TABLE),
+                vec![
+                    user(0, 0, RootType::Constants, 0),
+                    user(1, 0, RootType::Constants, 1),
+                    user(2, 0, RootType::Constants, 2),
+                    user(4, 1, RootType::Table, 0),
+                ],
+                vec![],
+                vec![2],
+            );
+            // (Some with more views than the facts list, which go as before.)
+            let views = if n % 8 == 7 { 13 } else { 1 };
+            t.used = (0..views)
+                .map(|_| gpu_dense_bench::table_uav(1, 0))
+                .collect();
+            prime_translation("compute", &name, t);
+            compute_pso(&name)
+        })
+        .collect();
+    let a = allocator();
+    let l = new_list(a, std::ptr::null());
+    assert_eq!(close(l), S_OK);
+    let recorded = |how: u8| {
+        FACTS_SET.store(how, Relaxed);
+        assert_eq!(dispatch_facts_on(), how == 2);
+        for i in 0..CALLS {
+            put_words(tables + i * 0x4000, &[0xdead_beef; 64]);
+            put_words(roots + i * 0x4000, &[0xdead_beef; 64]);
+        }
+        let (before, binds) = (counts(), COUNTS[C::StageBinds as usize].load(Relaxed));
+        assert_eq!(reset(l, a, std::ptr::null()), S_OK);
+        set_heaps(l, &[heap.this]);
+        for i in 0..CALLS {
+            set_pipeline(l, psos[i * 7 % PROGRAMS]);
+            compute_constants(l, 0, &[i as u32, 100, 1000 + i as u32]);
+            compute_table(l, 1, heap.handle(i as u32));
+            compute_uav(l, 2, (roots + i * 0x4000) as u64);
+            dispatch(l, 1, 1, 1);
+            if i % 3 == 0 {
+                dispatch(l, 1, 1, 1);
+            }
+        }
+        assert_eq!(close(l), S_OK);
+        run(&[l]);
+        let after = counts();
+        assert_eq!(after.skipped, before.skipped, "nothing skipped");
+        assert_eq!(after.view_misses, before.view_misses);
+        let words = |at: usize| -> Vec<Vec<u32>> {
+            (0..CALLS).map(|i| get_words(at + i * 0x4000, 64)).collect()
+        };
+        (
+            after.dispatches - before.dispatches,
+            COUNTS[C::StageBinds as usize].load(Relaxed) - binds,
+            words(tables),
+            words(roots),
+        )
+    };
+    let without = recorded(1);
+    let with = recorded(2);
+    FACTS_SET.store(0, Relaxed);
+    assert!(without == with, "the same calls, binds and bytes");
+    for i in 0..CALLS as u32 {
+        let want: Vec<u32> = (0..64).map(|x| x * i + 100).collect();
+        assert_eq!(with.2[i as usize], want, "through table {i}");
+        let want: Vec<u32> = (0..64).map(|x| 1000 + i + x).collect();
+        assert_eq!(with.3[i as usize], want, "through root {i}");
+    }
+    for (n, &p) in psos.iter().enumerate() {
+        assert_eq!(kept_is_found(p), n % 8 != 7, "{n}");
+        assert_eq!(DispatchFacts::of(p).is_some(), n % 8 != 7, "{n}");
+    }
+    for o in [l, a].into_iter().chain(psos) {
+        assert_eq!(release(o), 0);
+    }
+    drop(heap);
+    vvl_clean();
+}

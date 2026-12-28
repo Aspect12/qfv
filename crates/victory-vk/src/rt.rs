@@ -38,6 +38,7 @@ use ash::vk::{self, Handle};
 
 use crate::device::{Buf, Device};
 use crate::error::{Error, Result};
+use crate::submit::reuse_vec;
 
 pub mod decoded;
 mod defrag;
@@ -1454,35 +1455,36 @@ pub fn geometry_flags(g: &Geometry) -> vk::GeometryFlagsKHR {
 fn triangle_geometries(
     geometry: &[Geometry],
 ) -> (Vec<vk::AccelerationStructureGeometryKHR<'static>>, Vec<u32>) {
-    let geoms = geometry
-        .iter()
-        .map(|g| {
-            let (index_type, index_data) = match g.indices {
-                Some((addr, ty)) => (ty, addr),
-                None => (vk::IndexType::NONE_KHR, 0),
-            };
-            vk::AccelerationStructureGeometryKHR::default()
-                .geometry_type(vk::GeometryTypeKHR::TRIANGLES)
-                .flags(geometry_flags(g))
-                .geometry(vk::AccelerationStructureGeometryDataKHR {
-                    triangles: vk::AccelerationStructureGeometryTrianglesDataKHR::default()
-                        .vertex_format(g.vertex_format)
-                        .vertex_data(vk::DeviceOrHostAddressConstKHR {
-                            device_address: g.vertices,
-                        })
-                        .vertex_stride(g.vertex_stride)
-                        .max_vertex(g.max_vertex)
-                        .index_type(index_type)
-                        .index_data(vk::DeviceOrHostAddressConstKHR {
-                            device_address: index_data,
-                        })
-                        .transform_data(vk::DeviceOrHostAddressConstKHR {
-                            device_address: g.transform.unwrap_or(0),
-                        }),
+    (
+        geometry.iter().map(triangle_geometry).collect(),
+        geometry.iter().map(|g| g.triangles).collect(),
+    )
+}
+
+fn triangle_geometry(g: &Geometry) -> vk::AccelerationStructureGeometryKHR<'static> {
+    let (index_type, index_data) = match g.indices {
+        Some((addr, ty)) => (ty, addr),
+        None => (vk::IndexType::NONE_KHR, 0),
+    };
+    vk::AccelerationStructureGeometryKHR::default()
+        .geometry_type(vk::GeometryTypeKHR::TRIANGLES)
+        .flags(geometry_flags(g))
+        .geometry(vk::AccelerationStructureGeometryDataKHR {
+            triangles: vk::AccelerationStructureGeometryTrianglesDataKHR::default()
+                .vertex_format(g.vertex_format)
+                .vertex_data(vk::DeviceOrHostAddressConstKHR {
+                    device_address: g.vertices,
                 })
+                .vertex_stride(g.vertex_stride)
+                .max_vertex(g.max_vertex)
+                .index_type(index_type)
+                .index_data(vk::DeviceOrHostAddressConstKHR {
+                    device_address: index_data,
+                })
+                .transform_data(vk::DeviceOrHostAddressConstKHR {
+                    device_address: g.transform.unwrap_or(0),
+                }),
         })
-        .collect();
-    (geoms, geometry.iter().map(|g| g.triangles).collect())
 }
 
 /// Records a fresh BLAS build of `geometry` on `cb` and returns the structure
@@ -1626,53 +1628,51 @@ pub static SIZES_STATS: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 /// type, flags and triangle count. (The spec has it ignore the mode, the
 /// source and destination and every address but whether a transform's is
 /// null; none is given here.)
-#[derive(Clone, PartialEq, Eq, Hash)]
+#[derive(Clone, Default, PartialEq, Eq, Hash)]
 struct SizesKey {
     flags: u32,
     geoms: Vec<(i32, u64, u32, i32, u32, bool, bool, bool)>,
 }
 
 impl SizesKey {
-    fn new(flags: vk::BuildAccelerationStructureFlagsKHR, geometry: &[Geometry]) -> SizesKey {
-        SizesKey {
-            flags: flags.as_raw(),
-            geoms: geometry
-                .iter()
-                .map(|g| {
-                    (
-                        g.vertex_format.as_raw(),
-                        g.vertex_stride,
-                        g.max_vertex,
-                        g.indices
-                            .map_or(vk::IndexType::NONE_KHR, |(_, t)| t)
-                            .as_raw(),
-                        g.triangles,
-                        g.opaque,
-                        g.no_duplicate_any_hit,
-                        g.transform.is_some(),
-                    )
-                })
-                .collect(),
-        }
+    /// The key of `flags` over `geometry`, in this one's memory.
+    fn set(&mut self, flags: vk::BuildAccelerationStructureFlagsKHR, geometry: &[Geometry]) {
+        self.flags = flags.as_raw();
+        self.geoms.clear();
+        self.geoms.extend(geometry.iter().map(|g| {
+            (
+                g.vertex_format.as_raw(),
+                g.vertex_stride,
+                g.max_vertex,
+                g.indices
+                    .map_or(vk::IndexType::NONE_KHR, |(_, t)| t)
+                    .as_raw(),
+                g.triangles,
+                g.opaque,
+                g.no_duplicate_any_hit,
+                g.transform.is_some(),
+            )
+        }));
     }
 }
 
 /// The sizes of a BLAS job of `flags` over `geometry`: the answer kept for
 /// its shape, else `job`'s query (then kept). At most 8192 shapes are kept
-/// (then the cache starts again).
+/// (then the cache starts again). `key` is any key, for its memory.
 fn cached_blas_sizes(
     f: &ash::khr::acceleration_structure::Device,
     job: &Job<'_>,
     flags: vk::BuildAccelerationStructureFlagsKHR,
     geometry: &[Geometry],
+    key: &mut SizesKey,
 ) -> vk::AccelerationStructureBuildSizesInfoKHR<'static> {
     static CACHE: OnceLock<Mutex<HashMap<SizesKey, [u64; 3]>>> = OnceLock::new();
     let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
-    let key = SizesKey::new(flags, geometry);
+    key.set(flags, geometry);
     let kept = cache
         .lock()
         .unwrap_or_else(|e| e.into_inner())
-        .get(&key)
+        .get(key)
         .copied();
     if let Some([a, u, b]) = kept {
         SIZES_STATS[0].fetch_add(1, Ordering::Relaxed);
@@ -1688,7 +1688,7 @@ fn cached_blas_sizes(
         c.clear();
     }
     c.insert(
-        key,
+        key.clone(),
         [
             s.acceleration_structure_size,
             s.update_scratch_size,
@@ -1758,12 +1758,105 @@ pub fn build_blas_jobs_with(
     jobs: &[BlasJob<'_>],
     opts: JobOpts,
 ) -> Result<Vec<BlasOut>> {
-    if jobs.is_empty() {
-        return Ok(Vec::new());
+    let mut out: Vec<Option<BlasOut>> = jobs.iter().map(|_| None).collect();
+    build_blas_jobs_into(dev, cb, scratch, jobs, opts, &mut out)?;
+    Ok(out.into_iter().flatten().collect())
+}
+
+/// One job of a batch, ready to be recorded.
+struct Prepared {
+    /// Its geometries (and their ranges) in [`BlasSpare`].
+    geoms: std::ops::Range<usize>,
+    flags: vk::BuildAccelerationStructureFlagsKHR,
+    mode: vk::BuildAccelerationStructureModeKHR,
+    src: vk::AccelerationStructureKHR,
+    dst: vk::AccelerationStructureKHR,
+    made: Option<Accel>,
+    at: vk::DeviceAddress,
+}
+
+/// What a batch of BLAS jobs is put together in, kept by the thread for its
+/// next one: it was four vectors a job and six a batch.
+#[derive(Default)]
+struct BlasSpare {
+    /// Destinations written in place by the batch, and those claimed so far.
+    written: Vec<vk::AccelerationStructureKHR>,
+    claimed: Vec<vk::AccelerationStructureKHR>,
+    /// Every job's, one after another.
+    geoms: Vec<vk::AccelerationStructureGeometryKHR<'static>>,
+    counts: Vec<u32>,
+    ranges: Vec<vk::AccelerationStructureBuildRangeInfoKHR>,
+    prepared: Vec<Prepared>,
+    key: SizesKey,
+    infos: Vec<vk::AccelerationStructureBuildGeometryInfoKHR<'static>>,
+    range_slices: Vec<&'static [vk::AccelerationStructureBuildRangeInfoKHR]>,
+}
+
+/// [`build_blas_jobs_with`], each job's result into its place in `out`. On an
+/// error nothing is recorded and `out` is as it was.
+fn build_blas_jobs_into(
+    dev: &Device,
+    cb: vk::CommandBuffer,
+    scratch: &mut BuildScratch,
+    jobs: &[BlasJob<'_>],
+    opts: JobOpts,
+    out: &mut [Option<BlasOut>],
+) -> Result<()> {
+    std::thread_local! {
+        static SPARE: std::cell::RefCell<BlasSpare> = std::cell::RefCell::default();
     }
+    if jobs.is_empty() {
+        return Ok(());
+    }
+    let mut spare = SPARE.take();
+    let r = record_blas_jobs(dev, cb, scratch, jobs, opts, &mut spare);
+    match &r {
+        Ok(()) => {
+            for (out, p) in out.iter_mut().zip(spare.prepared.drain(..)) {
+                *out = Some(BlasOut {
+                    refit: p.mode == vk::BuildAccelerationStructureModeKHR::UPDATE,
+                    made: p.made,
+                });
+            }
+        }
+        Err(_) => {
+            for a in spare.prepared.drain(..).filter_map(|p| p.made) {
+                destroy(dev, a);
+            }
+        }
+    }
+    SPARE.set(spare);
+    r
+}
+
+/// Records `jobs`, leaving what each made in `spare.prepared`: on an error too
+/// (then nothing is recorded, and those are to be destroyed).
+fn record_blas_jobs(
+    dev: &Device,
+    cb: vk::CommandBuffer,
+    scratch: &mut BuildScratch,
+    jobs: &[BlasJob<'_>],
+    opts: JobOpts,
+    spare: &mut BlasSpare,
+) -> Result<()> {
     let f = accel_fns(dev)?;
-    // Destinations written in place by this batch.
-    let mut written: Vec<vk::AccelerationStructureKHR> = Vec::new();
+    let BlasSpare {
+        written,
+        claimed,
+        geoms,
+        counts,
+        ranges,
+        prepared,
+        key,
+        infos: spare_infos,
+        range_slices: spare_slices,
+    } = spare;
+    written.clear();
+    claimed.clear();
+    geoms.clear();
+    counts.clear();
+    ranges.clear();
+    debug_assert!(prepared.is_empty());
     for j in jobs {
         if let Some(a) = j.into
             && !written.contains(&a.handle)
@@ -1771,30 +1864,12 @@ pub fn build_blas_jobs_with(
             written.push(a.handle);
         }
     }
-    struct Prepared {
-        geoms: Vec<vk::AccelerationStructureGeometryKHR<'static>>,
-        ranges: Vec<vk::AccelerationStructureBuildRangeInfoKHR>,
-        flags: vk::BuildAccelerationStructureFlagsKHR,
-        mode: vk::BuildAccelerationStructureModeKHR,
-        src: vk::AccelerationStructureKHR,
-        dst: vk::AccelerationStructureKHR,
-        made: Option<Accel>,
-        at: vk::DeviceAddress,
-    }
-    let mut prepared: Vec<Prepared> = Vec::with_capacity(jobs.len());
-    let mut claimed: Vec<vk::AccelerationStructureKHR> = Vec::new();
-    let fail = |prepared: Vec<Prepared>, e: Error| -> Result<Vec<BlasOut>> {
-        for p in prepared {
-            if let Some(a) = p.made {
-                destroy(dev, a);
-            }
-        }
-        Err(e)
-    };
     // Wave 19A: read once for the batch (each job's sizes and build agree).
     let static_flags = blas_static_flags();
     for j in jobs {
-        let (geoms, counts) = triangle_geometries(j.geometry);
+        let from = geoms.len();
+        geoms.extend(j.geometry.iter().map(triangle_geometry));
+        counts.extend(j.geometry.iter().map(|g| g.triangles));
         let flags = if j.updatable {
             BLAS_UPDATABLE_FLAGS
         } else {
@@ -1820,12 +1895,12 @@ pub fn build_blas_jobs_with(
             ty: vk::AccelerationStructureTypeKHR::BOTTOM_LEVEL,
             flags,
             mode,
-            geoms: &geoms,
-            counts: &counts,
+            geoms: &geoms[from..],
+            counts: &counts[from..],
             src: src.map_or(vk::AccelerationStructureKHR::null(), |s| s.handle),
         };
         let sizes = if opts.cache_sizes {
-            cached_blas_sizes(f, &job, flags, j.geometry)
+            cached_blas_sizes(f, &job, flags, j.geometry, key)
         } else {
             job.sizes(f)
         };
@@ -1835,39 +1910,36 @@ pub fn build_blas_jobs_with(
         } else {
             sizes.build_scratch_size
         };
-        let at = match scratch.scratch(dev, need) {
-            Ok(a) => a,
-            Err(e) => return fail(prepared, e),
-        };
+        let at = scratch.scratch(dev, need)?;
         let into = into.filter(|a| a.size >= sizes.acceleration_structure_size);
         let (dst, made) = match into {
             Some(a) => {
                 claimed.push(a.handle);
                 (a.handle, None)
             }
-            None => match create(
-                dev,
-                f,
-                vk::AccelerationStructureTypeKHR::BOTTOM_LEVEL,
-                sizes.acceleration_structure_size,
-                Mobility::of_blas(j.updatable),
-            ) {
-                Ok(a) => (a.handle, Some(a)),
-                Err(e) => return fail(prepared, e),
-            },
+            None => {
+                let a = create(
+                    dev,
+                    f,
+                    vk::AccelerationStructureTypeKHR::BOTTOM_LEVEL,
+                    sizes.acceleration_structure_size,
+                    Mobility::of_blas(j.updatable),
+                )?;
+                (a.handle, Some(a))
+            }
         };
-        let ranges = counts
-            .iter()
-            .map(|&n| vk::AccelerationStructureBuildRangeInfoKHR {
-                primitive_count: n,
-                primitive_offset: 0,
-                first_vertex: 0,
-                transform_offset: 0,
-            })
-            .collect();
+        ranges.extend(
+            counts[from..]
+                .iter()
+                .map(|&n| vk::AccelerationStructureBuildRangeInfoKHR {
+                    primitive_count: n,
+                    primitive_offset: 0,
+                    first_vertex: 0,
+                    transform_offset: 0,
+                }),
+        );
         prepared.push(Prepared {
-            geoms,
-            ranges,
+            geoms: from..geoms.len(),
             flags,
             mode,
             src: src_handle,
@@ -1876,34 +1948,30 @@ pub fn build_blas_jobs_with(
             at,
         });
     }
-    let infos: Vec<vk::AccelerationStructureBuildGeometryInfoKHR<'_>> = prepared
-        .iter()
-        .map(|p| {
-            vk::AccelerationStructureBuildGeometryInfoKHR::default()
-                .ty(vk::AccelerationStructureTypeKHR::BOTTOM_LEVEL)
-                .flags(p.flags)
-                .mode(p.mode)
-                .geometries(&p.geoms)
-                .src_acceleration_structure(p.src)
-                .dst_acceleration_structure(p.dst)
-                .scratch_data(vk::DeviceOrHostAddressKHR {
-                    device_address: p.at,
-                })
-        })
-        .collect();
-    let range_slices: Vec<&[vk::AccelerationStructureBuildRangeInfoKHR]> =
-        prepared.iter().map(|p| p.ranges.as_slice()).collect();
+    let mut infos: Vec<vk::AccelerationStructureBuildGeometryInfoKHR<'_>> =
+        reuse_vec(std::mem::take(spare_infos));
+    infos.extend(prepared.iter().map(|p| {
+        vk::AccelerationStructureBuildGeometryInfoKHR::default()
+            .ty(vk::AccelerationStructureTypeKHR::BOTTOM_LEVEL)
+            .flags(p.flags)
+            .mode(p.mode)
+            .geometries(&geoms[p.geoms.clone()])
+            .src_acceleration_structure(p.src)
+            .dst_acceleration_structure(p.dst)
+            .scratch_data(vk::DeviceOrHostAddressKHR {
+                device_address: p.at,
+            })
+    }));
+    let mut range_slices: Vec<&[vk::AccelerationStructureBuildRangeInfoKHR]> =
+        reuse_vec(std::mem::take(spare_slices));
+    range_slices.extend(prepared.iter().map(|p| &ranges[p.geoms.clone()]));
     // SAFETY: `cb` is recording outside a render pass; every geometry, scratch
     // block, source and destination is valid and alive for this call, and no
     // destination is written twice or read as another job's source.
     unsafe { f.cmd_build_acceleration_structures(cb, &infos, &range_slices) };
-    Ok(prepared
-        .into_iter()
-        .map(|p| BlasOut {
-            refit: p.mode == vk::BuildAccelerationStructureModeKHR::UPDATE,
-            made: p.made,
-        })
-        .collect())
+    *spare_infos = reuse_vec(infos);
+    *spare_slices = reuse_vec(range_slices);
+    Ok(())
 }
 
 /// Lone jobs that may fail one after another before the rest of a batch is
@@ -1932,21 +2000,18 @@ pub fn build_blas_jobs_each(
     let mut out: Vec<Option<BlasOut>> = jobs.iter().map(|_| None).collect();
     let mut first = None;
     let (mut recorded, mut lost) = (false, 0);
-    let mut parts = vec![(0, jobs.len())];
-    while let Some((start, end)) = parts.pop() {
+    let mut whole = Some((0, jobs.len()));
+    let mut parts = Vec::new();
+    while let Some((start, end)) = whole.take().or_else(|| parts.pop()) {
         if start == end || lost >= LOST_IN_A_ROW {
             continue;
         }
         if recorded {
             barrier(dev, cb);
         }
-        match build_blas_jobs_with(dev, cb, scratch, &jobs[start..end], opts) {
-            Ok(outs) => {
-                (recorded, lost) = (true, 0);
-                for (i, o) in (start..end).zip(outs) {
-                    out[i] = Some(o);
-                }
-            }
+        let part = start..end;
+        match build_blas_jobs_into(dev, cb, scratch, &jobs[part.clone()], opts, &mut out[part]) {
+            Ok(()) => (recorded, lost) = (true, 0),
             Err(e) => {
                 first.get_or_insert(e);
                 if end - start == 1 {
@@ -3044,7 +3109,13 @@ mod tests {
             transform: None,
         };
         let f = BLAS_STATIC_FLAGS;
-        let k = |g: Geometry| SizesKey::new(f, &[g]);
+        let key = |f, g: &[Geometry]| {
+            let mut key = SizesKey::default();
+            key.set(BLAS_UPDATABLE_FLAGS, &[g[0], g[0], g[0]]);
+            key.set(f, g);
+            key
+        };
+        let k = |g: Geometry| key(f, &[g]);
         let moved = Geometry {
             vertices: 0x9000,
             indices: Some((0xA000, vk::IndexType::UINT16)),
@@ -3087,8 +3158,8 @@ mod tests {
         ] {
             assert!(k(g) != k(other));
         }
-        assert!(SizesKey::new(BLAS_UPDATABLE_FLAGS, &[g]) != k(g));
-        assert!(SizesKey::new(f, &[g, g]) != k(g));
+        assert!(key(BLAS_UPDATABLE_FLAGS, &[g]) != k(g));
+        assert!(key(f, &[g, g]) != k(g));
     }
 
     #[test]
@@ -3803,6 +3874,91 @@ mod tests {
         for a in blas.into_iter().chain(all).flatten() {
             destroy(dev, a);
         }
+        dev.free(&vb);
+        k.vvl_check().unwrap();
+    }
+
+    /// A batch in steady state (refits in place of 24 structures of two
+    /// geometries): what it takes from the heap, and its time.
+    #[test]
+    #[ignore]
+    fn vk_gpu_blas_jobs_allocs_bench() {
+        let Some(k) = Kit::for_test() else { return };
+        let dev = &k.dev;
+        if !supported(dev) {
+            return;
+        }
+        let vb = dev
+            .buffer(
+                4096,
+                vk::BufferUsageFlags::ACCELERATION_STRUCTURE_BUILD_INPUT_READ_ONLY_KHR
+                    | vk::BufferUsageFlags::STORAGE_BUFFER,
+                vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT,
+            )
+            .unwrap();
+        for (i, w) in vb.words().iter_mut().enumerate() {
+            *w = ((i * 7919 % 1000) as f32).to_bits();
+        }
+        let geometry = [Geometry {
+            vertices: vb.address,
+            vertex_stride: 12,
+            vertex_format: vk::Format::R32G32B32_SFLOAT,
+            max_vertex: 2,
+            indices: None,
+            triangles: 1,
+            opaque: true,
+            no_duplicate_any_hit: false,
+            transform: None,
+        }; 2];
+        let job = BlasJob {
+            geometry: &geometry,
+            updatable: true,
+            into: None,
+            update_from: None,
+        };
+        let opts = JobOpts { cache_sizes: true };
+        let mut scratch = BuildScratch::new(dev);
+        let mut blas = Vec::new();
+        dev.once(|cb| {
+            let (outs, e) = build_blas_jobs_each(dev, cb, &mut scratch, &[job; 24], opts);
+            assert!(e.is_none());
+            blas.extend(outs.into_iter().filter_map(|o| o?.made));
+        })
+        .unwrap();
+        let refits: Vec<BlasJob<'_>> = blas
+            .iter()
+            .map(|a| BlasJob {
+                into: Some(a),
+                update_from: Some(a),
+                ..job
+            })
+            .collect();
+        const N: u32 = 200;
+        for _ in 0..3 {
+            dev.once(|cb| {
+                let (mut allocs, mut bytes, mut best) = (0, 0, u128::MAX);
+                for _ in 0..N {
+                    let t = std::time::Instant::now();
+                    let ((outs, _), n) = crate::submit::alloc_count::counted(|| {
+                        build_blas_jobs_each(dev, cb, &mut scratch, &refits, opts)
+                    });
+                    best = best.min(t.elapsed().as_nanos());
+                    (allocs, bytes) = (allocs + n.allocs, bytes + n.bytes);
+                    assert!(outs.iter().flatten().all(|o| o.refit && o.in_place()));
+                    barrier(dev, cb);
+                }
+                eprintln!(
+                    "bench blas jobs: 24 refits: {:.1} blocks, {:.0} bytes, {:.1} us a batch",
+                    allocs as f64 / f64::from(N),
+                    bytes as f64 / f64::from(N),
+                    best as f64 / 1000.0
+                );
+            })
+            .unwrap();
+        }
+        drop(refits);
+        blas.into_iter().for_each(|a| destroy(dev, a));
+        scratch.destroy(dev);
         dev.free(&vb);
         k.vvl_check().unwrap();
     }

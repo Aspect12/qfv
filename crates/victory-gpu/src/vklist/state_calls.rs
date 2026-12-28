@@ -366,6 +366,24 @@ impl Side {
         self.targets_spare = std::mem::replace(&mut self.targets, t);
         self.targets_spare.clear();
         self.targets_made = made;
-        self.targets_gen = self.targets_gen.wrapping_add(1);
+        self.number_targets();
+    }
+
+    /// Numbers the bound targets for the pipelines drawn with ([`target_ids_on`]).
+    pub(super) fn number_targets(&mut self) {
+        let t = &self.targets;
+        if self.target_ids && t.formats.len() <= MAX_COLORS {
+            let mut key: TargetsKey = ([0; MAX_COLORS], 0, t.depth_format, t.samples);
+            key.0[..t.formats.len()].copy_from_slice(&t.formats);
+            key.1 = t.formats.len() as u8;
+            let seen = &mut self.targets_seen;
+            let at = seen.iter().position(|k| *k == key).unwrap_or_else(|| {
+                seen.push(key);
+                seen.len() - 1
+            });
+            self.targets_gen = at as u64;
+        } else {
+            self.targets_gen = self.targets_gen.wrapping_add(1);
+        }
     }
 }

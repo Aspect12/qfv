@@ -8,6 +8,7 @@ pub(super) const C_FLUSHES: usize = 0;
 pub(super) const C_PAGES: usize = 1;
 pub(super) const C_SLOTS: usize = 2;
 pub(super) const C_STAGE_BYTES: usize = 3;
+/// (With the records' sort, which `lanes` makes as it copies.)
 pub(super) const C_COPY_NS: usize = 4;
 pub(super) const C_PREFILTER_NS: usize = 5;
 pub(super) const C_GPU: usize = 6;
@@ -75,9 +76,17 @@ pub(super) const C_PF_STAGE_NS: usize = 48;
 pub(super) const N: usize = 49;
 pub(super) static COUNTS: ShardedSet<N> = ShardedSet::new();
 
+#[cfg(test)]
+std::thread_local! {
+    /// What this thread added.
+    pub(super) static COUNTS_HERE: [Cell<u64>; N] = const { [const { Cell::new(0) }; N] };
+}
+
 #[inline]
 pub(super) fn add(i: usize, n: u64) {
     if n != 0 {
+        #[cfg(test)]
+        COUNTS_HERE.with(|c| c[i].set(c[i].get() + n));
         COUNTS.add(i, n);
     }
 }

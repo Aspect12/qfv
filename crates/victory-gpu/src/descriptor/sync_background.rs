@@ -144,6 +144,7 @@ pub(super) fn ensure_vk_sync_thread() {
                         // vk-record-idle; above normal otherwise, as the
                         // cores placement gives it).
                         victory_vk::feed_prio::apply(victory_vk::feed_prio::ABOVE_NORMAL);
+                        late_mirror::help();
                         let batch = {
                             let mut st = BG_SYNC.state.lock().unwrap_or_else(|e| e.into_inner());
                             if let Some(b) = st.batch.as_ref()

@@ -58,6 +58,25 @@ pub(super) fn each_table_uav(
     }
 }
 
+/// Whose table UAVs a walk looks at.
+#[derive(Clone, Copy)]
+pub(super) enum TableUavs<'a> {
+    /// These shaders' ([`each_table_uav`]).
+    Of(&'a [Arc<crate::pipeline::Shader>], bool),
+    /// A pipeline's that is dispatched with.
+    Known(&'a DispatchFacts),
+}
+
+impl TableUavs<'_> {
+    #[inline]
+    pub(super) fn each(self, mut f: impl FnMut(u8, u32)) {
+        match self {
+            TableUavs::Of(shaders, opt) => each_table_uav(shaders, opt, f),
+            TableUavs::Known(facts) => facts.table_uavs().for_each(|(s, o)| f(s, o)),
+        }
+    }
+}
+
 /// main 12-03 (run 1231: gpu_owned=0, fetched=0; the HUD's glyphs, the
 /// frame-to-frame geometry spikes): a writable buffer a program reaches
 /// through a descriptor table is a GPU write, as D3D12 notes it
@@ -81,10 +100,6 @@ pub(super) fn claim_table_uavs_opt(
         return false;
     }
     let mut complete = shaders.iter().all(|s| s.translated().is_some());
-    static CLAIMS: AtomicU64 = AtomicU64::new(0);
-    let skip = table_uav_write_skip_on();
-    let memo = memo::on();
-    let verify = victory_vk::mem::copyback::verify_on();
     for shader in shaders {
         // Wave H8e: skip shaders with zero table UAVs BEFORE checking
         // `table_uav_writes` so non-storing graphics shaders don't contend on
@@ -93,29 +108,67 @@ pub(super) fn claim_table_uavs_opt(
             continue;
         }
         let stores = shader.translated().map(|t| t.stores);
-        if !table_uav_writes(stores, skip) {
-            // W40-2: a shader that cannot store to buffer memory writes none
-            // of its table UAV buffers (D3D12's `!stores` gate); `complete`
-            // stands (no write of it is unnamed).
-            static SKIPPED: AtomicU64 = AtomicU64::new(0);
-            std::thread_local! {
-                static SKIP_HERE: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
-            }
-            let first = SKIPPED.load(Relaxed) == 0;
-            if let Some((before, after)) =
-                add_batched(&SKIPPED, &SKIP_HERE, u64::from(!first) * 63 + 1)
-                && (before == 0 || before.ilog2() != after.ilog2())
-            {
-                tracing::info!(
-                    count = after,
-                    shader = %shader.hash,
-                    "vk: table UAVs of a shader that stores to no buffer not claimed as GPU writes \
-                     (VICTORY_VK_TABLE_UAV_WRITE_SKIP)"
-                );
-            }
-            continue;
+        let of = TableUavs::Of(std::slice::from_ref(shader), opt);
+        complete &= claim(rec, roots, of, stores, || &shader.hash);
+    }
+    complete
+}
+
+/// [`claim_table_uavs_opt`] of a pipeline that is dispatched with, whose shader's
+/// hash is `hash`.
+#[inline]
+pub(super) fn claim_known_uavs<'h>(
+    rec: &mut Recorder,
+    roots: &[Root],
+    facts: &DispatchFacts,
+    hash: impl Fn() -> &'h str,
+) -> bool {
+    table_uav_claim_on()
+        && (facts.uav_roots == 0
+            || claim(
+                rec,
+                roots,
+                TableUavs::Known(facts),
+                Some(facts.stores),
+                hash,
+            ))
+}
+
+/// Claims the table UAVs `uavs` of a shader of hash `hash` that `stores`; whether
+/// each could be named.
+fn claim<'h>(
+    rec: &mut Recorder,
+    roots: &[Root],
+    uavs: TableUavs,
+    stores: Option<bool>,
+    hash: impl Fn() -> &'h str,
+) -> bool {
+    static CLAIMS: AtomicU64 = AtomicU64::new(0);
+    let memo = memo::on();
+    let verify = victory_vk::mem::copyback::verify_on();
+    let mut complete = true;
+    if !table_uav_writes(stores, table_uav_write_skip_on()) {
+        // W40-2: a shader that cannot store to buffer memory writes none
+        // of its table UAV buffers (D3D12's `!stores` gate); `complete`
+        // stands (no write of it is unnamed).
+        static SKIPPED: AtomicU64 = AtomicU64::new(0);
+        std::thread_local! {
+            static SKIP_HERE: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
         }
-        each_table_uav(std::slice::from_ref(shader), opt, |slot, offset| {
+        let first = SKIPPED.load(Relaxed) == 0;
+        if let Some((before, after)) = add_batched(&SKIPPED, &SKIP_HERE, u64::from(!first) * 63 + 1)
+            && (before == 0 || before.ilog2() != after.ilog2())
+        {
+            tracing::info!(
+                count = after,
+                shader = %hash(),
+                "vk: table UAVs of a shader that stores to no buffer not claimed as GPU writes \
+                 (VICTORY_VK_TABLE_UAV_WRITE_SKIP)"
+            );
+        }
+        return complete;
+    }
+    uavs.each(|slot, offset| {
             let Some(Root::Table(table)) = roots.get(usize::from(slot)) else {
                 complete = false;
                 return;
@@ -126,8 +179,14 @@ pub(super) fn claim_table_uavs_opt(
                 // No buffer to claim.
                 return;
             }
+            let words = || crate::descriptor::record_words(at);
             let written = if memo && kind == Some(PlacedKind::Buffer) {
-                memo::written(crate::descriptor::record_words(at))
+                memo::written(words())
+            } else if memo
+                && at != 0
+                && let Some(named) = memo::entry(words())
+            {
+                Some(named.written)
             } else {
                 crate::descriptor::view(at).map(|v| written_by(&v))
             };
@@ -158,7 +217,7 @@ pub(super) fn claim_table_uavs_opt(
                     rec.note_gpu_write_by(
                         Range::new(address, len),
                         "table-uav",
-                        &shader.hash,
+                        hash(),
                         stores.unwrap_or(true),
                     );
                 } else {
@@ -189,7 +248,6 @@ pub(super) fn claim_table_uavs_opt(
                 }
             }
         });
-    }
     complete
 }
 
@@ -291,6 +349,13 @@ pub(super) fn table_uav_texture(
         let tex = crate::vk_tex::global().lookup(&memo::texture(words)?)?;
         return Some((Found::Record(words), tex));
     }
+    if at != 0 && memo::on() {
+        let words = crate::descriptor::record_words(at);
+        if let Some(named) = memo::entry(words) {
+            let tex = crate::vk_tex::global().lookup(&named.texture?)?;
+            return Some((Found::Record(words), tex));
+        }
+    }
     let v = crate::descriptor::view(at)?;
     if !matches!(
         v,
@@ -345,8 +410,10 @@ pub(super) fn pooled_uavs_into(
         let Some((_, tex)) = table_uav_texture(roots, slot, offset) else {
             return;
         };
-        let img = tex.texture();
-        if img.alias().is_some() && !out.iter().any(|o| Arc::ptr_eq(o, &img)) {
+        // (Few are pooled: no reference to the others.)
+        if let Some(img) = tex.texture_if(|i| i.alias().is_some())
+            && !out.iter().any(|o| Arc::ptr_eq(o, &img))
+        {
             out.push(img);
         }
     });

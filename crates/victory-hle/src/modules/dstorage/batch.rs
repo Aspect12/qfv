@@ -639,6 +639,41 @@ struct State {
     depth_since: Option<Instant>,
 }
 
+/// What the engine's thread plans and ends reads with, kept between them.
+#[derive(Default)]
+struct Plans {
+    /// Reads planned and not started yet.
+    ops: Vec<*mut Op>,
+    /// Operations that have ended, for the next ones (with their `members`).
+    #[allow(clippy::vec_box)] // The box is what a read in flight holds.
+    spare: Vec<Box<Op>>,
+    group: Vec<Want>,
+    /// Where in the queue the reads near the first are, and their ranges.
+    near: Vec<usize>,
+    ranges: Vec<(u64, u64)>,
+    taken: Vec<bool>,
+    picked: Vec<usize>,
+    /// Files to let go and workers to wake, once the lock is.
+    files: Vec<usize>,
+    woken: Vec<Thread>,
+}
+
+impl Plans {
+    /// Keeps `op`'s memory (its buffer has gone to its requests).
+    fn keep(&mut self, mut op: Box<Op>, most: usize) {
+        op.members.clear();
+        if self.spare.len() < most {
+            self.spare.push(op);
+        }
+    }
+
+    /// The lock is let go: wakes the workers and lets the files go.
+    fn settle(&mut self) {
+        self.woken.drain(..).for_each(|t| t.unpark());
+        self.files.drain(..).for_each(super::file_release);
+    }
+}
+
 /// Counters, cumulative (the 10 s line shows the difference).
 #[derive(Default)]
 pub(super) struct Stats {
@@ -887,25 +922,25 @@ impl Engine {
             unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST) };
         }
         let mut packets = [OVERLAPPED_ENTRY::default(); HARVEST];
+        let mut plans = Plans::default();
         let mut cpu = super::prof::thread_cpu();
         loop {
             // Reads are planned under the lock and started outside it (a
             // `ReadFile` of cached bytes copies them before it returns); the
             // thread sleeps only after a look under the lock found nothing to
             // start, so a read wanted after that look wakes it.
-            let ops = {
+            {
                 let mut st = self.lock();
-                let ops = self.issue(&mut st);
-                if ops.is_empty() {
+                self.issue(&mut st, &mut plans);
+                if plans.ops.is_empty() {
                     if st.stopping && st.live.is_empty() {
                         return;
                     }
                     st.sleeping = true;
                 }
-                ops
-            };
-            if !ops.is_empty() {
-                self.launch(ops);
+            }
+            if !plans.ops.is_empty() {
+                self.launch(&mut plans);
                 continue;
             }
             let mut n = 0u32;
@@ -935,8 +970,6 @@ impl Engine {
                 }
                 continue;
             }
-            let mut files = Vec::new();
-            let mut woken = Vec::new();
             for p in &packets[..n as usize] {
                 match p.lpCompletionKey {
                     WAKE_KEY => {}
@@ -962,7 +995,7 @@ impl Engine {
                         self.stats.packets.fetch_add(1, Relaxed);
                         // SAFETY: a live operation's box (leaked at issue), whose
                         // read has ended: nothing writes it any more.
-                        let op = unsafe { Box::from_raw(at as *mut Op) };
+                        let mut op = unsafe { Box::from_raw(at as *mut Op) };
                         // `Internal` holds the read's NTSTATUS.
                         let status = op.overlapped.Internal as u32 as i32;
                         let bytes = if status < 0 {
@@ -972,15 +1005,13 @@ impl Engine {
                             p.dwNumberOfBytesTransferred as usize
                         };
                         self.depth(&mut st, -1);
-                        self.finish(&mut st, *op, bytes, &mut files, &mut woken);
+                        self.finish(&mut st, &mut op, bytes, &mut plans);
+                        plans.keep(op, self.cfg.qd);
                     }
                 }
             }
             drop(st);
-            woken.iter().for_each(Thread::unpark);
-            for file in files {
-                super::file_release(file);
-            }
+            plans.settle();
             let now = super::prof::thread_cpu();
             let used = now[0].saturating_sub(cpu[0]) + now[1].saturating_sub(cpu[1]);
             self.stats.cpu_ns.fetch_add(used, Relaxed);
@@ -1021,49 +1052,49 @@ impl Engine {
     }
 
     /// Plans reads while there is depth and room: each in flight from here
-    /// on (for the workers, the depth and the bound), for [`Engine::launch`].
-    fn issue(&self, st: &mut State) -> Vec<*mut Op> {
-        let mut ops = Vec::new();
+    /// on (for the workers, the depth and the bound), into `plans.ops` for
+    /// [`Engine::launch`].
+    fn issue(&self, st: &mut State, plans: &mut Plans) {
         while !st.stopping && st.live.len() < self.cfg.qd {
             let Some((class, first)) = Engine::next(st) else {
-                return ops;
+                return;
             };
-            let mut group = vec![first];
+            plans.group.clear();
+            plans.group.push(first);
             if self.cfg.coalesce {
                 let entries = &st.entries;
                 let queue = &mut st.pending[class];
-                let near: Vec<usize> = queue
-                    .iter()
-                    .take(WINDOW)
-                    .enumerate()
-                    .filter(|(_, w)| {
-                        w.handle == first.handle
-                            && matches!(
-                                entries.get(&w.seq),
-                                Some(Entry {
-                                    slot: Slot::Pending,
-                                    ..
-                                })
-                            )
-                    })
-                    .map(|(i, _)| i)
-                    .collect();
-                let ranges: Vec<(u64, u64)> = near
-                    .iter()
-                    .map(|&i| (queue[i].offset, u64::from(queue[i].len)))
-                    .collect();
-                let mut picked: Vec<usize> = plan(
+                plans.near.clear();
+                plans.ranges.clear();
+                for (i, w) in queue.iter().take(WINDOW).enumerate() {
+                    if w.handle == first.handle
+                        && matches!(
+                            entries.get(&w.seq),
+                            Some(Entry {
+                                slot: Slot::Pending,
+                                ..
+                            })
+                        )
+                    {
+                        plans.near.push(i);
+                        plans.ranges.push((w.offset, u64::from(w.len)));
+                    }
+                }
+                plan(
                     (first.offset, u64::from(first.len)),
-                    &ranges,
+                    &plans.ranges,
                     self.cfg.gap,
                     self.cfg.span,
-                )
-                .into_iter()
-                .map(|k| near[k])
-                .collect();
-                picked.sort_unstable_by(|a, b| b.cmp(a));
-                group.extend(picked.into_iter().filter_map(|i| queue.remove(i)));
+                    &mut plans.taken,
+                    &mut plans.picked,
+                );
+                for k in &mut plans.picked {
+                    *k = plans.near[*k];
+                }
+                plans.picked.sort_unstable_by(|a, b| b.cmp(a));
+                (plans.group).extend(plans.picked.iter().filter_map(|&i| queue.remove(i)));
             }
+            let group = &mut plans.group;
             let lo = group.iter().map(|w| w.offset).min().unwrap_or(0);
             let hi = group
                 .iter()
@@ -1076,7 +1107,7 @@ impl Engine {
             if held != 0 && held + self.pool.size_of(room) > self.cfg.cap {
                 // No room: back in front, in order, until a buffer is let go.
                 group.sort_unstable_by_key(|w| std::cmp::Reverse(w.seq));
-                for w in group {
+                for w in group.drain(..) {
                     st.pending[class].push_front(w);
                 }
                 self.pool.blocked.store(true, SeqCst);
@@ -1084,18 +1115,18 @@ impl Engine {
                 // A buffer let go before the flag was up did not wake us:
                 // look again.
                 if self.pool.held.load(SeqCst) >= held {
-                    return ops;
+                    return;
                 }
                 continue;
             }
-            ops.push(self.plan_op(st, group, lo, len));
+            self.plan_op(st, plans, lo, len);
         }
-        ops
     }
 
-    /// One read of `len` bytes at `lo` for `group` (one file): its buffer
+    /// One read of `len` bytes at `lo` for `plans.group` (one file): its buffer
     /// counted held, its requests in flight, the operation live.
-    fn plan_op(&self, st: &mut State, group: Vec<Want>, lo: u64, len: usize) -> *mut Op {
+    fn plan_op(&self, st: &mut State, plans: &mut Plans, lo: u64, len: usize) {
+        let group = &plans.group;
         let first = group[0];
         let room = room_of(first.direct, lo, len);
         let aligned = if first.direct {
@@ -1109,10 +1140,15 @@ impl Engine {
         };
         self.pool.reserve(self.pool.size_of(room));
         max_to(&self.stats.held_peak, self.pool.held.load(Relaxed) as u64);
-        let members: Vec<(u64, usize, usize)> = group
-            .iter()
-            .map(|w| (w.seq, (w.offset - lo) as usize, w.len as usize))
-            .collect();
+        let kept = plans.spare.pop();
+        let (kept, mut members) = match kept {
+            Some(mut op) => {
+                let members = std::mem::take(&mut op.members);
+                (Some(op), members)
+            }
+            None => (None, Vec::new()),
+        };
+        members.extend((group.iter()).map(|w| (w.seq, (w.offset - lo) as usize, w.len as usize)));
         for &(seq, ..) in &members {
             if let Some(e) = st.entries.get_mut(&seq) {
                 e.slot = Slot::InFlight;
@@ -1125,17 +1161,19 @@ impl Engine {
             self.stats
                 .coalesced_reqs
                 .fetch_add(members.len() as u64, Relaxed);
-            let mut ranges: Vec<(u64, u64)> = group
-                .iter()
-                .map(|w| (w.offset, w.offset + u64::from(w.len)))
-                .collect();
-            let gap = len as u64 - union_len(&mut ranges);
+            plans.ranges.clear();
+            (plans.ranges).extend(
+                group
+                    .iter()
+                    .map(|w| (w.offset, w.offset + u64::from(w.len))),
+            );
+            let gap = len as u64 - union_len(&mut plans.ranges);
             self.stats.gap_bytes.fetch_add(gap, Relaxed);
         }
         if first.file != 0 {
             super::file_hold(first.file);
         }
-        let op = Box::into_raw(Box::new(Op {
+        let op = Op {
             overlapped: OVERLAPPED {
                 Anonymous: OVERLAPPED_0 {
                     Anonymous: OVERLAPPED_0_0 {
@@ -1154,19 +1192,26 @@ impl Engine {
             handle: first.handle,
             file: first.file,
             members,
-        }));
+        };
+        let op = Box::into_raw(match kept {
+            Some(mut kept) => {
+                *kept = op;
+                kept
+            }
+            None => Box::new(op),
+        });
         st.live.insert(op as usize);
         self.depth(st, 1);
-        op
+        plans.ops.push(op);
     }
 
     /// Starts planned reads, outside the lock: each gets its buffer and its
     /// `ReadFile`. One that fails to start (no packet comes) is done at once,
     /// with nothing read. Only this thread harvests packets, so a read that
     /// completes at once (its packet still queued) is harvested later.
-    fn launch(&self, ops: Vec<*mut Op>) {
+    fn launch(&self, plans: &mut Plans) {
         let mut failed = Vec::new();
-        for op in ops {
+        for op in plans.ops.drain(..) {
             // SAFETY: a live operation planned by this thread, its read not
             // started: nothing else touches it until its packet comes, and
             // from the `ReadFile` on we leave its buffer and OVERLAPPED alone.
@@ -1194,33 +1239,23 @@ impl Engine {
             return;
         }
         let mut st = self.lock();
-        let mut files = Vec::new();
-        let mut woken = Vec::new();
         for op in failed {
             st.live.remove(&(op as usize));
             self.depth(&mut st, -1);
             self.stats.errors.fetch_add(1, Relaxed);
             // SAFETY: the box leaked when planned; no read started on it.
-            let op = unsafe { Box::from_raw(op) };
-            self.finish(&mut st, *op, 0, &mut files, &mut woken);
+            let mut op = unsafe { Box::from_raw(op) };
+            self.finish(&mut st, &mut op, 0, plans);
+            plans.keep(op, self.cfg.qd);
         }
         drop(st);
-        woken.iter().for_each(Thread::unpark);
-        for file in files {
-            super::file_release(file);
-        }
+        plans.settle();
     }
 
     /// A read ended with `bytes`: its requests get their parts. The workers to
-    /// wake once the lock is let go join `woken`.
-    fn finish(
-        &self,
-        st: &mut State,
-        mut op: Op,
-        bytes: usize,
-        files: &mut Vec<usize>,
-        woken: &mut Vec<Thread>,
-    ) {
+    /// wake once the lock is let go join `plans.woken`.
+    fn finish(&self, st: &mut State, op: &mut Op, bytes: usize, plans: &mut Plans) {
+        let Plans { files, woken, .. } = plans;
         if op.file != 0 {
             files.push(op.file);
         }
@@ -1330,11 +1365,19 @@ impl Engine {
 /// Which of `near` (offset, length) join a read of `first`: each lies within
 /// `gap` bytes of the read as it grows (overlapping or touching counts), and
 /// the read stays within `span` bytes. Indices into `near`, in the order
-/// they joined.
-pub(super) fn plan(first: (u64, u64), near: &[(u64, u64)], gap: u64, span: u64) -> Vec<usize> {
+/// they joined, are left in `out` (`taken`: its working memory).
+fn plan(
+    first: (u64, u64),
+    near: &[(u64, u64)],
+    gap: u64,
+    span: u64,
+    taken: &mut Vec<bool>,
+    out: &mut Vec<usize>,
+) {
     let (mut lo, mut hi) = (first.0, first.0.saturating_add(first.1));
-    let mut taken = vec![false; near.len()];
-    let mut out = Vec::new();
+    taken.clear();
+    taken.resize(near.len(), false);
+    out.clear();
     loop {
         let mut grew = false;
         for (i, &(at, len)) in near.iter().enumerate() {
@@ -1355,7 +1398,7 @@ pub(super) fn plan(first: (u64, u64), near: &[(u64, u64)], gap: u64, span: u64) 
             grew = true;
         }
         if !grew {
-            return out;
+            return;
         }
     }
 }
@@ -1444,6 +1487,13 @@ pub(super) fn unclaim() {
 mod tests {
     use super::*;
     use std::os::windows::io::AsRawHandle;
+
+    /// [`super::plan`]'s answer (over memory that was used before).
+    fn plan(first: (u64, u64), near: &[(u64, u64)], gap: u64, span: u64) -> Vec<usize> {
+        let (mut taken, mut out) = (vec![true; 9], vec![5; 9]);
+        super::plan(first, near, gap, span, &mut taken, &mut out);
+        out
+    }
 
     fn cfg(qd: usize, coalesce: bool) -> Config {
         Config {
@@ -1916,6 +1966,58 @@ mod tests {
         assert!(s.coalesced_reads.load(Relaxed) >= 1);
         assert_eq!(engine.0.entries(), 0);
         assert_eq!(engine.0.pool.held.load(Relaxed), 0, "every buffer let go");
+    }
+
+    /// What the engine's thread takes from the heap for a read (its buffers and
+    /// the requests' share of them included).
+    #[test]
+    #[ignore = "a measurement"]
+    fn serial_read_allocs_bench() {
+        let (_d, f) = overlapped_file(&pattern(16 << 20));
+        let engine = Engine::start(cfg(12, true)).unwrap();
+        let h = f.as_raw_handle() as usize;
+        assert!(engine.associate(h));
+        let (mut seq, mut reads0) = (0, 0);
+        for round in 0..4 {
+            let c0 = crate::modules::xmem::heap_count::all();
+            let mut cpu = 0.0;
+            for i in 0..200u64 {
+                // Eight reads of four near requests each.
+                let wants: Vec<Want> = (0..32)
+                    .map(|k| {
+                        want(
+                            seq + k,
+                            h,
+                            ((i % 8) * 8 + k / 4) << 18 | (k % 4) << 14,
+                            12 << 10,
+                        )
+                    })
+                    .collect();
+                let t = Instant::now();
+                engine.want(wants);
+                for k in 0..32 {
+                    while (engine.lock().entries.get(&(seq + k)))
+                        .is_some_and(|e| !matches!(e.slot, Slot::Done(_)))
+                    {
+                        std::thread::yield_now();
+                    }
+                }
+                cpu += t.elapsed().as_secs_f64() * 1e6;
+                (0..32).for_each(|k| assert_eq!(engine.take(seq + k).unwrap().len(), 12 << 10));
+                seq += 32;
+            }
+            let c = crate::modules::xmem::heap_count::all();
+            let reads = engine.stats.reads.load(Relaxed);
+            let n = (reads - std::mem::replace(&mut reads0, reads)) as f64;
+            eprintln!(
+                "bench reads, round {round}: {n} reads, {:.1} blocks, {:.0} bytes, {:.1} us a read; {} buffers made so far",
+                (c[0] - c0[0]) as f64 / n,
+                (c[1] - c0[1]) as f64 / n,
+                cpu / n,
+                engine.pool.made.load(Relaxed)
+            );
+        }
+        engine.stop();
     }
 
     #[test]

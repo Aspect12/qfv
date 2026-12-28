@@ -39,16 +39,20 @@ enum Job {
     /// A pipeline's form: its stages in link order, its key without the mask.
     Form {
         b: &'static Backend,
-        stages: Vec<Prepared>,
+        stages: Vec<Arc<Prepared>>,
+        /// Gives the last stage, where that is still to be made.
+        last: Option<Last>,
         key: Box<GraphicsKey>,
         asked: Asked,
     },
     /// Whether one of the stages writes memory.
     Writes {
-        stages: Vec<Prepared>,
+        stages: Vec<Arc<Prepared>>,
         writes: Arc<OnceLock<bool>>,
     },
 }
+
+type Last = Box<dyn FnOnce() -> Result<Arc<Prepared>, Why> + Send>;
 
 fn hand_over(job: Job) {
     static WORK: OnceLock<Mutex<Sender<Job>>> = OnceLock::new();
@@ -75,11 +79,13 @@ fn run(job: Job) {
     match job {
         Job::Form {
             b,
-            stages,
+            mut stages,
+            last,
             key,
             asked,
         } => {
-            let made = form(b, &stages, *key);
+            let whole = last.map_or(Ok(()), |last| last().map(|p| stages.push(p)));
+            let made = whole.and_then(|()| form(b, &stages, *key));
             FORMS[usize::from(made.is_err())].fetch_add(1, Ordering::Relaxed);
             if let Err(why) = &made {
                 static SAID: AtomicU64 = AtomicU64::new(0);
@@ -90,7 +96,7 @@ fn run(job: Job) {
             let _ = asked.set(made.ok());
         }
         Job::Writes { stages, writes } => {
-            let writes_memory = |p: &Prepared| match p.spirv.get() {
+            let writes_memory = |p: &Arc<Prepared>| match p.spirv.get() {
                 Ok(s) => victory_vk::shader::pipeline::writes_storage(&s.words),
                 Err(_) => true,
             };
@@ -100,7 +106,7 @@ fn run(job: Job) {
 }
 
 /// The ticket of the pipeline of `key` with a pixel program that looks at the mask.
-fn form(b: &Backend, stages: &[Prepared], key: GraphicsKey) -> Result<Ticket, Why> {
+fn form(b: &Backend, stages: &[Arc<Prepared>], key: GraphicsKey) -> Result<Ticket, Why> {
     let Form { key, programs, own } = form_of(b, stages, key)?;
     Ok(b.compile.graphics_with(&key, programs, Some(&own)))
 }
@@ -114,7 +120,7 @@ struct Form {
 }
 
 /// The form of the pipeline of `key`, made of `stages`.
-fn form_of(b: &Backend, stages: &[Prepared], mut key: GraphicsKey) -> Result<Form, Why> {
+fn form_of(b: &Backend, stages: &[Arc<Prepared>], mut key: GraphicsKey) -> Result<Form, Why> {
     let ends = stages
         .iter()
         .map(|p| p.root.push_base + p.root.push_bytes());
@@ -180,14 +186,14 @@ pub(crate) fn warm_faded(
 /// The stages in link order and the key of `g` (its `state`) drawn with these arguments, without
 /// the mask.
 fn stages_and_key(
-    b: &Backend,
+    b: &'static Backend,
     g: &GraphicsPso,
     state: &PsoState,
     colors: &[u32],
     depth: u32,
     samples: u32,
     ia_rects: bool,
-) -> Result<(Vec<Prepared>, GraphicsKey), Why> {
+) -> Result<(Vec<Arc<Prepared>>, GraphicsKey), Why> {
     let rects = state.topology == RECTANGLES || ia_rects;
     let bound = Bound::new(colors, depth, samples).with_rects(rects);
     let stages = g.all_stages(b, rects)?;
@@ -248,26 +254,58 @@ pub(crate) fn faded(
     let (g, state) = pso.drawable().ok()?;
     let rects = state.topology == RECTANGLES || ia_rects;
     let bound = Bound::new(colors, depth, samples).with_rects(rects);
-    let known = lock(&g.faded).get(&bound).cloned();
+    let found = |f: &[(Bound, Asked)]| f.iter().find(|(b, _)| *b == bound).map(|(_, a)| a.clone());
+    let known = found(&lock(&g.faded));
     let asked = known.unwrap_or_else(|| {
         let asked = Asked::default();
-        match stages_and_key(pso.b, g, state, colors, depth, samples, ia_rects) {
+        let _asking = victory_vk::shader::cache::Asking::begin();
+        // A rectangle stage that is not made is this work's thread's to make.
+        let unmade = if rects && keep::async_read() {
+            g.rect(pso.b).ok().filter(|r| r.made().is_none())
+        } else {
+            None
+        };
+        let found = if unmade.is_some() {
+            let mut hashes: Vec<_> = g.stages.iter().map(|p| (p.stage, p.hash)).collect();
+            hashes.push((Stage::Geometry, rect::name(&g.stages)));
+            key_of(state, &bound, hashes, &g.locations).map(|key| (g.stages.to_vec(), key))
+        } else {
+            stages_and_key(pso.b, g, state, colors, depth, samples, ia_rects)
+        };
+        match found {
             Ok((stages, key)) => {
+                let (shaders, noted, formats) = (g.shaders.clone(), state.clone(), colors.to_vec());
+                let note = move || {
+                    #[cfg(windows)]
+                    crate::pipeline::vk_warm::note_faded(
+                        &shaders, &noted, &formats, depth, samples, ia_rects,
+                    );
+                    #[cfg(not(windows))]
+                    let _ = (shaders, noted, formats);
+                };
+                let last = match unmade.cloned() {
+                    Some(rect) => Some(Box::new(move || rect.get().inspect(|_| note())) as Last),
+                    None => {
+                        note();
+                        None
+                    }
+                };
                 hand_over(Job::Form {
                     b: pso.b,
                     stages,
+                    last,
                     key: Box::new(key),
                     asked: asked.clone(),
                 });
-                #[cfg(windows)]
-                crate::pipeline::vk_warm::note_faded(
-                    &g.shaders, state, colors, depth, samples, ia_rects,
-                );
             }
             // (the whole form says why)
             Err(_) => drop(asked.set(None)),
         }
-        lock(&g.faded).insert(bound, asked.clone());
+        // (Two recordings at once may both have asked: the pool gives both one
+        // ticket, and the later one's is kept, as a map did.)
+        let mut faded = lock(&g.faded);
+        faded.retain(|(b, _)| *b != bound);
+        faded.push((bound.clone(), asked.clone()));
         asked
     });
     let ticket = (*asked.get()?)?;
@@ -285,7 +323,7 @@ impl VkPso {
             Default::default()
         });
         if first {
-            let mut stages = g.stages.clone();
+            let mut stages = g.stages.to_vec();
             stages.retain(|p| p.stage != Stage::Pixel);
             hand_over(Job::Writes {
                 stages,

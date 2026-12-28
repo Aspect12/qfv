@@ -3,6 +3,35 @@
 
 use super::*;
 
+mod facts;
+
+#[cfg(test)]
+pub(super) use facts::SET as FACTS_SET;
+pub(super) use facts::{DispatchFacts, dispatch_facts_on};
+use facts::{compute_shader, is_reflections};
+use victory_vk::shader::pipeline::Ticket;
+
+/// The compute pipeline of `ticket`, or `None` where the dispatch is skipped (which
+/// is counted) or the recording fails.
+fn pipe_of(b: &Backend, ticket: Ticket, failed: &mut Option<String>) -> Option<Pipeline> {
+    let (why, what) = match wait_ticket(&b.compile, ticket, false) {
+        Ok(p) => return Some(p),
+        Err(Wait::Failed(why)) => (Skip::Refused, why),
+        Err(Wait::Busy) => (Skip::NotReady, "its pipeline is still being made".into()),
+        Err(Wait::TimedOut(why)) => {
+            if !timeout_fails() {
+                timed_out(&why);
+                return None;
+            }
+            tracing::error!(%why, "vk: a recording fails");
+            *failed = Some(why);
+            (Skip::Failed, "a pipeline did not come".into())
+        }
+    };
+    skip(why, &what);
+    None
+}
+
 impl Side {
     /// `Dispatch` / `DispatchX`.
     pub(crate) fn dispatch(&mut self, x: u32, y: u32, z: u32) {
@@ -168,6 +197,8 @@ impl Side {
             bind_memo,
             tagged,
             rec_opt,
+            dispatch_facts,
+            computes,
             ..
         } = self;
         let w17a = *w17a;
@@ -183,83 +214,86 @@ impl Side {
             return;
         }
         let this = *pipeline as This;
-        // Main 12-03 (runs 1205-1211: copy-backs put bounding-box patterns
-        // over the title's pointers): the structure builder's stages store
-        // through root views with no size, computed from structures nothing
-        // built, onto the title's neighbouring objects. D3D12 drops them
-        // unless `VICTORY_BVH_BUILDER=1` (D3D12 run 98); so does vk.
-        if crate::pipeline::is_builder(this) {
-            skip(
-                Skip::Builder,
-                "a stage of the ray-tracing structure builder, which is off",
-            );
-            return;
-        }
-        let Some(vk) = crate::pipeline::vk_of(this) else {
-            skip(Skip::NoPipeline, "dispatch");
-            return;
-        };
-        let Some(ticket) = vk.compute_ticket() else {
-            let why = if vk.refused().is_some() {
-                Skip::Refused
-            } else {
-                Skip::WrongKind
+        // The pipeline itself is not looked at where its facts say enough. (They read
+        // the environment's part as `plan` does below; one with its calls named wants
+        // its shader at each.)
+        let quick = *dispatch_facts && !*tagged && stage_plan_on() && !late_tables_on();
+        let known = quick && computes.look(*pipeline);
+        if known && computes.drawn(*pipeline, 0, false).is_none() {
+            let Some(p) = computes.last().and_then(|f| pipe_of(b, f.ticket, failed)) else {
+                return;
             };
-            skip(
-                why,
-                vk.refused()
-                    .unwrap_or("a dispatch with a graphics pipeline"),
-            );
-            return;
-        };
-        let (Some(root), Some(shader)) = (
-            vk.compute_root(),
-            // (No two stages' names begin alike: one byte, not a string.)
-            crate::pipeline::shaders_of(this)
-                .iter()
-                .find(|s| s.stage.as_bytes().first() == Some(&b'c')),
-        ) else {
-            skip(Skip::NoPipeline, "a compute pipeline without its shader");
-            return;
-        };
-        // Wave 12B: the pipeline this recording resolved for it already.
-        let cached = if opt {
-            cmp_pipes.get(pipe_slot(*pipeline), pipeline)
+            computes.drew(*pipeline, 0, false, p);
+        }
+        let known = computes
+            .last()
+            .filter(|_| known)
+            .zip(computes.drawn(*pipeline, 0, false));
+        let mut found = None;
+        let (pipe, at) = if let Some((f, p)) = known {
+            (p, usize::from(f.shader))
         } else {
-            None
-        };
-        let pipe = match cached {
-            Some(p) => p,
-            None => {
-                // Before the wait: a pipeline that does not come is needed most.
-                vk.note_dispatch(shader);
-                match wait_ticket(&b.compile, ticket, false) {
-                    Ok(p) => {
-                        if opt {
-                            cmp_pipes.put(pipe_slot(*pipeline), *pipeline, p);
-                        }
-                        p
-                    }
-                    Err(Wait::Failed(why)) => {
-                        skip(Skip::Refused, &why);
-                        return;
-                    }
-                    Err(Wait::Busy) => {
-                        skip(Skip::NotReady, "its pipeline is still being made");
-                        return;
-                    }
-                    Err(Wait::TimedOut(why)) => {
-                        if timeout_fails() {
-                            tracing::error!(%why, "vk: a recording fails");
-                            *failed = Some(why);
-                            skip(Skip::Failed, "a pipeline did not come");
-                        } else {
-                            timed_out(&why);
-                        }
-                        return;
-                    }
-                }
+            // Main 12-03 (runs 1205-1211: copy-backs put bounding-box patterns
+            // over the title's pointers): the structure builder's stages store
+            // through root views with no size, computed from structures nothing
+            // built, onto the title's neighbouring objects. D3D12 drops them
+            // unless `VICTORY_BVH_BUILDER=1` (D3D12 run 98); so does vk.
+            if crate::pipeline::is_builder(this) {
+                skip(
+                    Skip::Builder,
+                    "a stage of the ray-tracing structure builder, which is off",
+                );
+                return;
             }
+            let Some(vk) = crate::pipeline::vk_of(this) else {
+                skip(Skip::NoPipeline, "dispatch");
+                return;
+            };
+            let Some(ticket) = vk.compute_ticket() else {
+                let why = if vk.refused().is_some() {
+                    Skip::Refused
+                } else {
+                    Skip::WrongKind
+                };
+                skip(
+                    why,
+                    vk.refused()
+                        .unwrap_or("a dispatch with a graphics pipeline"),
+                );
+                return;
+            };
+            let shaders = crate::pipeline::shaders_of(this);
+            let (Some(_), Some(at)) = (vk.compute_root(), compute_shader(shaders)) else {
+                skip(Skip::NoPipeline, "a compute pipeline without its shader");
+                return;
+            };
+            // Wave 12B: the pipeline this recording resolved for it already.
+            let cached = if opt {
+                cmp_pipes.get(pipe_slot(*pipeline), pipeline)
+            } else {
+                None
+            };
+            let p = match cached {
+                Some(p) => p,
+                None => {
+                    // Before the wait: a pipeline that does not come is needed most.
+                    vk.note_dispatch(&shaders[at]);
+                    let Some(p) = pipe_of(b, ticket, failed) else {
+                        return;
+                    };
+                    if opt {
+                        cmp_pipes.put(pipe_slot(*pipeline), *pipeline, p);
+                    }
+                    p
+                }
+            };
+            (&*found.insert(p), at)
+        };
+        let known = known.map(|(f, _)| f);
+        let shader = || &crate::pipeline::shaders_of(this)[at];
+        let uavs = match known {
+            Some(f) => TableUavs::Known(f),
+            None => TableUavs::Of(std::slice::from_ref(shader()), opt),
         };
         split_marks.mark(1);
         // Main 12-04: depth textures written through UAVs go through their
@@ -268,23 +302,17 @@ impl Side {
         let (mut twins, mut pooled) = if opt {
             // Wave 12B: into the side's lists (no allocation a dispatch).
             let mut uses = std::mem::take(scratch_twin);
-            twin_uses_into(
-                &roots[1],
-                std::slice::from_ref(shader),
-                back,
-                &mut uses,
-                true,
-            );
+            twin_uses_into(&roots[1], uavs, back, &mut uses);
             uses
         } else {
-            twin_uses(&roots[1], std::slice::from_ref(shader), back)
+            twin_uses(&roots[1], std::slice::from_ref(shader()), back)
         };
         // Main 12-07: pooled images it writes take their tiles (a handover
         // inside the list is discarded here, ahead of the dispatch).
         // Wave 17A: copies back this dispatch may not run ahead of go in
         // before its alias handovers and its copies in.
-        if w17a {
-            twins_settle(b, rec, &twins, twin_pending, &roots[1], shader);
+        if w17a && !twin_pending.is_empty() {
+            twins_settle(b, rec, &twins, twin_pending, &roots[1], shader());
         }
         for p in &pooled {
             alias_use(alias, rec, p, crate::vk_alias_own::kind::UAV);
@@ -320,8 +348,15 @@ impl Side {
                 counts: &*arg_counts,
             };
             // A stage with a plan is bound by it, unless its calls are named.
-            let plan = if opt && w28a && !*tagged && stage_plan_on() && !late_tables_on() {
-                shader.vk_facts().and_then(|f| f.plan)
+            let plan = if let Some(f) = known {
+                Some(f.plan)
+            } else if opt && w28a && !*tagged && stage_plan_on() && !late_tables_on() {
+                let plan = shader().vk_facts().and_then(|f| f.plan);
+                debug_assert!(plan.is_none_or(|p| {
+                    let root = crate::pipeline::vk_of(this).and_then(|v| v.compute_root());
+                    root.is_some_and(|r| p.is_of(r))
+                }));
+                plan
             } else {
                 None
             };
@@ -335,8 +370,7 @@ impl Side {
                 memo.unknown_views(0, None, unknown);
                 masks[0] = Some(plan.roots);
             } else if let Some(plan) = plan {
-                debug_assert!(plan.is_of(root));
-                args.bind_plan(snap, rec, stage, plan, || shader.hash.as_str());
+                args.bind_plan(snap, rec, stage, plan, || shader().hash.as_str());
                 pend.binds += 1;
                 pend.planned += args.planned.get();
                 let kept = !args.missed.get();
@@ -345,6 +379,13 @@ impl Side {
                 masks[0] = kept.then_some(plan.roots);
             } else {
                 memo.stage_forget(stage);
+                let (shader, Some(root)) = (
+                    shader(),
+                    crate::pipeline::vk_of(this).and_then(|v| v.compute_root()),
+                ) else {
+                    skip(Skip::NoPipeline, "a compute pipeline that is gone");
+                    return;
+                };
                 if let Err(why) = args.bind_stage(snap, rec, stage, shader, root) {
                     skip_shaders(why, "dispatch", &[shader.hash.as_str()]);
                     return;
@@ -365,16 +406,16 @@ impl Side {
             keep_call(
                 rec,
                 "dispatch",
-                std::slice::from_ref(shader),
+                std::slice::from_ref(shader()),
                 &roots[1],
                 heaps,
             );
         }
-        rec.set_pipeline(&pipe);
+        rec.set_pipeline(pipe);
         // `VICTORY_VK_FENCE_PROGRAMS` (diagnostic, main 12-12): a full
         // barrier before and after each dispatch of these programs.
         if victory_vk::list::chain_trace::on() {
-            let h = shader.hash.to_string();
+            let h = shader().hash.to_string();
             // `VICTORY_CAPTURE_FRAMES` frames too (main 12-13), not only a
             // capture burst's.
             if victory_vk::list::chain_trace::named(&h)
@@ -392,7 +433,7 @@ impl Side {
         let (fence_before, fence_after) = if fenced_programs().is_empty() {
             (false, false)
         } else {
-            fenced_program(&shader.hash.to_string())
+            fenced_program(&shader().hash)
         };
         if fence_before {
             rec.full_barrier();
@@ -400,7 +441,10 @@ impl Side {
         record(rec);
         if fence_after {
             rec.full_barrier();
-        } else if temporal_resolve_barrier(&shader.hash) {
+        } else if temporal_resolve_barrier(match known {
+            Some(f) => f.temporal,
+            None => is_temporal_resolve(&shader().hash),
+        }) {
             // Its UAV stores ordered before any later shader's reads of the
             // packed history through typed views (RTX 50 history flicker;
             // from dagorhir-larpiest/dagorhir 03af73832, GPL-3.0).
@@ -425,7 +469,9 @@ impl Side {
             pooled.clear();
             *scratch_twin = (twins, pooled);
         }
-        ambient_after(rec, &roots[1], shader);
+        if crate::ambient::mode().is_some() {
+            ambient_after(rec, &roots[1], shader());
+        }
         // `VICTORY_VK_HOIST_RANGES`: a dispatch no longer makes later indirect
         // clamps inline by itself; only one whose writes were not all
         // declared (a table UAV that did not resolve or was too large to
@@ -436,11 +482,16 @@ impl Side {
         // find it later).
         let uavs = if memo.keeps_uavs(partial) {
             memo.uavs()
-        } else if claim_table_uavs_opt(rec, &roots[1], std::slice::from_ref(shader), opt) {
-            if opt {
-                facts_uav_roots(std::slice::from_ref(shader))
+        } else if match known {
+            Some(f) => claim_known_uavs(rec, &roots[1], f, || &shader().hash),
+            None => claim_table_uavs_opt(rec, &roots[1], std::slice::from_ref(shader()), opt),
+        } {
+            if let Some(f) = known {
+                Some(f.uav_roots)
+            } else if opt {
+                facts_uav_roots(std::slice::from_ref(shader()))
             } else {
-                uav_table_roots(std::slice::from_ref(shader))
+                uav_table_roots(std::slice::from_ref(shader()))
             }
         } else {
             rec.note_unknown_writer();
@@ -449,21 +500,21 @@ impl Side {
         memo.done(*pipeline, *heaps_gen, masks, uavs);
         let quiet = quiet_dispatch();
         if !quiet && flip::uav_targets_on() {
-            note_uav_targets(&roots[1], shader);
+            note_uav_targets(&roots[1], shader());
         }
         if !quiet && !readers_of().is_empty() {
-            note_readers(&roots[1], shader, "dispatch");
+            note_readers(&roots[1], shader(), "dispatch");
         }
         if !quiet && !describe_programs().is_empty() {
-            describe_call(&roots[1], shader, "dispatch");
+            describe_call(&roots[1], shader(), "dispatch");
         }
         if !quiet && kind_check_on() {
-            kind_check(&roots[1], shader);
+            kind_check(&roots[1], shader());
         }
-        if !quiet && watched_shader(&shader.hash) {
+        if !quiet && watched_shader(&shader().hash) {
             keep_watched(
                 "dispatch",
-                std::slice::from_ref(shader),
+                std::slice::from_ref(shader()),
                 &roots[1],
                 heaps,
                 "",
@@ -476,7 +527,7 @@ impl Side {
             say_tables(
                 "dispatch",
                 &[],
-                std::slice::from_ref(shader),
+                std::slice::from_ref(shader()),
                 &roots[1],
                 heaps,
             );
@@ -486,7 +537,11 @@ impl Side {
         // the hit distances.
         let rr = crate::streamline::rr_armed();
         let fg = crate::streamline::fg::taking();
-        let reflections = (rr || fg) && shader.hash.starts_with(crate::streamline::rr::REFLECTIONS);
+        let reflections = (rr || fg)
+            && match known {
+                Some(f) => f.reflections,
+                None => is_reflections(&shader().hash),
+            };
         if reflections {
             if rr {
                 self.rr_on_reflections();

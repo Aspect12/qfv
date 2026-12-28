@@ -465,7 +465,7 @@ fn run_quick(
     if let Command::Process(command) = command
         && let Some(stream) = stream
     {
-        return process_hit(stream, on, options, command, result);
+        return process_hit(stream, on, options, command, result).is_ok();
     }
     run_with(stream, on, options, command, result);
     true
@@ -886,28 +886,28 @@ fn packet_of<'a>(command: &Process, result: &mut ApuResult) -> Option<&'a [u8]> 
     Some(unsafe { std::slice::from_raw_parts(input, input_length as usize) })
 }
 
-/// [`process`], if the packet is in the cache; else false, and nothing done.
+/// [`process`], if the packet is in the cache; else its key there, if it has
+/// one, and nothing done.
 fn process_hit(
     stream: &mut Stream,
     on: bool,
     options: u32,
     command: &Process,
     result: &mut ApuResult,
-) -> bool {
+) -> Result<(), Option<u128>> {
     let began = Instant::now();
     let mut started = *result;
     let Some(packet) = packet_of(command, &mut started) else {
         *result = started;
-        return true;
+        return Ok(());
     };
     let channels = stream.channels;
-    let Some((key, hit)) = stream
-        .follow
-        .next(packet, 0, on)
+    let next = super::audio::next_key(&stream.follow, packet, 0, on);
+    let Some((key, hit)) = next
         .and_then(|k| OPUS_CACHE.get(k).map(|hit| (k, hit)))
         .filter(|(_, hit)| hit.len() <= MAX_FRAMES * channels)
     else {
-        return false;
+        return Err(next);
     };
     *result = started;
     stream.follow.owe(packet, 0, key);
@@ -915,7 +915,7 @@ fn process_hit(
     hand_out(
         &hit, packet, channels, options, command, result, began, meter,
     );
-    true
+    Ok(())
 }
 
 fn process_with(
@@ -929,9 +929,9 @@ fn process_with(
     // Wave 20B: the packet's samples from the cache when its chain was
     // decoded before; else the decoder catches up on what the cache handed
     // out, then decodes it.
-    if process_hit(stream, on, options, command, result) {
+    let Err(key) = process_hit(stream, on, options, command, result) else {
         return;
-    }
+    };
     let Some(packet) = packet_of(command, result) else {
         return;
     };
@@ -939,7 +939,6 @@ fn process_with(
     let pcm = &mut pcm[..MAX_FRAMES * channels];
     let began = Instant::now();
     let meter = chain::Meter::start();
-    let key = stream.follow.next(packet, 0, on);
     if !stream.ready() {
         result.error = E_OUTOFMEMORY;
         return;
@@ -976,7 +975,7 @@ fn process_with(
 /// that knew less of the past would.
 fn note_bytes(packet: &[u8]) {
     static LATELY: [AtomicU64; 1 << 16] = [const { AtomicU64::new(0) }; 1 << 16];
-    let hash = chain::link(0, packet, 1) as u64;
+    let hash = twox_hash::XxHash3_128::oneshot(packet) as u64;
     let slot = &LATELY[(hash >> 48) as usize];
     if slot.swap(hash, Relaxed) == hash {
         COUNTS[11].fetch_add(1, Relaxed);
@@ -1312,6 +1311,58 @@ mod tests {
             assert!(out == alone[s][..1920 * n], "round {round}");
         }
         assert_eq!(XApuDisconnect(handle), S_OK);
+    }
+
+    /// A packet costs no memory, found in the cache or decoded (what the cache
+    /// keeps of it aside).
+    #[test]
+    fn packets_take_no_memory() {
+        use crate::modules::xmem::heap_count::counted;
+        // SAFETY: a plain struct; zero is a valid value of each field.
+        let mut result: ApuResult = unsafe { std::mem::zeroed() };
+        let sounds: Vec<_> = (0..6)
+            .map(|s| packets(233.0 + 7.0 * s as f32, 20))
+            .collect();
+        let mut stream = None;
+        run_with(
+            &mut stream,
+            true,
+            0,
+            &Command::Activate { channels: 2 },
+            &mut result,
+        );
+        let mut pcm = vec![0f32; 1920];
+        let mut play = |sound: &[Vec<u8>]| {
+            run_with(&mut stream, true, 0, &Command::Reset, &mut result);
+            let t = Instant::now();
+            let n = counted(|| {
+                for packet in sound {
+                    let command = Command::Process(process_command(0, 0, packet, &mut pcm));
+                    run_with(&mut stream, true, 0, &command, &mut result);
+                }
+            });
+            (n, t.elapsed().as_secs_f64() * 1e6 / sound.len() as f64)
+        };
+        play(&sounds[0]);
+        // First seen (nothing is kept), then kept, then found.
+        let (mut first, mut hit) = (([0; 2], 0.0), ([0; 2], f64::MAX));
+        for sound in &sounds[1..] {
+            first = play(sound);
+            play(sound);
+            play(sound);
+            (0..20).for_each(|_| {
+                let h = play(sound);
+                hit = (h.0, h.1.min(hit.1));
+            });
+        }
+        for (name, ([n, bytes], us)) in [("decoded", first), ("found", hit)] {
+            eprintln!(
+                "bench opus {name}: {:.2} blocks, {:.0} bytes, {us:.2} us a packet",
+                n as f64 / 20.0,
+                bytes as f64 / 20.0
+            );
+        }
+        assert!(first.0[0] <= 2 && hit.0[0] == 0, "{first:?} {hit:?}");
     }
 
     /// What a stream's start and a cached packet cost (`--ignored

@@ -376,6 +376,36 @@ fn xma_seed(channels: usize, rate: u32) -> u128 {
     chain::link(0, b"xma", (channels as u64) << 32 | u64::from(rate))
 }
 
+/// The most that is copied to be hashed in one piece: the largest XMA frame (an
+/// Opus packet is smaller).
+const WHOLE_MOST: usize = 4096;
+
+/// [`chain::Follow::next`], with nothing taken from the heap: the hasher that
+/// is fed in pieces has its secret in a block of its own, one or two for every
+/// packet and frame, found in the cache or not. The same key (the bytes hashed
+/// are the same, in one piece).
+pub(super) fn next_key(
+    follow: &chain::Follow,
+    packet: &[u8],
+    extra: u64,
+    on: bool,
+) -> Option<u128> {
+    thread_local! {
+        static WHOLE: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) };
+    }
+    if packet.len() > WHOLE_MOST {
+        return follow.next(packet, extra, on);
+    }
+    let chain = follow.chain.filter(|_| on)?;
+    Some(WHOLE.with_borrow_mut(|whole| {
+        whole.clear();
+        whole.extend_from_slice(&chain.to_le_bytes());
+        whole.extend_from_slice(&extra.to_le_bytes());
+        whole.extend_from_slice(packet);
+        twox_hash::XxHash3_128::oneshot(whole)
+    }))
+}
+
 const ENABLE_XMA: u32 = 5;
 const ENABLE_XMAS: u32 = 6;
 const DISABLE_XMA: u32 = 7;
@@ -733,7 +763,7 @@ fn pump(context: Context, slot: &Mutex<Option<Voice>>, split: bool) -> bool {
 
 /// Writes blocks while there is room and samples for them; the frame to decode
 /// next, if that is what is missing.
-fn fill(context: Context, voice: &mut Voice) -> Option<Box<Job>> {
+fn fill(context: Context, voice: &mut Voice) -> Option<Job> {
     if context.field(0, 22, 5) == 0 {
         return None;
     }
@@ -792,12 +822,13 @@ fn fill_block(pcm: &mut VecDeque<i16>, out: &mut [u8]) -> i16 {
 }
 
 /// What a voice that is short of samples does.
+#[allow(clippy::large_enum_variant)]
 enum Next {
     /// Its input has ended.
     Nothing,
     /// Writes a block of what it has: an input buffer was used up.
     Block,
-    Decode(Box<Job>),
+    Decode(Job),
 }
 
 /// A frame, or the tail after the last one, with all that decoding it takes: the
@@ -863,7 +894,7 @@ fn next_input(context: Context, voice: &mut Voice) -> Next {
     }
     let mut pcm = std::mem::take(&mut voice.frame);
     pcm.clear();
-    Next::Decode(Box::new(Job {
+    Next::Decode(Job {
         decoder: voice.decoder.take(),
         follow: std::mem::take(&mut voice.follow),
         pcm,
@@ -871,7 +902,7 @@ fn next_input(context: Context, voice: &mut Voice) -> Next {
         rate: context.field(1, 27, 2),
         frame,
         failed: None,
-    }))
+    })
 }
 
 impl Job {
@@ -912,7 +943,7 @@ impl Job {
         let meter = chain::Meter::start();
         // Wave 20B: the frame's samples from the cache when its chain was
         // decoded before; else the decoder catches up, then decodes it.
-        let key = follow.next(&frame.data, frame.bits as u64, on);
+        let key = next_key(follow, &frame.data, frame.bits as u64, on);
         let decoded = match key.and_then(|k| XMA_CACHE.get(k).map(|hit| (k, hit))) {
             Some((k, hit)) => {
                 pcm.extend_from_slice(&hit);
@@ -1915,6 +1946,51 @@ mod tests {
         (0..VOICES as u32).for_each(|i| send(DISABLE_XMA, &[i]));
         // SAFETY: created above.
         unsafe { ((*acp).vtable.release)(acp) };
+    }
+
+    /// What a frame takes from the heap, found in the cache.
+    #[test]
+    #[ignore = "a measurement"]
+    fn serial_xma_frame_allocs_bench() {
+        let rig = Rig::new(1);
+        let mut seed = 77;
+        let frames: Vec<_> = (0..2).map(|_| loud_frame(&mut seed)).collect();
+        let (mut best, mut n) = (f64::MAX, [0; 2]);
+        for _ in 0..200 {
+            rig.set_up(0, &frames);
+            let pass = lock(&PASS);
+            xma().enable(0);
+            drop(pass);
+            let t = Instant::now();
+            n = crate::modules::xmem::heap_count::counted(|| xma().pump());
+            best = best.min(t.elapsed().as_secs_f64() * 1e6);
+            xma().disable(0);
+        }
+        eprintln!(
+            "bench xma: a pass over a voice of 2 frames: {} blocks, {} bytes, {best:.1} us",
+            n[0], n[1]
+        );
+    }
+
+    /// The cache's keys are those of [`chain::Follow::next`], whatever a packet's
+    /// length, and take no memory.
+    #[test]
+    fn keys_are_the_followers_own() {
+        let bytes: Vec<u8> = (0..5000u32).map(|i| ((i * 7919) >> 3) as u8).collect();
+        let mut follow = chain::Follow::default();
+        assert_eq!(next_key(&follow, &bytes, 1, true), None, "no chain");
+        follow.restart(xma_seed(2, 48_000), true);
+        for n in (0..700).chain([1023, 1024, 1025, 1275, 4095, 4096, 5000]) {
+            let key = next_key(&follow, &bytes[..n], n as u64, true);
+            assert!(key.is_some());
+            assert_eq!(key, follow.next(&bytes[..n], n as u64, true), "{n} bytes");
+            follow.owe(&bytes[..n], n as u64, key.unwrap());
+        }
+        assert_eq!(next_key(&follow, &bytes, 1, false), None, "off");
+        let [n, _] = crate::modules::xmem::heap_count::counted(|| {
+            (0..100).for_each(|x| _ = next_key(&follow, &bytes[..WHOLE_MOST], x, true));
+        });
+        assert_eq!(n, 0);
     }
 
     #[test]

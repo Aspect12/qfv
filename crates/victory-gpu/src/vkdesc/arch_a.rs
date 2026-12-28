@@ -68,6 +68,7 @@ pub(super) mod img;
 
 mod classify;
 mod counters;
+mod lanes;
 mod page;
 mod report;
 mod stage;
@@ -77,6 +78,7 @@ pub(crate) use counters::*;
 // `vkdesc` has counters of its own by these names.
 use classify::*;
 use counters::COUNTS;
+use lanes::*;
 pub(in crate::vkdesc) use page::*;
 pub(crate) use report::*;
 use stage::*;

@@ -36,6 +36,8 @@ pub(crate) fn mirror(handle: u64) {
 pub(crate) fn sync_heaps() {
     let _trace = crate::frame_trace::Timer::new(crate::frame_trace::G::SyncHeapsNs);
     let _title = crate::title_timeline::span(crate::title_timeline::Title::SyncHeaps);
+    // The mip hooks' views, whatever the switch below says: they are calls'.
+    late_mirror::finish();
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     if !*ON.get_or_init(|| std::env::var_os("VICTORY_HEAP_SYNC").is_none_or(|v| v != "0")) {
         return;

@@ -55,9 +55,10 @@ pub(super) static WARMED: AtomicU64 = AtomicU64::new(0);
 /// Views made ahead and views left alone, for the 10 s line.
 pub(super) fn views_line() -> String {
     format!(
-        "views_warmed={} views_stood={}",
+        "views_warmed={} views_stood={} {}",
         WARMED.load(Relaxed),
-        VIEWS_STOOD.load(Relaxed)
+        VIEWS_STOOD.load(Relaxed),
+        crate::descriptor::late_mirror::line()
     )
 }
 

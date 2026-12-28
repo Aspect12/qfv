@@ -60,6 +60,12 @@ pub(crate) struct Shader {
     /// at shader creation instead of string-prefix scanning on every draw).
     pub(crate) is_bake: bool,
     pub(crate) container: Vec<u8>,
+    /// [`Shader::program_name`], once asked.
+    #[cfg(windows)]
+    name: OnceLock<Option<Box<str>>>,
+    /// It is a program of the structure builder ([`of_builder`]), once asked.
+    #[cfg(windows)]
+    spilled: OnceLock<bool>,
     /// Shared with the host pipelines made from it, which keep the one
     /// they were made with (a diagnostics build can translate again,
     /// `crate::reload`).
@@ -145,6 +151,10 @@ fn shader(stage: &'static str, bytes: &[u8]) -> Arc<Shader> {
                 is_bake,
                 container: bytes.to_vec(),
                 #[cfg(windows)]
+                name: OnceLock::new(),
+                #[cfg(windows)]
+                spilled: OnceLock::new(),
+                #[cfg(windows)]
                 translated: slot::Slot::new(),
                 #[cfg(windows)]
                 resolves_light: OnceLock::new(),
@@ -159,6 +169,13 @@ fn shader(stage: &'static str, bytes: &[u8]) -> Arc<Shader> {
             })
         })
         .clone()
+}
+
+/// Calls `f` with every shader seen (tests).
+#[cfg(all(test, windows))]
+pub(crate) fn each_shader(f: &mut dyn FnMut(&Arc<Shader>)) {
+    let shaders = SHADERS.lock().unwrap_or_else(|e| e.into_inner());
+    shaders.iter().flat_map(HashMap::values).for_each(f);
 }
 
 /// A translated shader and the console resources its code reads.
@@ -184,6 +201,13 @@ impl Shader {
     /// The program's name, if its container holds one (`CS_…`, `PS_…`,
     /// `VS_…`: the first such run of identifier bytes; diagnostics).
     pub(crate) fn program_name(&self) -> Option<String> {
+        self.name
+            .get_or_init(|| self.find_name())
+            .as_deref()
+            .map(str::to_owned)
+    }
+
+    fn find_name(&self) -> Option<Box<str>> {
         let c = &self.container;
         let ident = |b: u8| b.is_ascii_alphanumeric() || b == b'_';
         (0..c.len().saturating_sub(4)).find_map(|i| {
@@ -195,7 +219,7 @@ impl Shader {
                 .iter()
                 .position(|&b| !ident(b))
                 .map_or(c.len(), |n| i + n);
-            (end - i >= 8).then(|| String::from_utf8_lossy(&c[i..end]).into_owned())
+            (end - i >= 8).then(|| String::from_utf8_lossy(&c[i..end]).into())
         })
     }
 
@@ -413,12 +437,14 @@ fn of_builder(shaders: &[Arc<Shader>]) -> bool {
     if shader.stage != "compute" {
         return false;
     }
-    let Ok(c) = Container::parse(&shader.container) else {
-        return false;
-    };
-    c.part(FourCC::DXIL)
-        .and_then(|part| victory_shader::native_programs(part.data).ok())
-        .is_some_and(|programs| programs.iter().any(victory_shader::spill::is_spilled))
+    *shader.spilled.get_or_init(|| {
+        let Ok(c) = Container::parse(&shader.container) else {
+            return false;
+        };
+        c.part(FourCC::DXIL)
+            .and_then(|part| victory_shader::native_programs(part.data).ok())
+            .is_some_and(|programs| programs.iter().any(victory_shader::spill::is_spilled))
+    })
 }
 
 /// Whether the title's pipeline `this` is one of the structure builder's.
@@ -472,9 +498,10 @@ struct Pipeline {
     /// first asking.
     #[cfg(windows)]
     yz_fix: OnceLock<bool>,
-    /// What a draw asks of it, for every recording ([`draw_facts`]).
+    /// What a draw asks of it, for every recording ([`draw_facts`]). (Apart:
+    /// two lines that most pipelines, never drawn, do without.)
     #[cfg(windows)]
-    draw_facts: OnceLock<Option<crate::vklist::KeptFacts>>,
+    draw_facts: OnceLock<Option<Box<crate::vklist::KeptFacts>>>,
     /// Its translated stages and compile-pool tickets (`vkpipe`).
     vk: Option<crate::vkpipe::VkPso>,
 }
@@ -511,7 +538,10 @@ pub(crate) fn draw_facts<'a>(
     if this.is_null() {
         return None;
     }
-    pipeline(this).draw_facts.get_or_init(make).as_ref()
+    pipeline(this)
+        .draw_facts
+        .get_or_init(|| make().map(Box::new))
+        .as_deref()
 }
 
 /// Tests: the translation of a shader the title would pass as `bytes` of

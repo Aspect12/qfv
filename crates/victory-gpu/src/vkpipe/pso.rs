@@ -2,6 +2,8 @@
 
 use super::*;
 
+pub(crate) mod diet;
+
 // --- the PSO -----------------------------------------------------------------------------------
 
 /// One stage, translated for its place in the push block.
@@ -14,6 +16,13 @@ pub(crate) struct Prepared {
     /// The translation cache's key of the program: the stage's entry in a
     /// `GraphicsKey`.
     pub(crate) hash: [u8; 32],
+}
+
+/// (A program's key names its words.)
+impl PartialEq for Prepared {
+    fn eq(&self, o: &Prepared) -> bool {
+        self.stage == o.stage && self.hash == o.hash && self.root == o.root
+    }
 }
 
 /// What a vk PSO is.
@@ -30,29 +39,27 @@ pub(crate) enum Kind {
 /// A graphics PSO's programs and state.
 pub(crate) struct GraphicsPso {
     /// The stream's state; `None` for a plain description, which carries none.
-    pub(super) state: Option<PsoState>,
+    pub(super) state: Option<Arc<PsoState>>,
     /// The vertex (or mesh) stage, then pixel, then geometry.
-    pub(super) stages: Vec<Prepared>,
-    /// Their translations, for the rectangle geometry stage.
-    #[allow(dead_code)]
-    pub(super) translated: Vec<Arc<Translated>>,
+    pub(super) stages: Box<[Arc<Prepared>]>,
     /// The vertex shader's location of each input element.
-    pub(super) locations: Vec<u32>,
+    pub(super) locations: Box<[u32]>,
     /// The rectangle list's geometry stage, made on the first draw that needs it.
-    pub(super) rect_gs: OnceLock<Result<Prepared, Why>>,
-    /// The ticket of each distinct set of bound formats.
-    pub(super) tickets: Mutex<HashMap<Bound, Ticket>>,
+    pub(super) rect_gs: OnceLock<rect::Stage>,
+    /// The ticket of each distinct set of bound formats (few: a PSO is nearly
+    /// always drawn into one, and most are never drawn).
+    pub(super) tickets: Mutex<Vec<(Bound, Ticket)>>,
     /// H23: the last pair of `tickets` handed out, read with no lock.
     pub(super) recent: RecentTicket,
     /// The form of each set that leaves pixels of a quad out ([`faded`]).
-    pub(super) faded: Mutex<HashMap<Bound, Asked>>,
+    pub(super) faded: Mutex<Vec<(Bound, Asked)>>,
     /// Whether a stage before the pixels writes memory, once asked
     /// ([`VkPso::writes_before_pixels`]).
     pub(super) writes: OnceLock<Arc<OnceLock<bool>>>,
     /// Requests made of the compile pool (tickets are cached, not asked twice).
     pub(super) asks: AtomicU64,
     /// The title's shaders, for `victory warm --vk`'s records.
-    pub(super) shaders: Vec<Arc<Shader>>,
+    pub(super) shaders: Box<[Arc<Shader>]>,
 }
 
 /// A title pipeline's vk side.
@@ -113,7 +120,7 @@ impl VkPso {
     }
 
     /// The translated stages of a graphics PSO.
-    pub(crate) fn stages(&self) -> &[Prepared] {
+    pub(crate) fn stages(&self) -> &[Arc<Prepared>] {
         match &self.kind {
             Kind::Graphics(g) => &g.stages,
             _ => &[],
@@ -123,7 +130,7 @@ impl VkPso {
     /// The state of a graphics PSO.
     pub(crate) fn state(&self) -> Option<&PsoState> {
         match &self.kind {
-            Kind::Graphics(g) => g.state.as_ref(),
+            Kind::Graphics(g) => g.state.as_deref(),
             _ => None,
         }
     }

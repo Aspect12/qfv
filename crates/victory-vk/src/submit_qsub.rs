@@ -385,7 +385,8 @@ impl<T> QsubQueue<T> {
 
     /// The worker's next job (FIFO) and, behind it (H29), the queued jobs
     /// `join` accepts (each against the one before it in the run), up to `max`
-    /// in all, with their sequence numbers; and whether an earlier one failed.
+    /// in all, with their sequence numbers (in `seqs`, whose memory the worker
+    /// keeps); and whether an earlier one failed.
     /// One that `join` refuses is passed over if every later one taken may go
     /// ahead of it (`pass(later, it)`), else the run ends there. Never waits for
     /// a job beyond the first. `None` once stopped and empty.
@@ -394,11 +395,17 @@ impl<T> QsubQueue<T> {
         max: usize,
         join: &impl Fn(&T, &T) -> bool,
         pass: &impl Fn(&T, &T) -> bool,
-    ) -> Option<(Vec<u64>, Vec<T>, bool)> {
+        seqs: &mut Vec<u64>,
+    ) -> Option<(Vec<T>, bool)> {
+        seqs.clear();
         let mut g = lock(&self.st);
         loop {
             if let Some((seq, first)) = g.items.pop_front() {
-                let (mut seqs, mut run) = (vec![seq], vec![first]);
+                // The run goes to the submitter whole: room at once for all
+                // that it can take.
+                let mut run = Vec::with_capacity(max.min(1 + g.items.len()));
+                run.push(first);
+                seqs.push(seq);
                 // Jobs of the FIFO's front left where they are.
                 let mut left = 0;
                 while !g.failed && run.len() < max {
@@ -420,7 +427,7 @@ impl<T> QsubQueue<T> {
                     run.push(next);
                     QSUB_PASSED.fetch_add(u64::from(left > 0), Ordering::Relaxed);
                 }
-                return Some((seqs, run, g.failed));
+                return Some((run, g.failed));
             }
             if g.stop {
                 return None;
@@ -514,7 +521,8 @@ pub(crate) fn run_regrouped<T>(
     }
     let _dead = Dead(q);
     let max = max.max(1);
-    while let Some((seqs, jobs, failed)) = q.pop_run(max, &join, &pass) {
+    let mut seqs = Vec::with_capacity(max.min(COALESCE_MAX));
+    while let Some((jobs, failed)) = q.pop_run(max, &join, &pass, &mut seqs) {
         let n = jobs.len() as u64;
         if failed {
             drop(jobs);
@@ -681,7 +689,11 @@ mod tests {
         for lane in [0, 1, 0, 1] {
             q.push(lane);
         }
-        let take = || q.pop_run(16, &|a, b| a == b, &|_, _| true).unwrap();
+        let take = || {
+            let mut seqs = Vec::new();
+            let (run, failed) = (q.pop_run(16, &|a, b| a == b, &|_, _| true, &mut seqs)).unwrap();
+            (seqs, run, failed)
+        };
         let (first, _, _) = take();
         assert_eq!(first, [1, 3]);
         q.finish(&first, None);

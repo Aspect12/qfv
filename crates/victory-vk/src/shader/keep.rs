@@ -22,12 +22,21 @@
 //! with no origin (tests, a failed cache write) are held as before. All the
 //! handles of one cache key share one holder.
 //!
+//! **Who reads** (`VICTORY_VK_PIPE_ASYNC_READ`, [`async_read`]). A first
+//! bind long after the pipeline's creation finds its words let go. Run 3031:
+//! the recording thread read them itself, and Windows Defender's scan of each
+//! file as it was opened took 8.9 ms on average, vertex and pixel one after
+//! the other. The compile pool's readers do it now
+//! (`super::pipeline`'s `words`), and a recording asks with [`Kept::ready`],
+//! which neither reads nor waits for a read.
+//!
 //! A read that fails (the entry was deleted while the game ran) is an error
 //! to the caller: the pipeline is not made, said once per key.
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
-use std::sync::{Arc, LazyLock, Mutex, OnceLock, Weak};
+use std::sync::{Arc, LazyLock, Mutex, OnceLock, TryLockError, Weak};
+use std::time::Duration;
 
 use super::cache::{Cache, Key};
 use super::layout::Spirv;
@@ -42,6 +51,15 @@ pub const COOL_FRAMES: u64 = 600;
 pub fn on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| std::env::var("VICTORY_VK_SPIRV_DROP").map_or(true, |v| v.trim() != "0"))
+}
+
+/// `VICTORY_VK_PIPE_ASYNC_READ` (on unless `0`; read once): the words a
+/// recording's pipeline lacks are read by the compile pool's readers.
+pub fn async_read() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        std::env::var("VICTORY_VK_PIPE_ASYNC_READ").map_or(true, |v| v.trim() != "0")
+    })
 }
 
 /// Where a stage's words can be read again.
@@ -79,10 +97,22 @@ struct Reg {
 static REG: LazyLock<Mutex<Reg>> = LazyLock::new(|| Mutex::new(Reg::default()));
 static FRAME: AtomicU64 = AtomicU64::new(0);
 /// Reads from the cache, their words, and reads that failed.
+/// Stages held for good, as their words have no origin, and their words (0
+/// but for failed cache writes and replaced stages).
+static FOR_GOOD: [AtomicU64; 2] = [AtomicU64::new(0), AtomicU64::new(0)];
 static RELOADS: [AtomicU64; 3] = [AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0)];
 
 fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// `None` while another thread has it.
+fn try_lock<T>(m: &Mutex<T>) -> Option<std::sync::MutexGuard<'_, T>> {
+    match m.try_lock() {
+        Ok(g) => Some(g),
+        Err(TryLockError::Poisoned(e)) => Some(e.into_inner()),
+        Err(TryLockError::WouldBlock) => None,
+    }
 }
 
 /// Says `spirv`'s words are the entry `key` of `cache` (the caller knows the
@@ -121,6 +151,10 @@ impl Kept {
             inner.last.store(now, Relaxed);
             return Kept(inner);
         }
+        if origin.is_none() {
+            FOR_GOOD[0].fetch_add(1, Relaxed);
+            FOR_GOOD[1].fetch_add(spirv.words.len() as u64, Relaxed);
+        }
         let inner = Arc::new(Inner {
             hot: Mutex::new(Hot {
                 weak: Arc::downgrade(&spirv),
@@ -138,6 +172,13 @@ impl Kept {
 
     /// The words: held ones, else read from the cache again.
     pub fn get(&self) -> Result<Arc<Spirv>> {
+        self.get_within(&[])
+    }
+
+    /// [`Self::get`], and where the entry does not open, again after each of
+    /// `pauses` (a scanner or a rename can hold a file for a moment). Never
+    /// with pauses on a thread that may not sleep.
+    pub(super) fn get_within(&self, pauses: &[Duration]) -> Result<Arc<Spirv>> {
         let inner = &self.0;
         inner.last.store(FRAME.load(Relaxed), Relaxed);
         let mut hot = lock(&inner.hot);
@@ -151,7 +192,13 @@ impl Kept {
         let Some(origin) = &inner.origin else {
             return Err(Error::Unsupported("a kept SPIR-V stage with no words"));
         };
-        let Some(read) = origin.cache.get(&origin.key) else {
+        let again = || {
+            pauses.iter().find_map(|&d| {
+                std::thread::sleep(d);
+                origin.cache.get(&origin.key)
+            })
+        };
+        let Some(read) = origin.cache.get(&origin.key).or_else(again) else {
             RELOADS[2].fetch_add(1, Relaxed);
             if !inner.failed.swap(true, Relaxed) {
                 tracing::error!(
@@ -166,14 +213,35 @@ impl Kept {
         RELOADS[0].fetch_add(1, Relaxed);
         RELOADS[1].fetch_add(read.words.len() as u64, Relaxed);
         let s = Arc::new(read);
-        hot.weak = Arc::downgrade(&s);
-        hot.strong = Some(s.clone());
-        drop(hot);
+        // Before anyone else can have them: a [`Kept`] made of words with no
+        // origin holds them for good.
         lock(&REG).origins.insert(
             Arc::as_ptr(&s) as usize,
             (Arc::downgrade(&s), origin.clone()),
         );
+        hot.weak = Arc::downgrade(&s);
+        hot.strong = Some(s.clone());
         Ok(s)
+    }
+
+    /// The words if they are held now, as [`Self::get`] gives them; never
+    /// reads, and never waits for a thread that does.
+    pub fn ready(&self) -> Option<Arc<Spirv>> {
+        let mut hot = try_lock(&self.0.hot)?;
+        let s = hot.strong.clone().or_else(|| hot.weak.upgrade())?;
+        self.0.last.store(FRAME.load(Relaxed), Relaxed);
+        hot.strong = Some(s.clone());
+        Some(s)
+    }
+
+    /// Tests: lets the words go now, as [`cool`] does when they are cold.
+    /// Whether they can be read again (else they stay).
+    #[doc(hidden)]
+    pub fn let_go(&self) -> bool {
+        if self.0.origin.is_some() {
+            lock(&self.0.hot).strong = None;
+        }
+        self.0.origin.is_some()
     }
 
     /// The words if they are held now (no read).
@@ -219,7 +287,11 @@ pub fn cool(frame: u64) -> Cooled {
     let mut freed = Vec::new();
     for inner in &holders {
         out.stages += 1;
-        let mut hot = lock(&inner.hot);
+        // Being read (a file's open can take milliseconds, and this is the
+        // frame's thread): in use, so not cold.
+        let Some(mut hot) = try_lock(&inner.hot) else {
+            continue;
+        };
         let Some(s) = &hot.strong else { continue };
         let words = s.words.len() as u64;
         if frame.saturating_sub(inner.last.load(Relaxed)) >= COOL_FRAMES {
@@ -243,11 +315,16 @@ pub fn cool(frame: u64) -> Cooled {
             stages = out.stages,
             held = out.held,
             held_mb = (out.held_words * 4) >> 20,
+            for_good_total = FOR_GOOD[0].load(Relaxed),
+            for_good_total_mb = (FOR_GOOD[1].load(Relaxed) * 4) >> 20,
             dropped_total = dropped,
             dropped_total_mb = (dropped_words * 4) >> 20,
             reloads = RELOADS[0].load(Relaxed),
             reloaded_mb = (RELOADS[1].load(Relaxed) * 4) >> 20,
             reload_failed = RELOADS[2].load(Relaxed),
+            recorder_fs_reads = super::cache::recorder_fs_reads(),
+            word_waits = super::pipeline::WORD_WAITS[0].load(Relaxed),
+            word_waits_ms = super::pipeline::WORD_WAITS[1].load(Relaxed) / 1_000_000,
             "vk kept SPIR-V (VICTORY_VK_SPIRV_DROP=0 keeps it all): words held only while in use, read from the translation cache again when needed"
         );
     }
@@ -335,6 +412,65 @@ mod tests {
         cool(base + 21 * COOL_FRAMES);
         let _ = std::fs::remove_dir_all(&dir2);
         assert!(kept2.get().is_err());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // Two threads that make pipelines of one stage at once: whoever has words
+    // whose origin was said first can let them go; the same words held before
+    // it was said stay for good (so `convert` says it first).
+    #[test]
+    fn vk_cpu_words_held_before_their_origin_is_said_never_go() {
+        if !on() {
+            return;
+        }
+        let (cache, key, dir) = cache_with(21, "order");
+        let early = Arc::new(stage(21));
+        let pinned = Kept::new(early.clone());
+        assert!(pinned.0.origin.is_none());
+        set_origin(&early, &cache, key);
+        let fine = Kept::new(early);
+        assert!(fine.0.origin.is_some());
+        assert!(!Arc::ptr_eq(&pinned.0, &fine.0));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // Thousands of cold stages read again by many threads at once, each making
+    // a new holder of what it read (as a pipeline made again does): every
+    // holder is the stage's one, so all the words go again.
+    #[test]
+    fn vk_cpu_words_read_again_by_many_threads_at_once_go_again() {
+        if !on() {
+            return;
+        }
+        let dir = std::env::temp_dir().join(format!("victory-vk-keep-many-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let cache = Arc::new(Cache::open(&dir).unwrap());
+        let kept: Vec<Kept> = (0..64u32)
+            .map(|n| {
+                let mut k = [0xa5u8; 32];
+                k[..4].copy_from_slice(&n.to_le_bytes());
+                cache.put(&Key(k), &stage(n)).unwrap();
+                let s = Arc::new(stage(n));
+                set_origin(&s, &cache, Key(k));
+                Kept::new(s)
+            })
+            .collect();
+        for _ in 0..20 {
+            for k in &kept {
+                lock(&k.0.hot).strong = None;
+            }
+            std::thread::scope(|s| {
+                for _ in 0..8 {
+                    s.spawn(|| {
+                        for (n, k) in kept.iter().enumerate() {
+                            let words = k.get().unwrap();
+                            assert_eq!(words.words, stage(n as u32).words);
+                            assert!(Arc::ptr_eq(&Kept::new(words).0, &k.0), "held apart");
+                        }
+                    });
+                }
+            });
+        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -104,7 +104,13 @@ use crate::submit_pump::{self as pump_mem, MemMode};
 use crate::submit_scratch::{Scratch, ScratchPools};
 use crate::sync::Prelude;
 
+#[cfg(test)]
+pub(crate) mod alloc_count;
 pub mod fold;
+mod spare;
+
+pub(crate) use spare::reuse_vec;
+use spare::{InfoPool, Pend, QsubInfo, ReleaseSpare, RetireFn, Retired};
 
 /// Which queue (index into [`GpuEpoch`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -165,8 +171,6 @@ impl Timeline {
     }
 }
 
-type RetireFn = Box<dyn FnOnce() + Send>;
-
 /// Deferred destruction, run once every queue passes an epoch.
 ///
 /// Task 3 (12-02): a mutex-guarded list. The watcher thread (with
@@ -175,8 +179,15 @@ type RetireFn = Box<dyn FnOnce() + Send>;
 /// outside the lock, and may call [`Retire::after`] again.
 #[derive(Default)]
 pub struct Retire {
-    pending: std::sync::Mutex<Vec<(GpuEpoch, RetireFn)>>,
+    pending: std::sync::Mutex<RetireList>,
     done: std::sync::Mutex<GpuEpoch>,
+}
+
+#[derive(Default)]
+struct RetireList {
+    waiting: Vec<(GpuEpoch, Retired)>,
+    /// The memory of [`Retire::reached`]'s last ready ones.
+    ready: Vec<Retired>,
 }
 
 impl Retire {
@@ -186,10 +197,11 @@ impl Retire {
 
     /// Runs `f` (on the watcher thread) once `after` has passed on every queue.
     pub fn after(&self, after: GpuEpoch, f: RetireFn) {
-        self.pending
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .push((after, f));
+        self.push(after, Retired::Run(f));
+    }
+
+    fn push(&self, after: GpuEpoch, r: Retired) {
+        lock(&self.pending).waiting.push((after, r));
     }
 
     /// The epoch every queue has reached.
@@ -205,18 +217,21 @@ impl Retire {
             *d = d.max(&reached);
             *d
         };
-        let ready: Vec<RetireFn> = {
-            let mut p = self.pending.lock().unwrap_or_else(|e| e.into_inner());
-            let (ready, wait): (Vec<_>, Vec<_>) = std::mem::take(&mut *p)
-                .into_iter()
-                .partition(|(e, _)| e.passed(&done));
-            *p = wait;
-            ready.into_iter().map(|(_, f)| f).collect()
+        // Both lists keep their memory: this ran some 330 times a frame, and
+        // built three new vectors each time, mostly with nothing ready.
+        let mut ready = {
+            let RetireList { waiting, ready } = &mut *lock(&self.pending);
+            if !waiting.iter().any(|(e, _)| e.passed(&done)) {
+                return 0;
+            }
+            let mut ready = std::mem::take(ready);
+            let passed = waiting.extract_if(.., |(e, _)| e.passed(&done));
+            ready.extend(passed.map(|(_, r)| r));
+            ready
         };
         let n = ready.len();
-        for f in ready {
-            f();
-        }
+        ready.drain(..).for_each(Retired::run);
+        lock(&self.pending).ready = ready;
         n
     }
 
@@ -225,21 +240,20 @@ impl Retire {
     pub fn run_all(&self) -> usize {
         let mut n = 0;
         loop {
-            let ready =
-                std::mem::take(&mut *self.pending.lock().unwrap_or_else(|e| e.into_inner()));
+            let ready = std::mem::take(&mut lock(&self.pending).waiting);
             if ready.is_empty() {
                 return n;
             }
             n += ready.len();
-            for (_, f) in ready {
-                f();
+            for (_, r) in ready {
+                r.run();
             }
         }
     }
 
     /// Closures not yet run.
     pub fn pending(&self) -> usize {
-        self.pending.lock().unwrap_or_else(|e| e.into_inner()).len()
+        lock(&self.pending).waiting.len()
     }
 }
 
@@ -1525,7 +1539,7 @@ struct ExecInner {
     /// handed again before that value completes (`Shared::release`). Per
     /// segment, not per list: run 1910 waited ~2x a frame for an earlier
     /// segment of the *same* execution (another command buffer).
-    pend: Box<[[AtomicU64; 3]]>,
+    pend: Pend,
     /// Per queue: the value reserved for its last segment by its latest
     /// execution there (`Submitter::execute`): a later execution on the same
     /// queue is held until it completes ([`Cond::Done`]).
@@ -1639,6 +1653,10 @@ struct State {
     hold_from: Option<std::time::Instant>,
     /// Batches handed out whose pages are not stamped yet ([`stamps_after_on`]).
     owed: Vec<OwedStamps>,
+    /// Memory for the next release, and for the next stamps.
+    spare: ReleaseSpare,
+    spare_lists: Vec<Vec<Executable>>,
+    spare_refs: Vec<&'static Recorded>,
 }
 
 /// `VICTORY_VK_STAMP_AFTER_SUBMIT` (on; `=0`: each batch's right behind it):
@@ -1676,6 +1694,9 @@ thread_local! {
     static PAID: std::cell::RefCell<Vec<(usize, u64, [u64; 2], usize)>> =
         const { std::cell::RefCell::new(Vec::new()) };
 }
+
+/// The most of [`State::spare_lists`]: the batches of a pump.
+const SPARE_LISTS: usize = 16;
 
 /// A batch whose pages are to be stamped.
 struct OwedStamps {
@@ -1985,14 +2006,6 @@ fn sem(s: vk::Semaphore, v: u64) -> vk::SemaphoreSubmitInfo<'static> {
         .stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS)
 }
 
-/// H24 (`submit_qsub`): one submit info of a queued `vkQueueSubmit2`, owning
-/// its arrays (the `vk::SubmitInfo2` is built on the `vk-qsub` thread).
-struct QsubInfo {
-    waits: Vec<vk::SemaphoreSubmitInfo<'static>>,
-    cbs: Vec<vk::CommandBufferSubmitInfo<'static>>,
-    signals: Vec<vk::SemaphoreSubmitInfo<'static>>,
-}
-
 /// H24: what the `vk-qsub` thread does, in push order.
 #[allow(clippy::large_enum_variant)]
 enum QsubJob {
@@ -2092,16 +2105,6 @@ impl QsubJob {
     }
 }
 
-impl QsubInfo {
-    /// The info over this one's arrays.
-    fn info(&self) -> vk::SubmitInfo2<'_> {
-        vk::SubmitInfo2::default()
-            .wait_semaphore_infos(&self.waits)
-            .command_buffer_infos(&self.cbs)
-            .signal_semaphore_infos(&self.signals)
-    }
-}
-
 /// H24, tests: `1` forces the `vk-qsub` thread off for submitters made
 /// after, `2` on; `0` follows `VICTORY_VK_QSUB_ASYNC`.
 #[cfg(test)]
@@ -2137,6 +2140,8 @@ struct Shared {
     st: crate::lockrank::Ranked<State>,
     cv: Condvar,
     retire: Retire,
+    /// The submissions' arrays, from whoever pumps to the `vk-qsub` thread and back.
+    infos: InfoPool,
     mem: Option<MemRelease>,
     prelude: Arc<Prelude>,
     arenas: Arc<CmdArenaPool>,
@@ -2275,18 +2280,23 @@ impl Shared {
                 self.title_signal(&infos[i])
             })
         });
-        let vk_infos: Vec<vk::SubmitInfo2<'_>> = match &stamped {
-            Some(lists) => infos
-                .iter()
-                .zip(lists)
-                .map(|(i, cbs)| {
-                    vk::SubmitInfo2::default()
-                        .wait_semaphore_infos(&i.waits)
-                        .command_buffer_infos(cbs)
-                        .signal_semaphore_infos(&i.signals)
-                })
-                .collect(),
-            None => infos.iter().map(QsubInfo::info).collect(),
+        let info_at = |i: usize| match &stamped {
+            Some(lists) => infos[i].info_with(&lists[i]),
+            None => infos[i].info(),
+        };
+        let mut few = [vk::SubmitInfo2::default(); 32];
+        let many: Vec<vk::SubmitInfo2<'_>>;
+        let vk_infos = match few.get_mut(..infos.len()) {
+            Some(few) => {
+                for (i, to) in few.iter_mut().enumerate() {
+                    *to = info_at(i);
+                }
+                &*few
+            }
+            None => {
+                many = (0..infos.len()).map(info_at).collect();
+                &many[..]
+            }
         };
         let t_call = std::time::Instant::now();
         // SAFETY: the lane's queue is used under its lock (and, inline, the
@@ -2297,7 +2307,7 @@ impl Shared {
         let r = unsafe {
             self.dev
                 .device
-                .queue_submit2(lane.queue, &vk_infos, vk::Fence::null())
+                .queue_submit2(lane.queue, vk_infos, vk::Fence::null())
         };
         let call_ns = t_call.elapsed().as_nanos() as u64;
         // H28: the card timeline's submit stamps (window only).
@@ -2354,8 +2364,38 @@ impl Shared {
                 }
                 Ok(())
             }
-            None => self.submit_infos(&lane, &infos, what, title),
+            None => self.submit_and_give(&lane, infos, what, title),
         }
+    }
+
+    /// [`submit_infos`](Self::submit_infos), and their arrays back.
+    fn submit_and_give(
+        &self,
+        lane: &Lane,
+        infos: Vec<QsubInfo>,
+        what: &'static str,
+        title: bool,
+    ) -> Result<()> {
+        let r = self.submit_infos(lane, &infos, what, title);
+        self.infos.give(infos);
+        r
+    }
+
+    /// A submission of `cb` that signals `value` of a timeline, behind `prev` of
+    /// it (0: nothing).
+    fn one_info(
+        &self,
+        (timeline, prev): (vk::Semaphore, u64),
+        cb: vk::CommandBuffer,
+        value: u64,
+    ) -> Vec<QsubInfo> {
+        let mut infos = self.infos.take(1);
+        if prev > 0 {
+            infos[0].waits.push(sem(timeline, prev));
+        }
+        infos[0].push_cb(cb);
+        infos[0].signals.push(sem(timeline, value));
+        infos
     }
 
     /// H35a: whether a submission on `lane` uses the transfer queue (the
@@ -2396,21 +2436,24 @@ impl Shared {
         let mut lane = None;
         let mut what = "vkQueueSubmit2 (coalesced)";
         let mut title = false;
-        let mut infos = Vec::new();
+        let mut infos: Vec<QsubInfo> = Vec::new();
         for job in jobs {
             match job {
                 QsubJob::Submit {
                     lane: l,
-                    infos: i,
+                    infos: mut i,
                     what: w,
                     title: t,
                 } => {
                     if lane.is_none() {
                         lane = Some(l);
                         what = w;
+                        infos = i;
+                    } else {
+                        infos.append(&mut i);
+                        self.infos.give(i);
                     }
                     title |= t;
-                    infos.extend(i);
                 }
                 // `joins` never puts a flip in a run of several.
                 QsubJob::Flip(t) => {
@@ -2426,7 +2469,7 @@ impl Shared {
         }
         match lane {
             Some(lane) => self
-                .submit_infos(&lane, &infos, what, title)
+                .submit_and_give(&lane, infos, what, title)
                 .map_err(|e| e.to_string()),
             None => Ok(()),
         }
@@ -2441,7 +2484,7 @@ impl Shared {
                 what,
                 title,
             } => self
-                .submit_infos(&lane, &infos, what, title)
+                .submit_and_give(&lane, infos, what, title)
                 .map_err(|e| e.to_string()),
             QsubJob::Flip(mut t) => {
                 crate::submit_qsub::QSUB_DIAG[crate::submit_qsub::D_FLIPS]
@@ -2633,6 +2676,7 @@ impl Shared {
             None => self.done[crate::submit_core::TRANSFER].load(Ordering::Acquire),
         };
         crate::list::card_gap::waits::bind_landed(done);
+        crate::mem::sparse::land::landed(done);
         done
     }
 
@@ -2713,12 +2757,8 @@ impl Shared {
         end(d, cb)?;
         cg::note_signal(cb, cg::waits::Lane::Bind, v);
         *bind_tx += 1;
-        let info = QsubInfo {
-            waits: vec![sem(tl.semaphore, v)],
-            cbs: vec![vk::CommandBufferSubmitInfo::default().command_buffer(cb)],
-            signals: vec![sem(tl.semaphore, *bind_tx)],
-        };
-        self.submit_or_queue(lane, vec![info], "vkQueueSubmit2 (bind probe)", false)?;
+        let infos = self.one_info((tl.semaphore, v), cb, *bind_tx);
+        self.submit_or_queue(lane, infos, "vkQueueSubmit2 (bind probe)", false)?;
         probes.push((*bind_tx, sc));
         Ok(())
     }
@@ -3145,7 +3185,7 @@ impl Shared {
         transfer: Option<(&mut Core, &mut [u64; 3])>,
         ring_prev: u64,
         zero: &[(vk::Buffer, u64)],
-        copies: Option<&crate::mem::release::RingCopies>,
+        copies: &[crate::mem::release::RingCopies],
     ) -> Result<(Scratch, u64)> {
         use crate::submit_core::TRANSFER;
         let ring_lane = self.ring_lane();
@@ -3183,9 +3223,9 @@ impl Shared {
             );
             RING_TX_DIAG[1].fetch_add(zero.len() as u64, Ordering::Relaxed);
         }
-        if let Some(c) = copies.filter(|c| !c.regions.is_empty()) {
+        for c in copies.iter().filter(|c| !c.regions.is_empty()) {
             // SAFETY: recording; both buffers live and shared with the copy
-            // lane's family (`RingVram::new`).
+            // lane's family (`RingVram::new`, `sparse::fill_lane`).
             unsafe { d.cmd_copy_buffer(cb, c.src, c.dst, &c.regions) };
             RING_TX_DIAG[0].fetch_add(1, Ordering::Relaxed);
             RING_TX_DIAG[3].fetch_add(c.regions.len() as u64, Ordering::Relaxed);
@@ -3205,27 +3245,14 @@ impl Shared {
         // H33: the ring lane, behind the previous ring DMA only.
         if let (Some(lane), Some(rt)) = (ring_lane, self.ring_tl.as_ref()) {
             let value = ring_prev + 1;
-            let waits: Vec<vk::SemaphoreSubmitInfo<'static>> = (ring_prev > 0)
-                .then(|| sem(rt.semaphore, ring_prev))
-                .into_iter()
-                .collect();
-            let info = QsubInfo {
-                waits,
-                cbs: vec![vk::CommandBufferSubmitInfo::default().command_buffer(cb)],
-                signals: vec![sem(rt.semaphore, value)],
-            };
+            let infos = self.one_info((rt.semaphore, ring_prev), cb, value);
             // The ring queue, under its lock (and the submitter's, or in FIFO
             // order on `vk-qsub`); the wait is on the ring value handed just
             // before this one, so it is in Vulkan's hands (or ahead in the
             // FIFO). The command buffer stays alive until the batch that
             // waits on `value` passes (the caller retires its pool there).
             let t_sub = std::time::Instant::now();
-            self.submit_or_queue(
-                lane,
-                vec![info],
-                "vkQueueSubmit2 (ring dma, ring lane)",
-                false,
-            )?;
+            self.submit_or_queue(lane, infos, "vkQueueSubmit2 (ring dma, ring lane)", false)?;
             HOOK_SPLIT_NS[HS_DMA].fetch_add(t_sub.elapsed().as_nanos() as u64, Ordering::Relaxed);
             RING_TX_DIAG[4].fetch_add(1, Ordering::Relaxed);
             return Ok((sc, value));
@@ -3245,21 +3272,13 @@ impl Shared {
             t.prev,
             sent[TRANSFER]
         );
-        let waits: Vec<vk::SemaphoreSubmitInfo<'static>> = (t.prev > 0)
-            .then(|| sem(self.tl[TRANSFER].semaphore, t.prev))
-            .into_iter()
-            .collect();
-        let info = QsubInfo {
-            waits,
-            cbs: vec![vk::CommandBufferSubmitInfo::default().command_buffer(cb)],
-            signals: vec![sem(self.tl[TRANSFER].semaphore, t.value)],
-        };
+        let infos = self.one_info((self.tl[TRANSFER].semaphore, t.prev), cb, t.value);
         // The copy lane, under its lock (and the submitter's, or in FIFO
         // order on `vk-qsub`, H24); the command buffer is ended and alive
         // until `t.value` passes (the caller retires its pool there); the
         // wait is on a value given before it (L2).
         let t_sub = std::time::Instant::now();
-        self.submit_or_queue(lane, vec![info], "vkQueueSubmit2 (ring dma)", false)?;
+        self.submit_or_queue(lane, infos, "vkQueueSubmit2 (ring dma)", false)?;
         HOOK_SPLIT_NS[HS_DMA].fetch_add(t_sub.elapsed().as_nanos() as u64, Ordering::Relaxed);
         sent[TRANSFER] = t.value;
         Ok((sc, t.value))
@@ -3315,9 +3334,8 @@ impl Shared {
     }
 
     fn retire_scratch(&self, s: Scratch, after: GpuEpoch) {
-        let free = self.scratch.clone();
         self.retire
-            .after(after, Box::new(move || free.give_back(s)));
+            .push(after, Retired::Pool(self.scratch.clone(), s));
     }
 
     fn now_ms(&self) -> u64 {
@@ -3352,13 +3370,11 @@ impl Shared {
             return Some(Deny::Off);
         }
         let mut present_held = false;
-        let mut sig_words: Vec<usize> = Vec::new();
         let mut waited_signal = false;
         for it in st.core.held_items() {
             match it.work {
                 Work::Present { .. } => present_held = true,
                 Work::Signal { slot, value } => {
-                    sig_words.push(slot.cpu as usize);
                     waited_signal |= st.waiters.iter().any(|w| {
                         w.slot.id == slot.id
                             && w.slot.generation == slot.generation
@@ -3368,8 +3384,19 @@ impl Shared {
                 _ => {}
             }
         }
-        if !waited_signal && !sig_words.is_empty() {
-            waited_signal = crate::submit_hold::title_sleeps_on(&sig_words);
+        if !waited_signal {
+            thread_local! {
+                static WORDS: std::cell::RefCell<Vec<usize>> =
+                    const { std::cell::RefCell::new(Vec::new()) };
+            }
+            waited_signal = WORDS.with_borrow_mut(|words| {
+                words.clear();
+                words.extend(st.core.held_items().filter_map(|it| match it.work {
+                    Work::Signal { slot, .. } => Some(slot.cpu as usize),
+                    _ => None,
+                }));
+                !words.is_empty() && crate::submit_hold::title_sleeps_on(words)
+            });
         }
         let done: [u64; 3] = std::array::from_fn(|q| self.done[q].load(Ordering::Acquire));
         let look = Look {
@@ -3604,16 +3631,20 @@ impl Shared {
             // (A list whose segments wait for another queue is in several.)
             let later =
                 |l: &Executable| last && stamped_later(o.q, after.iter().map(|a| (a.q, has(l, a))));
-            let lists: Vec<&Recorded> = (o.lists.iter())
-                .filter(|l| !later(l))
-                .map(Executable::rec)
-                .collect();
+            let mut lists: Vec<&Recorded> = std::mem::take(&mut st.spare_refs);
+            lists.extend((o.lists.iter()).filter(|l| !later(l)).map(Executable::rec));
             #[cfg(test)]
             PAID.with_borrow_mut(|p| p.push((o.q, o.v, sent, lists.len())));
             mem.stamp_batch(o.q, o.v, own, &lists, sent);
+            st.spare_refs = reuse_vec(lists);
         }
-        // Its memory for the next pump's.
-        owed.clear();
+        // Its memory, and that of its lists, for the next pump's.
+        for mut o in owed.drain(..) {
+            o.lists.clear();
+            if st.spare_lists.len() < SPARE_LISTS {
+                st.spare_lists.push(o.lists);
+            }
+        }
         st.owed = owed;
     }
 
@@ -3686,7 +3717,21 @@ impl Shared {
         } else {
             0
         };
-        let mut seen: Vec<u64> = Vec::new();
+        // (An error on the way drops them: the submitter has failed for good.)
+        let ReleaseSpare {
+            mut seen,
+            refs: mut spare_refs,
+            mut sig_runs,
+            mut extra,
+            items: mut built,
+            mut pre_waits,
+            mut tags,
+            mut bar,
+            mut groups,
+            mut chunk_at,
+            mut batch_cbs,
+            mut ring_dma,
+        } = std::mem::take(&mut st.spare);
         for p in &b.items {
             if let Work::Segment { list, .. } = p.item.work
                 && !seen.contains(&list)
@@ -3738,11 +3783,10 @@ impl Shared {
         // Whether the prelude has a command in it (the steps dump's stamps
         // count).
         let mut recorded = dump;
-        // H18a: the copy lane's scratch pool and the transfer value of this
-        // release's ring DMA, if it made one.
+        // H18a: `ring_dma` gets the copy lane's scratch pool and the transfer
+        // value of this release's ring DMA, if it makes one.
         // (Two: one before the memory half, and the hook's, for a ring made
         // meanwhile.)
-        let mut ring_dma: Vec<(Scratch, u64)> = Vec::new();
         // The memory half runs for every released segment's list (L4): a
         // later segment pushes the CPU writes made while it was held, and
         // claims again.
@@ -3766,7 +3810,8 @@ impl Shared {
                 sent[qi] < b.items[0].item.value,
                 "this batch is not given to Vulkan yet"
             );
-            let refs: Vec<&Recorded> = mem_lists.iter().map(|id| lists[id].rec.rec()).collect();
+            let mut refs: Vec<&Recorded> = std::mem::take(&mut spare_refs);
+            refs.extend(mem_lists.iter().map(|id| lists[id].rec.rec()));
             // H24 Cut 1: the ring's write-watch drain starts now, on the
             // glue's helper, beside the memory half below (only when this
             // release syncs the ring; told either way). H26: unless one
@@ -3810,7 +3855,8 @@ impl Shared {
                 let zero = crate::mem::host_import::take_ring_zero();
                 if !zero.is_empty() || copies.is_some() {
                     let t_dma = std::time::Instant::now();
-                    let (tsc, v) = self.ring_dma(d, transfer, *ring_tx, &zero, copies.as_ref())?;
+                    let (tsc, v) =
+                        self.ring_dma(d, transfer, *ring_tx, &zero, copies.as_slice())?;
                     *ring_tx = v;
                     dma.push((tsc, v));
                     cg::host(cg::Host::RingEarly, t_dma);
@@ -3888,6 +3934,7 @@ impl Shared {
                     && self.card_busy(&given),
                 early: early.then_some(&send),
                 hot,
+                fill_lane: self.ring_lane().is_some(),
                 between: Some(&mut between),
             };
             laps.lap("lanes");
@@ -3899,6 +3946,7 @@ impl Shared {
             } else {
                 mem.before_opts(dev, &refs, frame, opts, &mut reserve)
             };
+            spare_refs = reuse_vec(refs);
             // Queued even when `before` failed: its value is reserved.
             let posted = self.post_binds();
             let mut p = r?;
@@ -3917,6 +3965,13 @@ impl Shared {
                     sent[2] = v;
                 }
                 self.bind_probe(bind_tx, bind_probes, v)?;
+            }
+            // Before anything else on the ring's lane: they run while the bind
+            // lands (`sparse::fill_lane`), and this batch waits for both.
+            if !p.fill_dma.is_empty() {
+                let (tsc, v) = self.ring_dma(d, None, *ring_tx, &[], &p.fill_dma)?;
+                *ring_tx = v;
+                ring_dma.push((tsc, v));
             }
             mem.record(d, pre, &p);
             if dump {
@@ -3963,7 +4018,7 @@ impl Shared {
             let copies = p.ring_copies.take();
             if !zero.is_empty() || copies.is_some() {
                 let (tsc, v) =
-                    self.ring_dma(d, Some((core, sent)), *ring_tx, &zero, copies.as_ref())?;
+                    self.ring_dma(d, Some((core, sent)), *ring_tx, &zero, copies.as_slice())?;
                 *ring_tx = v;
                 ring_dma.push((tsc, v));
             }
@@ -4011,11 +4066,8 @@ impl Shared {
         let ring_made = !ring_dma.is_empty();
         // H33: a ring-lane DMA's pool, retired once this batch passes (its
         // first item waits for the DMA's ring value, below).
-        let mut ring_sc = Vec::new();
-        for (tsc, v) in ring_dma {
-            if self.ring_tl.is_some() {
-                ring_sc.push(tsc);
-            } else {
+        if self.ring_tl.is_none() {
+            for (tsc, v) in ring_dma.drain(..) {
                 self.retire_scratch(tsc, epoch_with(st, crate::submit_core::TRANSFER, v));
             }
         }
@@ -4082,10 +4134,10 @@ impl Shared {
         let merge = merge_infos() && (bar_mode == MergeBar::Off || bar_cb.is_some());
         // Signals in a row share a command buffer ([`fold`]).
         let folding = merge && fold::fold_on();
-        let sig_runs = fold::runs(&b.items, folding);
+        fold::runs(&b.items, folding, &mut sig_runs);
         // Per item: its hoisted clamps (a list's first segment) and a title
         // fence's store.
-        let mut extra = vec![vk::CommandBuffer::null(); b.items.len()];
+        extra.resize(b.items.len(), vk::CommandBuffer::null());
         for (i, p) in b.items.iter().enumerate() {
             match p.item.work {
                 Work::Segment { list, seg: 0 } => {
@@ -4158,15 +4210,13 @@ impl Shared {
         )
         .then(|| st.next_pre(qi));
         // The prelude's own info (with `pre_v`): every timeline wait of the
-        // first item, the prelude, its signal.
-        let mut pre_waits: Vec<vk::SemaphoreSubmitInfo<'static>> = Vec::new();
+        // first item (`pre_waits`), the prelude, its signal.
         let pre_cbi = [vk::CommandBufferSubmitInfo::default().command_buffer(pre)];
         let pre_sig = [sem(self.pre_tl[qi].semaphore, pre_v.unwrap_or(0))];
-        let mut waits = Vec::with_capacity(b.items.len());
-        let mut cbs = Vec::with_capacity(b.items.len());
-        let mut signals = Vec::with_capacity(b.items.len());
-        // The first item's waits by name (`card_gap::waits`).
-        let mut tags: Vec<cg::waits::WaitOn> = Vec::new();
+        if built.len() < b.items.len() {
+            built.resize_with(b.items.len(), QsubInfo::default);
+        }
+        // `tags`: the first item's waits by name (`card_gap::waits`).
         let mut tag = |lane: cg::waits::Lane, value: u64, tag: cg::waits::Tag| {
             tags.push(cg::waits::WaitOn { lane, value, tag });
         };
@@ -4176,7 +4226,9 @@ impl Shared {
             _ => cg::waits::Tag::SparseHeld,
         };
         for (i, p) in b.items.iter().enumerate() {
-            let mut w = Vec::new();
+            let own = &mut built[i];
+            own.clear();
+            let w = &mut own.waits;
             if i == 0 {
                 if let Some(v) = binds_at {
                     self.given_bind(st, v);
@@ -4271,9 +4323,10 @@ impl Shared {
             if i == 0 && pre_v.is_some() {
                 // H17a: the prelude waits for all of it (it ran behind these
                 // before); the item's own info only for a flip's binary wait.
-                pre_waits = std::mem::take(&mut w);
+                pre_waits.append(w);
             }
-            let mut s = vec![sem(self.tl[qi].semaphore, p.item.value)];
+            let s = &mut own.signals;
+            s.push(sem(self.tl[qi].semaphore, p.item.value));
             if let Work::Present { id } = p.item.work {
                 // The swapchain image is ready (binary; only the blit waits).
                 let op = &st.presents[&id];
@@ -4288,24 +4341,20 @@ impl Shared {
                         .stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS),
                 );
             }
-            let mut c = Vec::new();
             if i == 0 && pre_v.is_none() && !no_prelude {
-                c.push(vk::CommandBufferSubmitInfo::default().command_buffer(pre));
+                own.push_cb(pre);
             }
             if extra[i] != vk::CommandBuffer::null() {
-                c.push(vk::CommandBufferSubmitInfo::default().command_buffer(extra[i]));
+                own.push_cb(extra[i]);
             }
             if let Work::Segment { list, seg } = p.item.work {
                 // Wave 37: a segment's parts and their batched clamps.
                 for &cb in st.lists[&list].rec.rec().segments[seg].cbs() {
-                    c.push(vk::CommandBufferSubmitInfo::default().command_buffer(cb));
+                    own.push_cb(cb);
                     // H28: the list's timeline segment takes its queue.
                     cg::register_list(cb, qi, ahead);
                 }
             }
-            waits.push(w);
-            cbs.push(c);
-            signals.push(s);
         }
         // By its first command buffer with a span of its own.
         self.note_batch_waits(if no_prelude { extra[0] } else { pre }, &tags);
@@ -4343,13 +4392,11 @@ impl Shared {
         // cache flush its own signal gave, without the driver submission.
         let sim = crate::list::simultaneous_use();
         // Per item: the barrier goes before its command buffers.
-        let mut bar = vec![false; b.items.len()];
+        bar.resize(b.items.len(), false);
         let mut prev_work: Option<Work> = None;
         // (first item, last item) per info; the info index where each
         // `vkQueueSubmit2` starts.
-        let mut groups: Vec<(usize, usize)> = Vec::with_capacity(b.items.len());
-        let mut chunk_at: Vec<usize> = vec![0];
-        let mut batch_cbs: Vec<vk::CommandBuffer> = Vec::new();
+        chunk_at.push(0);
         let mut need = [0u64; 3];
         let mut closes_prev = true;
         for (i, p) in b.items.iter().enumerate() {
@@ -4385,7 +4432,7 @@ impl Shared {
                 || (closes_prev && !folds)
                 || dup
                 || present
-                || !waits[i].is_empty();
+                || !built[i].waits.is_empty();
             match groups.last_mut() {
                 Some(g) if !starts => {
                     g.1 = i;
@@ -4436,37 +4483,26 @@ impl Shared {
         let t_qsub = std::time::Instant::now();
         for c in 0..chunk_at.len() - 1 {
             let gs = &groups[chunk_at[c]..chunk_at[c + 1]];
-            let gcbs: Vec<Vec<vk::CommandBufferSubmitInfo>> = gs
-                .iter()
-                .map(|&(a, z)| {
-                    (a..=z)
-                        .flat_map(|i| {
-                            bar_info
-                                .filter(|_| bar[i])
-                                .into_iter()
-                                .chain(cbs[i].iter().copied())
-                        })
-                        .collect()
-                })
-                .collect();
-            let n_cbs = gcbs.iter().map(|c| c.len() as u64).sum::<u64>();
-            let mut infos: Vec<QsubInfo> = Vec::with_capacity(gs.len() + 1);
             // H17a: the prelude's own info first (the first part holds the
             // first item: its group is `groups[0]`).
             let pre_here = c == 0 && pre_v.is_some();
+            let n_infos = gs.len() + usize::from(pre_here);
+            let mut infos = self.infos.take(n_infos);
             if pre_here {
-                infos.push(QsubInfo {
-                    waits: pre_waits.clone(),
-                    cbs: pre_cbi.to_vec(),
-                    signals: pre_sig.to_vec(),
-                });
+                infos[0].waits.append(&mut pre_waits);
+                infos[0].cbs.extend(pre_cbi);
+                infos[0].signals.extend(pre_sig);
             }
-            infos.extend(gs.iter().zip(gcbs).map(|(&(a, z), c)| QsubInfo {
-                waits: waits[a].clone(),
-                cbs: c,
-                signals: signals[z].clone(),
-            }));
-            let n_infos = infos.len();
+            let mut n_cbs = 0;
+            for (&(a, z), to) in gs.iter().zip(&mut infos[usize::from(pre_here)..]) {
+                to.waits.extend_from_slice(&built[a].waits);
+                for i in a..=z {
+                    to.cbs.extend(bar_info.filter(|_| bar[i]));
+                    to.cbs.extend_from_slice(&built[i].cbs);
+                }
+                to.signals.extend_from_slice(&built[z].signals);
+                n_cbs += to.cbs.len() as u64;
+            }
             // The queue is used under its lock (and the submitter's, or in
             // FIFO order on `vk-qsub`, H24: `submit_qsub`); every command
             // buffer is ended and alive until its value passes (retire), and
@@ -4512,7 +4548,7 @@ impl Shared {
         debug_assert_eq!(st.sent[qi], last);
         // H33: the ring-lane DMA's pool, once this batch (which waited for
         // it) passes.
-        for sc in ring_sc {
+        for (sc, _) in ring_dma.drain(..) {
             debug_assert!(st.ring_waited[qi] >= st.ring_tx, "the batch waited");
             self.retire_scratch(sc, epoch_with(st, qi, last));
         }
@@ -4525,11 +4561,13 @@ impl Shared {
             let own = prepared
                 .as_ref()
                 .map(crate::mem::release::stamps::own_spans);
+            let mut lists = st.spare_lists.pop().unwrap_or_default();
+            lists.extend(seen.iter().map(|id| st.lists[id].rec.clone()));
             let owed = OwedStamps {
                 q: qi,
                 v: last,
                 own: own.unwrap_or_default(),
-                lists: seen.iter().map(|id| st.lists[id].rec.clone()).collect(),
+                lists,
             };
             st.owed.push(owed);
             if !stamps_after_on() {
@@ -4586,10 +4624,12 @@ impl Shared {
                 .max(last);
             let claim_at = epoch_with(st, qi, to);
             let commit_at = epoch_with(st, qi, last);
-            let refs: Vec<&Recorded> = seen.iter().map(|id| st.lists[id].rec.rec()).collect();
+            let mut refs: Vec<&Recorded> = std::mem::take(&mut spare_refs);
+            refs.extend(seen.iter().map(|id| st.lists[id].rec.rec()));
             let t_after = std::time::Instant::now();
             crate::pipe::phase(crate::pipe::Phase::After);
             mem.after(p, &refs, claim_at, commit_at, &self.retire);
+            spare_refs = reuse_vec(refs);
             SUBMIT_SUB_NS[2].fetch_add(t_after.elapsed().as_nanos() as u64, Ordering::Relaxed);
             maybe_log_submit_sub();
         }
@@ -4607,11 +4647,25 @@ impl Shared {
                     l.rec.ran(e);
                     // This execution's hold goes once its value passes; the
                     // last holder's drop returns the memory (`Executable`).
-                    let exec = l.rec;
-                    self.retire.after(e, Box::new(move || drop(exec)));
+                    self.retire.push(e, Retired::Ran(l.rec));
                 }
             }
         }
+        st.spare = ReleaseSpare {
+            seen,
+            refs: spare_refs,
+            sig_runs,
+            extra,
+            items: built,
+            pre_waits,
+            tags,
+            bar,
+            groups,
+            chunk_at,
+            batch_cbs,
+            ring_dma,
+        }
+        .cleared();
         st.kick = true;
         self.cv.notify_all();
         laps.lap("retire");
@@ -4695,17 +4749,16 @@ impl Shared {
     fn fire_waiters(&self) {
         let ready: Vec<Wake> = {
             let mut st = lock(&self.st);
-            let (ready, wait): (Vec<_>, Vec<_>) = std::mem::take(&mut st.waiters)
-                .into_iter()
-                .partition(|w| w.slot.value() >= w.value);
-            st.waiters = wait;
             let wake = |w: Waiter| {
                 if let Some(a) = w.asked {
                     a.met();
                 }
                 w.wake
             };
-            ready.into_iter().map(wake).collect()
+            st.waiters
+                .extract_if(.., |w| w.slot.value() >= w.value)
+                .map(wake)
+                .collect()
         };
         for w in ready {
             match w {
@@ -4857,15 +4910,16 @@ fn watch(sh: Arc<Shared>) {
             }
         }
         let timeout = if busy { BUSY_POLL } else { IDLE_POLL };
-        let (sems, values): (Vec<_>, Vec<_>) = (0..3)
-            .filter(|&i| handed[i] > done.0[i])
-            .map(|i| (sh.tl[i].semaphore, done.0[i] + 1))
-            .unzip();
-        if !sems.is_empty() {
+        let (mut sems, mut values, mut n) = ([vk::Semaphore::null(); 3], [0; 3], 0);
+        for i in (0..3).filter(|&i| handed[i] > done.0[i]) {
+            (sems[n], values[n]) = (sh.tl[i].semaphore, done.0[i] + 1);
+            n += 1;
+        }
+        if n > 0 {
             let info = vk::SemaphoreWaitInfo::default()
                 .flags(vk::SemaphoreWaitFlags::ANY)
-                .semaphores(&sems)
-                .values(&values);
+                .semaphores(&sems[..n])
+                .values(&values[..n]);
             // SAFETY: our semaphores; the arrays outlive the call.
             match unsafe {
                 sh.dev
@@ -4997,6 +5051,7 @@ impl Submitter {
             st: crate::lockrank::Ranked::new(crate::lockrank::Rank::St, State::default()),
             cv: Condvar::new(),
             retire: Retire::new(),
+            infos: InfoPool::default(),
             mem: deps.mem,
             prelude: deps.prelude,
             arenas: deps.arenas,
@@ -5184,9 +5239,7 @@ impl Submitter {
         rec: Recorded,
         keep: Option<Box<dyn std::any::Any + Send + Sync>>,
     ) -> Executable {
-        let pend = (0..rec.segments.len())
-            .map(|_| Default::default())
-            .collect();
+        let pend = Pend::new(rec.segments.len());
         Executable(Arc::new(ExecInner {
             rec: Some(rec),
             keep,
@@ -5243,18 +5296,23 @@ impl Submitter {
         let mut st = lock(&sh.st);
         sh.check(&st)?;
         let now = sh.now_ms();
-        let values = {
+        // Their values follow on it, one each.
+        let last = {
             let mut r = lock(&sh.reserved_now);
-            let values: Vec<u64> = signals
-                .iter()
-                .map(|&(slot, value)| st.core.push(qi, None, Work::Signal { slot, value }, now))
-                .collect();
+            let last = st.core.reserved(qi);
+            for (i, &(slot, value)) in (1..).zip(signals) {
+                let v = st.core.push(qi, None, Work::Signal { slot, value }, now);
+                debug_assert_eq!(v, last + i);
+            }
             r[qi] = st.core.reserved(qi);
-            values
+            last
         };
         note_single_pump(signals.len());
         let flips = sh.pump(&mut st)?;
-        let epochs = values.iter().map(|&v| epoch_with(&st, qi, v)).collect();
+        let epochs = (last + 1..)
+            .take(signals.len())
+            .map(|v| epoch_with(&st, qi, v))
+            .collect();
         drop(st);
         sh.flip_presents(flips)?;
         Ok(epochs)
@@ -5377,15 +5435,15 @@ impl Submitter {
                 }
             }
             let last = st.core.reserved(qi);
-            // H18b-B: the signals behind the lists, before the one pump.
-            let sig_values: Vec<u64> = signals
-                .iter()
-                .map(|&(slot, value)| st.core.push(qi, None, Work::Signal { slot, value }, now))
-                .collect();
+            // H18b-B: the signals behind the lists, before the one pump. Their
+            // values follow on `last`, one each.
+            for (i, &(slot, value)) in (1..).zip(signals) {
+                let v = st.core.push(qi, None, Work::Signal { slot, value }, now);
+                debug_assert_eq!(v, last + i);
+            }
             r[qi] = st.core.reserved(qi);
-            (last, sig_values)
+            last
         };
-        let (last, sig_values) = last;
         if !signals.is_empty() {
             note_single_pump(signals.len());
         }
@@ -5431,7 +5489,10 @@ impl Submitter {
             sh.pump(&mut st)
         };
         let r = r.map(|flips| {
-            let sigs: Vec<GpuEpoch> = sig_values.iter().map(|&v| epoch_with(&st, qi, v)).collect();
+            let sigs: Vec<GpuEpoch> = (last + 1..)
+                .take(signals.len())
+                .map(|v| epoch_with(&st, qi, v))
+                .collect();
             (epoch_with(&st, qi, last), sigs, flips)
         });
         drop(st);
@@ -6051,14 +6112,12 @@ impl SubmitHandle {
         };
         let qi = p.qi;
         let value = p.value;
-        let mut waits: Vec<vk::SemaphoreSubmitInfo<'static>> = p
-            .waits
-            .iter()
-            .map(|&(i, v)| {
-                given(&st, i, v);
-                sem(sh.tl[i].semaphore, v)
-            })
-            .collect();
+        let mut infos = sh.infos.take(1);
+        let waits = &mut infos[0].waits;
+        waits.extend(p.waits.iter().map(|&(i, v)| {
+            given(&st, i, v);
+            sem(sh.tl[i].semaphore, v)
+        }));
         // H33: an item used to follow every earlier transfer operation, the
         // ring DMA among them (L2); on the ring lane it waits for the last
         // ring value itself (a value handed already; the ring DMA waits for
@@ -6087,6 +6146,8 @@ impl SubmitHandle {
             value,
         );
         debug_assert_eq!(lane.queue, sh.lane(qi, copy_ok).queue);
+        infos[0].push_cb(cb);
+        infos[0].signals.push(sem(sh.tl[qi].semaphore, value));
         if fifo {
             // As the ring DMA (`submit_or_queue`): every wait names a value
             // in the FIFO ahead of it or one Vulkan has (`given`), and the
@@ -6095,20 +6156,10 @@ impl SubmitHandle {
             // retired only once `value` passes (below), which needs this
             // submission. A failure is parked and fails the submitter for
             // good at the next pump or drain, as for the release's batches.
-            let info = QsubInfo {
-                waits,
-                cbs: vec![vk::CommandBufferSubmitInfo::default().command_buffer(cb)],
-                signals: vec![sem(sh.tl[qi].semaphore, value)],
-            };
-            sh.submit_or_queue(lane, vec![info], ITEM_WHAT, false)?;
+            sh.submit_or_queue(lane, infos, ITEM_WHAT, false)?;
             ITEM_FIFO_N.fetch_add(1, Ordering::Relaxed);
         } else {
-            let cbs = [vk::CommandBufferSubmitInfo::default().command_buffer(cb)];
-            let signal = [sem(sh.tl[qi].semaphore, value)];
-            let info = [vk::SubmitInfo2::default()
-                .wait_semaphore_infos(&waits)
-                .command_buffer_infos(&cbs)
-                .signal_semaphore_infos(&signal)];
+            let info = [infos[0].info()];
             let _lk = sh.lock_lane(&lane);
             let t_call = std::time::Instant::now();
             // SAFETY: as `Shared::release`; nothing is held on queue `qi`, so
@@ -6130,6 +6181,7 @@ impl SubmitHandle {
                 st.failed.get_or_insert_with(|| e.to_string());
                 return Err(e);
             }
+            sh.infos.give(infos);
         }
         st.sent[qi] = value;
         RUN_ITEM_COUNT[qi].fetch_add(1, Ordering::Relaxed);
@@ -7773,6 +7825,8 @@ mod tests {
         k.vvl_check().unwrap();
     }
 
+    mod alloc_tests;
+    mod fill_lane_tests;
     mod fold_tests;
 
     /// Forces [`merge_infos`] on for the merged-run test (card tests run one

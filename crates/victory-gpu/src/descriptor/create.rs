@@ -347,6 +347,32 @@ pub(crate) extern "system" fn create_placed_srv(
     }
 }
 
+/// [`create_placed_srv`] at a texture handle for the mip hooks: the record is in
+/// the slot when this returns, its host descriptor by the next submit
+/// ([`late_mirror`]).
+///
+/// # Safety
+/// `handle` is a descriptor slot the title owns.
+#[cfg(windows)]
+pub(crate) unsafe fn create_placed_srv_late(resource: &[u32; 14], desc: &[u32; 16], handle: u64) {
+    let far = desc[11] >> (PLACED_ADDRESS_BITS - 32) != 0;
+    if handle == 0 || !far || !quick() || !late_mirror::on() || shader_slot(handle).is_none() {
+        create_placed_srv(std::ptr::null_mut(), resource, desc, handle);
+        return;
+    }
+    let _up = lock_ceiling();
+    let resource = victory_decode::view::placed_resource_words(*resource, true);
+    let desc = victory_decode::view::placed_view_words(*desc, false, true);
+    if crate::create_pin::on() {
+        crate::create_pin::created_placed(handle, false, &resource, &desc);
+    }
+    let [i, generation] = entry_found(false, &resource, &desc)
+        .unwrap_or_else(|| words_for(View::Placed(false, resource, desc)));
+    // SAFETY: the caller's.
+    unsafe { store_record(handle, [VIEW_TAG, i, generation]) };
+    late_mirror::push(handle);
+}
+
 pub(crate) extern "system" fn create_placed_uav(
     _: This,
     resource: *const [u32; 14],

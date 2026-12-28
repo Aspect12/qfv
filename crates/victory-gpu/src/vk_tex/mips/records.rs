@@ -189,7 +189,7 @@ fn write_mips() -> RwLockWriteGuard<'static, Option<Mips>> {
 /// (with [`split`] on).
 pub(super) fn with_mips<R>(f: impl FnOnce(&mut Mips) -> R) -> R {
     let mut g = write_mips();
-    let held = Instant::now();
+    let held = now();
     let m = g.get_or_insert_with(Mips::default);
     let out = f(m);
     let dropped = if split() {
@@ -199,7 +199,7 @@ pub(super) fn with_mips<R>(f: impl FnOnce(&mut Mips) -> R) -> R {
         Vec::new()
     };
     drop(g);
-    spot_add(Spot::lock_held, held.elapsed().as_nanos() as u64);
+    spot_add(Spot::lock_held, now().saturating_sub(held));
     drop(dropped);
     out
 }

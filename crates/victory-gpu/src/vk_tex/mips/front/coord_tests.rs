@@ -286,8 +286,49 @@ fn title_heap() -> u64 {
     at as u64
 }
 
-/// What the coordinator pays for a job of 64 textures, by call. Run it with
-/// `VICTORY_MIPS_BENCH=<rounds>` for figures worth reading.
+/// The title's recording threads while the coordinator works: each copies the
+/// textures' slots, one at a time, to places of its own in the heap.
+struct Recorders(std::sync::Arc<AtomicBool>, Vec<std::thread::JoinHandle<()>>);
+
+impl Recorders {
+    fn start(n: usize, textures: usize) -> Recorders {
+        let stop = std::sync::Arc::new(AtomicBool::new(false));
+        let of = |t: usize| {
+            let stop = stop.clone();
+            move || {
+                let slots = SLOTS_AT.load(Ordering::Relaxed);
+                let mut i = t * 97;
+                while !stop.load(Ordering::Relaxed) {
+                    i += 1;
+                    crate::descriptor::copy_simple(
+                        std::ptr::null(),
+                        1,
+                        slots + 32 * (2600 + 128 * t + i % 128) as u64,
+                        slots + 32 * (i % textures) as u64,
+                        0,
+                    );
+                }
+            }
+        };
+        let threads = (0..n).map(|t| std::thread::spawn(of(t))).collect();
+        Recorders(stop, threads)
+    }
+}
+
+impl Drop for Recorders {
+    fn drop(&mut self) {
+        self.0.store(true, Ordering::Relaxed);
+        for t in self.1.drain(..) {
+            let _ = t.join();
+        }
+    }
+}
+
+/// What the coordinator pays for a job of 64 textures, by call, and what the
+/// next submit's sync pays after it. Run it with `VICTORY_MIPS_BENCH=<rounds>`
+/// for figures worth reading, and with `VICTORY_MIPS_BENCH_TEXTURES` (to 1024),
+/// `VICTORY_MIPS_BENCH_RECORDERS` (threads that copy the slots meanwhile) and
+/// `VICTORY_MIPS_BENCH_HELP=1` (the background sync, which tests have not).
 #[test]
 fn gpu_vk_mips_the_coordinators_calls_and_what_they_cost() {
     if !in_vk_with(&[]) {
@@ -297,6 +338,15 @@ fn gpu_vk_mips_the_coordinators_calls_and_what_they_cost() {
         .ok()
         .and_then(|v| v.parse().ok())
         .unwrap_or(12);
+    let count = |name: &str, default: usize| {
+        std::env::var(name)
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(default)
+    };
+    let textures = count("VICTORY_MIPS_BENCH_TEXTURES", TEXTURES).clamp(TEXTURES, 1024);
+    let recorders = count("VICTORY_MIPS_BENCH_RECORDERS", 0).min(8);
+    let helped = count("VICTORY_MIPS_BENCH_HELP", 0) != 0;
     backend();
     crate::vk_tex::register();
     // SAFETY: this thread; at the locks' ceiling, as the title's is.
@@ -305,7 +355,7 @@ fn gpu_vk_mips_the_coordinators_calls_and_what_they_cost() {
         SetThreadPriority(GetCurrentThread(), 15);
     }
     SLOTS_AT.store(title_heap(), Ordering::Relaxed);
-    let title = stand_in(TEXTURES);
+    let title = stand_in(textures);
     layer::start();
     // The view table of a run: views of other textures.
     let mut elsewhere = [[0u32; 8]; 1];
@@ -324,7 +374,7 @@ fn gpu_vk_mips_the_coordinators_calls_and_what_they_cost() {
             elsewhere[0].as_mut_ptr() as u64,
         );
     }
-    let mut times: [Vec<f64>; 4] = Default::default();
+    let mut times: [Vec<f64>; 5] = Default::default();
     let timed = |out: &mut Vec<f64>, f: &mut dyn FnMut()| {
         let t = std::time::Instant::now();
         f();
@@ -333,9 +383,19 @@ fn gpu_vk_mips_the_coordinators_calls_and_what_they_cost() {
     // The first residency, then up and down by a level.
     let mut cur = 0u32;
     let path = [4u32, 5, 6, 7, 6, 5];
+    let stop = std::sync::Arc::new(AtomicBool::new(!helped));
+    let helper = {
+        let stop = stop.clone();
+        std::thread::spawn(move || {
+            while !stop.load(Ordering::Relaxed) {
+                crate::descriptor::late_mirror::help_for_test();
+                std::thread::sleep(std::time::Duration::from_micros(200));
+            }
+        })
+    };
     for r in 0..=rounds {
         let w = path[r % path.len()];
-        title.job(0, TEXTURES, cur, w);
+        title.job(0, textures, cur, w);
         timed(&mut times[usize::from(cur != 0)], &mut || {
             residency_update(title.job as u64);
         });
@@ -343,24 +403,27 @@ fn gpu_vk_mips_the_coordinators_calls_and_what_they_cost() {
         // The worker has shown the new handles by the swap-in, or not.
         if cur != 0 && r % 4 < 2 {
             let first = LEVELS - w;
-            for i in 0..TEXTURES {
+            for i in 0..textures {
                 // SAFETY: the job's entry: the new handle.
                 wait_shown(unsafe { get(title.entry(i).1 as usize + 8) }, first);
             }
         }
+        let beside = Recorders::start(if cur == 0 { 0 } else { recorders }, textures);
         timed(&mut times[2], &mut || {
-            for i in 0..TEXTURES {
+            for i in 0..textures {
                 let (texinfo, entry) = title.entry(i);
                 swap_in(texinfo, entry);
             }
         });
-        for i in 0..TEXTURES {
+        drop(beside);
+        timed(&mut times[4], &mut || crate::descriptor::sync_heaps());
+        for i in 0..textures {
             wait_shown(title.handle(i), LEVELS - w);
         }
         crate::frame::pass_for_test(3);
         if cur != 0 {
             timed(&mut times[3], &mut || {
-                for i in 0..TEXTURES {
+                for i in 0..textures {
                     let (texinfo, entry) = title.entry(i);
                     release_levels(texinfo, entry);
                 }
@@ -369,18 +432,21 @@ fn gpu_vk_mips_the_coordinators_calls_and_what_they_cost() {
         crate::frame::pass_for_test(60);
         cur = w;
     }
+    stop.store(true, Ordering::Relaxed);
+    helper.join().unwrap();
     for (name, t) in [
         "first_residency",
         "residency_update",
         "swap_in",
         "release_levels",
+        "the sync after swap_in",
     ]
     .iter()
     .zip(&mut times)
     {
         t.sort_by(f64::total_cmp);
         crate::test_card::not_checked(&format!(
-            "{name} of {TEXTURES}: p10 {:.1} median {:.1} p90 {:.1} max {:.1} us ({} jobs)",
+            "{name} of {textures}: p10 {:.1} median {:.1} p90 {:.1} max {:.1} us ({} jobs)",
             t[t.len() / 10],
             t[t.len() / 2],
             t[t.len() * 9 / 10],
@@ -444,6 +510,7 @@ fn gpu_vk_mips_no_slot_names_a_released_handle() {
             let (texinfo, entry) = title.entry(i);
             swap_in(texinfo, entry);
         }
+        crate::descriptor::sync_heaps();
         for i in 0..TEXTURES {
             wait_shown(title.handle(i), LEVELS - w);
         }
@@ -532,4 +599,176 @@ fn parts_of_a_view_write(title: &Title) {
     });
     each("another known view over it", &|i| write(i, 6, slot(i)));
     each("and back", &|i| write(i, 5, slot(i)));
+}
+
+/// The card's slot at title slot `slot`.
+fn slot_index(slot: u64) -> u32 {
+    crate::descriptor::shader_slot(slot).expect("the heap's").1
+}
+
+/// The mip hooks leave their host descriptors for the next submit: the record is
+/// in the slot at once, the card's slot names what it named, and after the sync
+/// each slot, and each copy the title made of one meanwhile, names what its
+/// record says; a slot the title gave to something else keeps that.
+#[test]
+fn gpu_vk_mips_a_late_view_is_there_at_the_submit() {
+    if !in_vk_with(&[]) {
+        return;
+    }
+    if !crate::descriptor::late_mirror::on() {
+        return;
+    }
+    let b = backend();
+    crate::vk_tex::register();
+    SLOTS_AT.store(title_heap(), Ordering::Relaxed);
+    let title = stand_in(TEXTURES);
+    layer::start();
+    let image_at = |slot: u64| b.views.slot_image(slot_index(slot)).map(|(i, _)| i);
+    let image_of = |i: usize| {
+        crate::vk_tex::global()
+            .lookup(&crate::vk_tex::TexKey::Handle(title.handle(i)))
+            .expect("a texture")
+            .texture()
+            .image
+    };
+    let spare = |i: usize| SLOTS_AT.load(Ordering::Relaxed) + 32 * (3000 + i as u64);
+    let pending = crate::descriptor::late_mirror::pending;
+    let mut cur = 0;
+    for w in [4u32, 6, 7, 5] {
+        title.job(0, TEXTURES, cur, w);
+        residency_update(title.job as u64);
+        land_all();
+        for i in 0..TEXTURES {
+            // SAFETY: the job's entry, or its texture's first handle.
+            let new = unsafe { get(title.entry(i).1 as usize + 8) };
+            wait_shown(if cur == 0 { title.handle(i) } else { new }, LEVELS - w);
+        }
+        let before: Vec<_> = (0..TEXTURES)
+            .map(|i| crate::descriptor::record_words(view_slot(&title, i)))
+            .collect();
+        for i in 0..TEXTURES {
+            let (texinfo, entry) = title.entry(i);
+            swap_in(texinfo, entry);
+        }
+        assert!(pending() > 0, "the hooks left their views");
+        for i in 0..TEXTURES {
+            let slot = view_slot(&title, i);
+            if i % 2 == 1 {
+                // (Not a class whose view moves late.)
+                assert_ne!(crate::descriptor::record_words(slot), before[i]);
+            }
+            // The title copies the slot on before anything is mirrored.
+            crate::descriptor::copy_simple(std::ptr::null(), 1, spare(i), slot, 0);
+        }
+        // A slot written as another view meanwhile: a null of the title's own.
+        let lost = view_slot(&title, 1);
+        // SAFETY: the test heap's slot.
+        let kept: [u32; 8] = unsafe { get(lost as usize) };
+        let mut buffer = [0u32; 4];
+        (buffer[0], buffer[2]) = (0x1_0000, 256);
+        crate::descriptor::create_cbv(std::ptr::null(), &buffer, lost);
+        crate::descriptor::sync_heaps();
+        assert_eq!(pending(), 0);
+        assert_eq!(image_at(lost), None, "the constant buffer stays");
+        // SAFETY: as above.
+        unsafe { put(lost as usize, kept) };
+        crate::vkdesc::mirror(
+            crate::descriptor::shader_slot(lost).unwrap().0,
+            slot_index(lost),
+            lost,
+        );
+        // A view too young for a slot in use waits for its gate.
+        let start = std::time::Instant::now();
+        for i in 0..TEXTURES {
+            let (slot, copy) = (view_slot(&title, i), spare(i));
+            while [slot, copy].iter().any(|&s| {
+                cur == 0 && image_at(s).is_none() || i % 2 == 1 && image_at(s) != Some(image_of(i))
+            }) {
+                assert!(
+                    start.elapsed().as_secs() < 5,
+                    "texture {i} to {w}: {:?} {:?}, not {:?}",
+                    image_at(slot),
+                    image_at(copy),
+                    image_of(i)
+                );
+                crate::vk_tex::global().adopt_step();
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
+        }
+        for i in 0..if cur == 0 { 0 } else { TEXTURES } {
+            let (texinfo, entry) = title.entry(i);
+            release_levels(texinfo, entry);
+        }
+        crate::descriptor::sync_heaps();
+        for i in 0..TEXTURES {
+            assert_eq!(
+                crate::descriptor::record_words(view_slot(&title, i))[0],
+                crate::descriptor::VIEW_TAG
+            );
+        }
+        crate::frame::pass_for_test(100);
+        cur = w;
+    }
+    vvl_clean();
+}
+
+/// Threads that mirror the queue beside the hooks and beside one another, with
+/// submits between: no slot is left out, and each names its last record.
+#[test]
+fn gpu_vk_mips_late_views_with_the_background_beside() {
+    if !in_vk_with(&[]) {
+        return;
+    }
+    let b = backend();
+    crate::vk_tex::register();
+    SLOTS_AT.store(title_heap(), Ordering::Relaxed);
+    let title = stand_in(TEXTURES);
+    layer::start();
+    title.job(0, TEXTURES, 0, 7);
+    residency_update(title.job as u64);
+    land_all();
+    for i in 0..TEXTURES {
+        let (texinfo, entry) = title.entry(i);
+        swap_in(texinfo, entry);
+        wait_shown(title.handle(i), 0);
+    }
+    let stop = std::sync::Arc::new(AtomicBool::new(false));
+    let helpers: Vec<_> = (0..3)
+        .map(|_| {
+            let stop = stop.clone();
+            std::thread::spawn(move || {
+                while !stop.load(Ordering::Relaxed) {
+                    crate::descriptor::late_mirror::help_for_test();
+                    std::thread::yield_now();
+                }
+            })
+        })
+        .collect();
+    for r in 0..200u32 {
+        for i in 0..TEXTURES {
+            let texture = at().slot(title.texinfos + 8 * i).texture();
+            for k in 0..3 {
+                set_min_mip(texture, 2, u64::from((r + k + i as u32) % LEVELS));
+            }
+        }
+        crate::descriptor::sync_heaps();
+        assert_eq!(crate::descriptor::late_mirror::pending(), 0);
+        for i in 0..TEXTURES {
+            let slot = view_slot(&title, i);
+            let (heap, index) = crate::descriptor::shader_slot(slot).unwrap();
+            // What the slot last saw is its record.
+            // SAFETY: the test heap's slot.
+            let record: [u8; 12] = unsafe { get(slot as usize) };
+            assert!(
+                !crate::vkdesc::sync_record_with_snap(heap, index, &record, None),
+                "round {r}: slot {index} was left behind its record"
+            );
+            assert!(b.views.slot_image(index).is_some());
+        }
+    }
+    stop.store(true, Ordering::Relaxed);
+    for h in helpers {
+        h.join().unwrap();
+    }
+    vvl_clean();
 }

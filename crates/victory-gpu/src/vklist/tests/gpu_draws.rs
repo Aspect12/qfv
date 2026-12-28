@@ -323,3 +323,57 @@ fn gpu_vk_dense_pipelines_in_turn_draw_with_their_own_facts() {
     }
     vvl_clean();
 }
+
+// Targets of the same formats are one to a pipeline: a list that goes from one to the
+// other asks for a pipeline once, one that goes between formats once for each, and each
+// target has the picture of its own draws, as with a number for every call.
+#[test]
+fn gpu_vk_targets_of_the_same_formats_draw_with_one_look_for_their_pipeline() {
+    if !in_vk() {
+        return;
+    }
+    let b = backend();
+    let targets = [28, 28, 87].map(render_target);
+    let mut memory = [const { Vec::new() }; 3];
+    let mut handles = [0; 3];
+    for (i, m) in memory.iter_mut().enumerate() {
+        handles[i] = make_rtv(targets[i], None, m);
+    }
+    let pso = triangle_pso("target numbers");
+    let asked = || {
+        let of = |i: usize| REC_SPLIT[i].load(Relaxed);
+        (of(SP_PIPE_ASKED), of(SP_PIPE_CACHE))
+    };
+    let a = allocator();
+    let l = new_list(a, pso);
+    assert_eq!(close(l), S_OK);
+    let listed = |order: &[usize]| {
+        let before = asked();
+        assert_eq!(reset(l, a, pso), S_OK);
+        set_viewport(l, [0.0, 0.0, 64.0, 64.0, 0.0, 1.0]);
+        set_scissor(l, [0, 0, 64, 64]);
+        set_topology(l, 4);
+        for (n, &t) in order.iter().enumerate() {
+            set_targets(l, &handles[t]);
+            // (Each target's last colour tells which draw it was.)
+            full_triangle(l, color(0.0, (n + 1) as f32 / 255.0, 0.0, 1.0));
+        }
+        assert_eq!(close(l), S_OK);
+        run(&[l]);
+        for (t, &target) in targets.iter().enumerate() {
+            if let Some(last) = order.iter().rposition(|&o| o == t) {
+                let image = read_back(b, target);
+                assert_eq!(texel(&image, 8, 40), [0, last as u8 + 1, 0, 255], "{t}");
+            }
+        }
+        let after = asked();
+        (after.0 - before.0, after.1 - before.1)
+    };
+    assert_eq!(listed(&[0, 1, 0, 1, 1, 0]), (1, 0), "one look");
+    let (asks, _) = listed(&[0, 2, 1, 2, 0, 2, 2, 1]);
+    assert_eq!(asks, 2, "one for each of the formats");
+    for o in [l, a, pso].into_iter().chain(targets) {
+        assert_eq!(release(o), 0);
+    }
+    vvl_clean();
+}

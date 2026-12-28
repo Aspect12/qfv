@@ -17,6 +17,7 @@ const MIB: usize = 1 << 20;
 mod bind_memo;
 mod console;
 mod fixed_state;
+mod gpu_cold_bench;
 mod gpu_compute;
 mod gpu_critpath_bench;
 mod gpu_dense_bench;

@@ -47,7 +47,7 @@ fn cost(threads: usize, call: &(dyn Fn(usize, usize) + Sync)) -> f64 {
 
 /// A pipeline of the triangle shaders whose words come from constants and
 /// tables, as the title's do. (The programs read as many words as these.)
-fn scene_pso(n: usize) -> This {
+pub(super) fn scene_pso(n: usize) -> This {
     let (vs, ps) = (
         format!("critical path vertex {n}").into_bytes(),
         format!("critical path pixel {n}").into_bytes(),
@@ -73,7 +73,7 @@ fn scene_pso(n: usize) -> This {
 }
 
 /// Lists for each of the most threads, closed.
-fn lists(pso: This) -> Vec<(usize, usize)> {
+pub(super) fn lists(pso: This) -> Vec<(usize, usize)> {
     (0..THREADS[1])
         .map(|_| {
             let a = allocator();
@@ -90,7 +90,7 @@ fn say(what: &str, call: &(dyn Fn(usize, usize) + Sync)) {
 }
 
 /// A number for call `i` of thread `t`, far from the last one's.
-fn far(t: usize, i: usize) -> usize {
+pub(super) fn far(t: usize, i: usize) -> usize {
     (i + t * 1009).wrapping_mul(0x9E37_79B1) >> 7
 }
 

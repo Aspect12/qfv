@@ -112,7 +112,8 @@ pub unsafe fn view(resource: *const [u32; 14], desc: *const [u32; 16], slot: u64
         VIEWS_STOOD.fetch_add(1, Relaxed);
         return;
     }
-    crate::descriptor::create_placed_srv(std::ptr::null_mut(), resource, desc, slot);
+    // SAFETY: the caller's slot.
+    unsafe { crate::descriptor::create_placed_srv_late(&words, &view_words, slot) };
     if keep {
         *written(slot) = Some(Written {
             slot,

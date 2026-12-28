@@ -7575,7 +7575,7 @@ impl Recorder {
         gpu_writes.sort_unstable();
         gpu_writes.dedup();
         // Every written range is named too (S3).
-        named.extend_from_slice(&gpu_writes);
+        named::name_writes(&mut named, &gpu_writes);
         let mut named_exact = {
             use crate::mem::sparse::strong;
             strong::narrow_unknown(

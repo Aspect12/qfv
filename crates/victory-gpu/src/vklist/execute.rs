@@ -9,8 +9,8 @@ use super::*;
 /// to the submitter, in the title's order. A list that has none (made before
 /// the backend, still open, failed, or named again) is skipped and counted.
 pub(crate) fn take_for_execute(lists: &[This]) -> (Vec<Executable>, Vec<Arc<ListKeep>>) {
-    let mut recs = Vec::new();
-    let mut holds: Vec<Arc<ListKeep>> = Vec::new();
+    let mut recs = Vec::with_capacity(lists.len());
+    let mut holds: Vec<Arc<ListKeep>> = Vec::with_capacity(lists.len());
     for &list in lists {
         if list.is_null() {
             continue;

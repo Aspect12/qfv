@@ -1210,6 +1210,35 @@ struct Physical {
     /// Pages the ring's arena shows (`ring`, `VICTORY_RING_HOME`): by
     /// address, the page. Not views: the arena holds a copy of each.
     homed: BTreeMap<usize, Slice>,
+    /// Emptied lists of [`shown`](Self::shown), for the next pages mapped: a
+    /// page unmapped and one mapped were a block freed and a block taken.
+    spare: Vec<Vec<usize>>,
+    /// The memory of [`unmap`]'s list of views.
+    hit: Vec<usize>,
+}
+
+/// The most of [`Physical::spare`] (some 50 bytes each).
+const SPARE_LISTS: usize = 4096;
+
+impl Physical {
+    /// The addresses that show the page `key`, to add one.
+    fn shown_mut(&mut self, key: (usize, usize)) -> &mut Vec<usize> {
+        let spare = &mut self.spare;
+        (self.shown.entry(key)).or_insert_with(|| spare.pop().unwrap_or_default())
+    }
+
+    /// The page `key` no longer shows at `at`.
+    fn shown_no_more(&mut self, key: (usize, usize), at: usize) {
+        if let std::collections::hash_map::Entry::Occupied(mut e) = self.shown.entry(key) {
+            e.get_mut().retain(|&a| a != at);
+            if e.get().is_empty() {
+                let list = e.remove();
+                if self.spare.len() < SPARE_LISTS {
+                    self.spare.push(list);
+                }
+            }
+        }
+    }
 }
 
 static PHYSICAL: LazyLock<Mutex<Physical>> = LazyLock::new(|| {
@@ -2629,15 +2658,17 @@ fn map_view(physical: &mut Physical, base: usize, len: usize, slice: Slice, fres
         MAPS[class][1].fetch_add(len.div_ceil(PAGE), Ordering::Relaxed);
     }
     for k in 0..len.div_ceil(PAGE) {
-        let at = physical.shown.entry(slice.key(k)).or_default();
-        if census && !at.is_empty() {
-            MAPS[class][4].fetch_add(1, Ordering::Relaxed);
-        }
+        let key = slice.key(k);
         // A page the ring's arena shows too: its bytes are the arena's.
         if !physical.homed.is_empty()
+            && let Some(at) = physical.shown.get(&key)
             && let Some(&homed) = at.iter().find(|a| physical.homed.contains_key(a))
         {
             ring::aliased(homed, base + k * PAGE);
+        }
+        let at = physical.shown_mut(key);
+        if census && !at.is_empty() {
+            MAPS[class][4].fetch_add(1, Ordering::Relaxed);
         }
         at.push(base + k * PAGE);
     }
@@ -2788,11 +2819,10 @@ fn unmap(physical: &mut Physical, base: usize, len: usize) {
         .next_back()
         .filter(|(at, (size, _))| *at + size > base)
         .map(|(at, _)| *at);
-    let hit: Vec<usize> = first
-        .into_iter()
-        .chain(physical.views.range(base + 1..end).map(|(at, _)| *at))
-        .collect();
-    for at in hit {
+    let mut hit = std::mem::take(&mut physical.hit);
+    hit.extend(first);
+    hit.extend(physical.views.range(base + 1..end).map(|(at, _)| *at));
+    for at in hit.drain(..) {
         let Some((size, slice)) = physical.views.remove(&at) else {
             continue;
         };
@@ -2801,13 +2831,7 @@ fn unmap(physical: &mut Physical, base: usize, len: usize) {
         // view goes.
         engine::unmapped(at, size, &slice, base, end);
         for k in 0..size.div_ceil(PAGE) {
-            let key = slice.key(k);
-            if let Some(addresses) = physical.shown.get_mut(&key) {
-                addresses.retain(|&a| a != at + k * PAGE);
-                if addresses.is_empty() {
-                    physical.shown.remove(&key);
-                }
-            }
+            physical.shown_no_more(slice.key(k), at + k * PAGE);
         }
         use super::dstorage::prof::{Phase, timed};
         timed(Phase::MapNotify, size, || {
@@ -2845,6 +2869,7 @@ fn unmap(physical: &mut Physical, base: usize, len: usize) {
             }
         });
     }
+    physical.hit = hit;
 }
 
 /// The oldest layout we know; newer titles pass other flag values (Minecraft
@@ -2974,6 +2999,58 @@ pub(crate) fn module() -> HleModule {
             hle_export!(XMemGetWorkingSetStatistics),
             hle_export!(XMemTransferMemory),
         ],
+    }
+}
+
+/// Tests: heap blocks taken (`[blocks, bytes]`), by a thread and by all.
+/// Nothing is counted in builds with an allocator of victory-gpu's.
+#[cfg(test)]
+pub(crate) mod heap_count {
+    use std::cell::Cell;
+    use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+
+    thread_local!(static MINE: Cell<[u64; 2]> = const { Cell::new([0; 2]) });
+    static ALL: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
+    /// What this thread took in `f`.
+    pub(crate) fn counted(f: impl FnOnce()) -> [u64; 2] {
+        let was = MINE.get();
+        f();
+        let is = MINE.get();
+        [is[0] - was[0], is[1] - was[1]]
+    }
+
+    pub(crate) fn all() -> [u64; 2] {
+        [ALL[0].load(Relaxed), ALL[1].load(Relaxed)]
+    }
+
+    #[cfg(not(any(feature = "mimalloc", feature = "diagnostics")))]
+    mod heap {
+        use super::*;
+        use std::alloc::{GlobalAlloc, Layout, System};
+
+        struct Counting;
+
+        // SAFETY: the system's allocator, counted. (`realloc` is the default one:
+        // a block taken and one freed.)
+        unsafe impl GlobalAlloc for Counting {
+            unsafe fn alloc(&self, l: Layout) -> *mut u8 {
+                let was = MINE.get();
+                MINE.set([was[0] + 1, was[1] + l.size() as u64]);
+                ALL[0].fetch_add(1, Relaxed);
+                ALL[1].fetch_add(l.size() as u64, Relaxed);
+                // SAFETY: the caller's contract, passed on.
+                unsafe { System.alloc(l) }
+            }
+
+            unsafe fn dealloc(&self, at: *mut u8, l: Layout) {
+                // SAFETY: as above.
+                unsafe { System.dealloc(at, l) }
+            }
+        }
+
+        #[global_allocator]
+        static HEAP: Counting = Counting;
     }
 }
 
@@ -3833,6 +3910,66 @@ mod tests {
             assert_eq!(XMemMapPhysicalPages(at, 1, std::ptr::null()), at);
             assert_eq!(XMemFreePhysicalPages(2, pages.as_ptr()), 1);
         }
+    }
+
+    /// Mappings as the title makes them take nothing from the heap here once the
+    /// lists are there: two small blocks for a page mapped anew are left, of
+    /// `victory_mem::committed`'s span sets (and some nodes of its trees).
+    #[test]
+    fn serial_remaps_keep_their_lists() {
+        let _serial = engine::tests::serial_guard();
+        const N: usize = 16;
+        let pages = allocate(2 * N);
+        // (Pages unmapped one by one leave a placeholder each, which no larger
+        // view spans: a range for each kind.)
+        let range = || {
+            XMemVirtualAlloc(
+                std::ptr::null_mut(),
+                N * PAGE,
+                MEM_RESERVE | PAGES_64K,
+                0,
+                PAGE_READWRITE,
+            )
+        };
+        let (split, at, far) = (range(), range(), range());
+        let addresses: Vec<*mut c_void> =
+            (0..N).map(|k| split.wrapping_byte_add(k * PAGE)).collect();
+        let none = std::ptr::null();
+        let scatter = |i: usize| {
+            let pages = pages[(i % 2) * N..].as_ptr();
+            assert_eq!(XMemMapPhysicalPagesScatter(addresses.as_ptr(), N, pages), 1);
+        };
+        let whole = |i: usize| {
+            let pages = pages[(i % 2) * N..].as_ptr();
+            assert_eq!(XMemMapPhysicalPages(at, N, pages), at);
+            assert_eq!(XMemMapPhysicalPages(at, N, none), at);
+        };
+        let alias = |i: usize| {
+            if i == 0 {
+                assert_eq!(XMemMapPhysicalPages(at, N, pages.as_ptr()), at);
+            }
+            assert!(map_alias(far as u64, at as u64, (N * PAGE) as u64));
+            assert!(map_alias(far as u64, 0, (N * PAGE) as u64));
+        };
+        let kinds: [(&str, &dyn Fn(usize)); 3] =
+            [("scatter", &scatter), ("pages", &whole), ("alias", &alias)];
+        for (name, f) in kinds {
+            (0..4).for_each(f);
+            const ROUNDS: usize = 40;
+            let t = std::time::Instant::now();
+            let [n, bytes] = heap_count::counted(|| (0..ROUNDS).for_each(f));
+            let us = t.elapsed().as_secs_f64() * 1e6 / ROUNDS as f64;
+            eprintln!(
+                "bench {name}, {N} pages: {:.1} blocks, {:.0} bytes, {us:.0} us a round",
+                n as f64 / ROUNDS as f64,
+                bytes as f64 / ROUNDS as f64
+            );
+            assert!(n <= (5 * N / 2 * ROUNDS) as u64, "{name}: {n} blocks");
+        }
+        for at in [split, at] {
+            assert_eq!(XMemMapPhysicalPages(at, N, none), at);
+        }
+        assert_eq!(XMemFreePhysicalPages(2 * N, pages.as_ptr()), 1);
     }
 
     #[test]

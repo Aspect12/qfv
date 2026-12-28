@@ -158,6 +158,8 @@ pub(super) struct Rest {
     pub(super) evictable: AtomicBool,
     /// Prevents duplicate urgent recreate jobs when multiple threads call `get`.
     pub(super) recreating: AtomicBool,
+    /// Its programs' words are being read ([`super::words`]).
+    pub(super) reading: AtomicBool,
     /// Spec used to recreate an evicted pipeline from `VkPipelineCache`.
     pub(super) recreate: OnceLock<RecreateSpec>,
     /// Set once `fast` was moved into `Shared::retire_fast`, so `teardown`
