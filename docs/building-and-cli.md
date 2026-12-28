@@ -176,6 +176,9 @@ Common switches:
 | `VICTORY_VK_BUSY_STAMPS_SAMPLE=<n>` | Stamp one frame in `n` for the card's executing time (16); `1`: every frame, `0`: none |
 | `VICTORY_VK_TEX_SAFE_COPY=0` | Ask whether the pages of a small texture (256 KiB at most) in the game's heap are there before the CPU detiles it. Else its bytes are copied by a routine that stops at a missing page, and only a copy cut short asks |
 | `VICTORY_VK_TABLE_UAV_MEMO=0` | Read and plan every view of a dispatch's UAV tables anew. Else each recording thread keeps what a view's record names |
+| `VICTORY_VK_TABLE_UAV_ENTRIES=0` | Read a view anew also where its record names an entry of the views' table (a view at a texture handle), as for nearly every texture the game writes. Else a thread keeps what it names while the entry has its generation (needs `VICTORY_VK_TABLE_UAV_MEMO`) |
+| `VICTORY_VK_DISPATCH_FACTS=0` | Look what a dispatch asks of its pipeline up in the pipeline, its shader and the shader's facts each time. Else it is kept with the pipeline, and in each recording beside the resolved one |
+| `VICTORY_VK_TARGET_IDS=0` | Look every pipeline up again after each call that sets render targets. Else targets of the same formats and sample count share a number in a recording, and a pipeline is looked up again only when that changes |
 | `VICTORY_VK_OVERLAY_FAST=0` | With HDR, convert and write every texel of the overlay at each present, not only the rows that changed |
 | `VICTORY_DESC_MARK_LAZY=0` | Mark the page of each descriptor table and view with a locked add, also when its mark is there already |
 | `VICTORY_DESC_FREELIST_BATCH=0` | Put each freed descriptor slot aside at once, under a priority raise of its own. Else they gather, and one push in 32 does it for all of them |
@@ -192,6 +195,8 @@ Common switches:
 | `VICTORY_VK_RECLAIM_REST=0` | A scan for cold pages that found few of those it was asked for is made again after 250 ms, not after a second (with the card over the pool's ceiling or 95 % of its budget it is always 250) |
 | `VICTORY_TITLE_WAITS=0` | Leave the game's own waits (`WaitForSingleObject`, `Sleep`, ...) out of the card timeline (`title:wait_obj`, `wait_multi`, `wait_addr`, `sleep`; `asleep on:`). They are timed only while a timeline is asked for |
 | `VICTORY_VK_BIND_EARLY=0` | Send a release's sparse binds after its hashes and copies, not before |
+| `VICTORY_VK_SPARSE_EXTENTS=0` | Back a large burst of new pages (32 or more) from the holes of the fullest blocks first, not from the longest free stretches. The time a sparse bind takes grows with its runs. The log sorts binds by them (`sparse_flush[...]`: `land_by_runs=[<class>:<binds>/<mean ms>/<longest ms>/<mean runs>/<mean pages>]`) |
+| `VICTORY_VK_FILL_LANE=0` | Fill large bursts of new pages (64 or more) in the prelude, after their sparse bind has landed, not on the ring copy's queue while it lands |
 | `VICTORY_VK_SPARSE_SPARES=<blocks>` | Blocks of the sparse pool made ahead of need on a thread of their own (4; none from 85 % of the budget); `0`: each in the release that needs it |
 | `VICTORY_VK_ARM_HELP=0` | Only the `vk-arm` helper sets a release's write guards; the submit thread and the copy pool wait for it |
 | `VICTORY_VK_ARM_COALESCE=0` | Set the write guards of new pages 8 at a time in the order they were backed, not a run of up to 64 at once |
@@ -207,6 +212,10 @@ Common switches:
 | `VICTORY_VK_HOT_EARLY=0` | Hash the often-written pages after the ring's copy is sent, not beside it |
 | `VICTORY_MEM_NAME_COVER=0` | Name every range of a release's lists, also those inside a wide one named before |
 | `VICTORY_MEM_TAKE_DENSE=0` | Look a named page's backing up by the page, not by its address |
+| `VICTORY_MEM_ARM_WALK=0` | Look the pages that a release guards up one at a time, and the often-written ones again for the next release's list |
+| `VICTORY_MEM_HOT_AGE_WIDE=0` | Age the often-written 4 KiB units one at a time, not those of a page together |
+| `VICTORY_MEM_HOT_MERGE=0` | Sort the whole list of often-written pages again whenever a page joins it, not merge the new ones in |
+| `VICTORY_MEM_CLAIM_MERGE=0` | Search a claim's pages once for every often-written run, not walk both lists together |
 | `VICTORY_VK_STAMP_AFTER_SUBMIT=0` | Note what each batch reads right after it is handed out, not once the whole group is |
 | `VICTORY_VK_STAMP_MANY=0` | Note it a range at a time, not in one pass |
 | `VICTORY_VK_STAMP_LAST=0` | Note what a list split over several batches reads with each of them, not only with the last one on its queue |
