@@ -15,6 +15,12 @@
 //! memory. It needs "Lock pages in memory"; without the right, or without
 //! enough unbroken memory, the pool is made as before.
 //!
+//! `VICTORY_TITLE_LARGE_PAGES_EARLY` (on by default, `=0` off): the pools are
+//! taken at the title's first reservation, all at once ([`Early`]). The title
+//! asks for them over some seconds, and the longer the PC has run and the more
+//! Vulkan and DLSS have allocated by then, the less unbroken memory is left:
+//! in run 2983 the 596 MB pool, asked for 6 s after the first, was refused.
+//!
 //! The host refuses to change the protection of, or to give back, a part of
 //! a large page. Nothing of ours guards these pools (they are class A), and
 //! the title has not been seen to do either ([`refused`] would say so). They
@@ -27,8 +33,9 @@ use std::sync::{LazyLock, Mutex, MutexGuard};
 
 use windows_sys::Win32::Foundation::{CloseHandle, GetLastError, HANDLE, SetLastError};
 use windows_sys::Win32::System::Memory::{
-    GetLargePageMinimum, MEM_COMMIT, MEM_EXTENDED_PARAMETER, MEM_RESERVE, PAGE_READWRITE,
-    VirtualAlloc2,
+    GetLargePageMinimum, MEM_ADDRESS_REQUIREMENTS, MEM_COMMIT, MEM_EXTENDED_PARAMETER, MEM_RELEASE,
+    MEM_RESERVE, MemExtendedParameterAddressRequirements, PAGE_READWRITE, VirtualAlloc2,
+    VirtualFree,
 };
 use windows_sys::Win32::System::Threading::GetCurrentProcess;
 
@@ -174,6 +181,128 @@ fn make(size: usize, parameter: &mut MEM_EXTENDED_PARAMETER) -> Result<*mut c_vo
     }
 }
 
+/// The sizes of the pools the title asks for, once each. (Another build's or
+/// console's pools of other sizes are made when asked for, as ever, and these
+/// go back unused.)
+const EARLY: [usize; 3] = [1172 * MIB, 596 * MIB, 32 * MIB];
+/// How long a pool nobody asked for is held. It is locked memory.
+const EARLY_FOR: std::time::Duration = std::time::Duration::from_secs(30);
+/// Where they may lie, first and last address: below the window that the
+/// title's placeholders must find room in (`[2^34, 2^37)`), else above it.
+const EARLY_AT: [(usize, usize); 2] = [(1 << 32, (1 << 34) - 1), (1 << 37, (1 << 40) - 1)];
+
+/// Pools in large pages that the title has not asked for yet, `(base, size)`.
+#[derive(Default)]
+struct Early(Vec<(usize, usize)>);
+
+impl Early {
+    /// Takes the pools of `sizes` with `make` (size, first and last address);
+    /// one that is refused in one place is tried in the next.
+    fn fill(
+        &mut self,
+        sizes: &[usize],
+        mut make: impl FnMut(usize, (usize, usize)) -> Option<usize>,
+    ) {
+        for &size in sizes {
+            let at = EARLY_AT.iter().find_map(|&range| make(size, range));
+            self.0.extend(at.map(|at| (at, size)));
+        }
+    }
+
+    /// The pool of exactly `size` within `[lowest, highest]`, if held.
+    fn take(&mut self, size: usize, lowest: usize, highest: usize) -> Option<usize> {
+        let fits =
+            |&(at, len): &(usize, usize)| len == size && at >= lowest && at + (len - 1) <= highest;
+        let k = self.0.iter().position(fits)?;
+        Some(self.0.swap_remove(k).0)
+    }
+}
+
+static HELD_EARLY: Mutex<Early> = Mutex::new(Early(Vec::new()));
+
+fn held_early() -> MutexGuard<'static, Early> {
+    HELD_EARLY.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// Once, at the title's first reservation through [`reserve`]: the pools of
+/// [`EARLY`], and a thread that gives back after [`EARLY_FOR`] what was not
+/// asked for.
+fn take_early() {
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    ONCE.call_once(|| {
+        if std::env::var_os("VICTORY_TITLE_LARGE_PAGES_EARLY").is_some_and(|v| v == "0") {
+            return;
+        }
+        let began = std::time::Instant::now();
+        let mut held = held_early();
+        held.fill(&EARLY, |size, (lowest, highest)| {
+            let mut requirements = MEM_ADDRESS_REQUIREMENTS {
+                LowestStartingAddress: lowest as *mut c_void,
+                HighestEndingAddress: highest as *mut c_void,
+                Alignment: 2 * MIB,
+            };
+            let mut parameter = MEM_EXTENDED_PARAMETER::default();
+            parameter.Anonymous1._bitfield = MemExtendedParameterAddressRequirements as u64;
+            parameter.Anonymous2.Pointer = (&raw mut requirements).cast();
+            let made = make(size, &mut parameter);
+            tracing::info!(
+                mb = size >> 20,
+                from = format_args!("{lowest:#x}"),
+                at = format_args!("{:#x}", made.unwrap_or(std::ptr::null_mut()) as usize),
+                error = made.err().unwrap_or(0),
+                "xmem: a pool in 2 MiB pages taken before the title asks (VICTORY_TITLE_LARGE_PAGES_EARLY)"
+            );
+            made.ok().map(|at| at as usize)
+        });
+        tracing::info!(
+            pools = held.0.len(),
+            ms = began.elapsed().as_millis() as u64,
+            "xmem: the title's pools taken early"
+        );
+        let release = || {
+            std::thread::sleep(EARLY_FOR);
+            release_early();
+        };
+        let watcher = (!held.0.is_empty()).then(|| {
+            std::thread::Builder::new()
+                .name("xmem-early".into())
+                .spawn(release)
+        });
+        drop(held);
+        if let Some(Err(_)) = watcher {
+            // Nobody would give them back.
+            release_early();
+        }
+    });
+}
+
+/// Gives back the pools the title has not asked for.
+fn release_early() {
+    let left = std::mem::take(&mut held_early().0);
+    for (at, size) in left {
+        // SAFETY: a reservation of ours that nobody was given.
+        let ok = unsafe { VirtualFree(at as *mut c_void, 0, MEM_RELEASE) } != 0;
+        tracing::info!(
+            mb = size >> 20,
+            at = format_args!("{at:#x}"),
+            ok,
+            "xmem: a pool taken early that the title did not ask for, given back"
+        );
+    }
+}
+
+/// The addresses a caller's requirements allow, first and last.
+fn allowed_range(parameter: &MEM_EXTENDED_PARAMETER) -> (usize, usize) {
+    // SAFETY: the caller of `reserve` made it with address requirements, which
+    // outlive the call.
+    let r = unsafe { &*(parameter.Anonymous2.Pointer as *const MEM_ADDRESS_REQUIREMENTS) };
+    let highest = match r.HighestEndingAddress as usize {
+        0 => usize::MAX,
+        h => h,
+    };
+    (r.LowestStartingAddress as usize, highest)
+}
+
 /// The pool in large pages, or null: then the caller makes it as before.
 /// `parameter` holds the address requirements (2 MiB alignment among them).
 pub(super) fn reserve(
@@ -183,16 +312,28 @@ pub(super) fn reserve(
     flags: u64,
     parameter: &mut MEM_EXTENDED_PARAMETER,
 ) -> *mut c_void {
+    // SAFETY: a plain query.
+    let page = unsafe { GetLargePageMinimum() };
+    let served = || on() && page == 2 * MIB && privilege();
+    if served() {
+        take_early();
+    }
     if asked_kind & PAGES_2M == 0 || asked_kind & PAGES_64K_BIT != 0 {
         return std::ptr::null_mut();
     }
     let fits = fits(size, asked_kind, asked_protect);
-    // SAFETY: a plain query.
-    let page = unsafe { GetLargePageMinimum() };
-    let allowed = on() && fits && page == 2 * MIB && privilege();
+    let allowed = fits && served();
     let began = std::time::Instant::now();
+    let mut early = false;
     let made = if allowed {
-        make(size, parameter)
+        let (lowest, highest) = allowed_range(parameter);
+        match held_early().take(size, lowest, highest) {
+            Some(at) => {
+                early = true;
+                Ok(at as *mut c_void)
+            }
+            None => make(size, parameter),
+        }
     } else {
         Ok(std::ptr::null_mut())
     };
@@ -210,6 +351,7 @@ pub(super) fn reserve(
         // Asked only when it decides something.
         right = on() && fits && privilege(),
         at = format_args!("{at:p}"),
+        early,
         error,
         ms = began.elapsed().as_millis() as u64,
         "xmem: a pool the title asked for in 2 MiB pages (VICTORY_TITLE_LARGE_PAGES; null: made in 4 KiB pages)"
@@ -378,6 +520,64 @@ mod tests {
         }
         assert_ne!(VirtualFree(at, 0, MEM_RELEASE), 0);
         assert!(!is_pool(at));
+    }
+
+    /// The pools taken early: each in the first place that has room, given out
+    /// once, by its exact size and only where the title may have it.
+    #[test]
+    fn early_pools_are_given_out_once_by_size_and_place() {
+        let (low, high) = (EARLY_AT[0].0, EARLY_AT[1].0);
+        let mut early = Early::default();
+        let mut asked = Vec::new();
+        early.fill(&EARLY, |size, (from, to)| {
+            asked.push((size / MIB, from));
+            assert!(to - from >= size);
+            match size / MIB {
+                // Refused below the window, then everywhere.
+                596 => (from == high).then_some(high),
+                32 => None,
+                _ => Some(low),
+            }
+        });
+        assert_eq!(
+            asked,
+            [(1172, low), (596, low), (596, high), (32, low), (32, high)]
+        );
+        assert_eq!(early.0, [(low, 1172 * MIB), (high, 596 * MIB)]);
+        let any = (1 << 32, (1 << 40) - 1);
+        // Another size, the pool refused, and addresses it does not lie in.
+        assert_eq!(early.take(1170 * MIB, any.0, any.1), None);
+        assert_eq!(early.take(32 * MIB, any.0, any.1), None);
+        assert_eq!(early.take(596 * MIB, any.0, high + 596 * MIB - 2), None);
+        assert_eq!(early.take(1172 * MIB, low + 1, any.1), None);
+        assert_eq!(
+            early.take(596 * MIB, any.0, high + 596 * MIB - 1),
+            Some(high)
+        );
+        assert_eq!(early.take(596 * MIB, any.0, any.1), None, "once");
+        assert_eq!(early.take(1172 * MIB, any.0, any.1), Some(low));
+        assert!(early.0.is_empty());
+    }
+
+    /// What the title does not ask for goes back to the host.
+    #[test]
+    fn serial_early_pools_nobody_asked_for_are_released() {
+        use windows_sys::Win32::System::Memory::{
+            MEM_FREE, MEMORY_BASIC_INFORMATION, VirtualAlloc, VirtualQuery,
+        };
+        // SAFETY: a new reservation, looked at once it is gone.
+        unsafe {
+            let at = VirtualAlloc(std::ptr::null(), 4 * MIB, MEM_RESERVE, PAGE_READWRITE);
+            assert!(!at.is_null());
+            // (A size no other test's pool has.)
+            held_early().0.push((at as usize, 6 * MIB));
+            release_early();
+            assert!(held_early().0.is_empty());
+            let mut info = MEMORY_BASIC_INFORMATION::default();
+            assert_ne!(VirtualQuery(at, &mut info, size_of_val(&info)), 0);
+            assert_eq!(info.State, MEM_FREE);
+        }
+        release_early();
     }
 
     #[test]
