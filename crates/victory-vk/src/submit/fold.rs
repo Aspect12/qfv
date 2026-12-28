@@ -114,10 +114,12 @@ pub(crate) fn report() -> String {
 }
 
 /// Per item, how many signals from it on share its command buffer: 0 for an
-/// item that is no signal, or one that an earlier item's buffer holds.
-pub(crate) fn runs(items: &[Planned], fold: bool) -> Vec<usize> {
+/// item that is no signal, or one that an earlier item's buffer holds. Into
+/// `out`, whatever was there.
+pub(crate) fn runs(items: &[Planned], fold: bool, out: &mut Vec<usize>) {
     let signal = |p: &Planned| matches!(p.item.work, Work::Signal { .. });
-    let mut out = vec![0; items.len()];
+    out.clear();
+    out.resize(items.len(), 0);
     let mut i = 0;
     while i < items.len() {
         if !signal(&items[i]) {
@@ -131,7 +133,6 @@ pub(crate) fn runs(items: &[Planned], fold: bool) -> Vec<usize> {
         out[i] = 1 + more;
         i += 1 + more;
     }
-    out
 }
 
 /// Records a run's `stores` (slot address, value), in order.
@@ -212,16 +213,22 @@ mod tests {
         item(Work::Segment { list: 1, seg: 0 }, None)
     }
 
+    fn runs_of(items: &[Planned], fold: bool) -> Vec<usize> {
+        let mut out = vec![7; 9];
+        runs(items, fold, &mut out);
+        out
+    }
+
     #[test]
     fn signals_in_a_row_share_one_buffer() {
         let items = [seg(), sig(None), sig(None), seg(), sig(None)];
-        assert_eq!(runs(&items, true), [0, 2, 0, 0, 1]);
-        assert_eq!(runs(&items, false), [0, 1, 1, 0, 1]);
+        assert_eq!(runs_of(&items, true), [0, 2, 0, 0, 1]);
+        assert_eq!(runs_of(&items, false), [0, 1, 1, 0, 1]);
     }
 
     #[test]
     fn a_signal_that_waits_starts_a_run_and_never_joins_one() {
         let items = [sig(Some((1, 4))), sig(None), sig(Some((1, 5))), sig(None)];
-        assert_eq!(runs(&items, true), [2, 0, 2, 0]);
+        assert_eq!(runs_of(&items, true), [2, 0, 2, 0]);
     }
 }
