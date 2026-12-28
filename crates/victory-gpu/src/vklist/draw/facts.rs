@@ -9,6 +9,8 @@
 //!
 //! The facts and the plans of a pipeline are kept with it, for the recordings after
 //! (`VICTORY_VK_DRAW_FACTS_KEPT`, on; `=0`: each recording finds them itself).
+//! A compute pipeline keeps what a dispatch asks in the same place
+//! ([`DispatchFacts`]).
 //!
 //! Invariant: a pipeline that a recording drew with is alive until the list has
 //! run (as for [`PipeCache`]), so an entry holds for the recording it is of.
@@ -97,48 +99,109 @@ fn kept_on() -> bool {
 pub(in crate::vklist) static KEPT: std::sync::atomic::AtomicU8 =
     std::sync::atomic::AtomicU8::new(0);
 
-/// What a pipeline keeps of itself for the draws of every recording: two lines
+/// What a pipeline keeps of itself for the calls of every recording: two lines
 /// beside each other.
 #[repr(align(64))]
-pub(crate) struct KeptFacts {
+pub(crate) struct KeptFacts(Kept);
+
+enum Kept {
+    Draw(DrawKept),
+    Dispatch(DispatchFacts),
+}
+
+/// What a [`FactsCache`] has of each pipeline.
+pub(in crate::vklist) trait Facts: Copy {
+    /// Found from the pipeline.
+    fn find(this: This) -> Option<Self>;
+    fn keep(self) -> KeptFacts;
+    /// What the pipeline kept, if it is of this kind.
+    fn kept(k: &KeptFacts) -> Option<Self>;
+    /// As a recording takes it, by what is switched on.
+    fn taken(self) -> Self {
+        self
+    }
+}
+
+/// The facts of `this`, as an entry holds them.
+fn facts_of<F: Facts>(this: This) -> Option<F> {
+    let found = if kept_on() {
+        F::kept(crate::pipeline::draw_facts(this, || {
+            F::find(this).map(F::keep)
+        })?)
+    } else {
+        F::find(this)
+    };
+    found.map(F::taken)
+}
+
+/// The facts of a pipeline to draw with and its stages' plans.
+#[derive(Clone, Copy)]
+#[repr(C)]
+pub(in crate::vklist) struct DrawKept {
     facts: DrawFacts,
     /// By the shaders, whatever [`stage_plan_on`] says.
     plans: Plans,
 }
 
-/// The facts and the plans of `this`, as an entry holds them.
-fn facts_of(this: This) -> Option<(DrawFacts, Plans)> {
-    let planned = stage_plan_on() && !late_tables_on();
-    let find = || {
+impl Facts for DrawKept {
+    fn find(this: This) -> Option<DrawKept> {
         let facts = DrawFacts::of(this)?;
         let plans = plans_of(this, &facts.shader);
-        Some(KeptFacts { facts, plans })
-    };
-    let (facts, plans) = if kept_on() {
-        let k = crate::pipeline::draw_facts(this, find)?;
-        (k.facts, k.plans)
-    } else {
-        let k = find()?;
-        (k.facts, k.plans)
-    };
-    // (The late tables' log reads the translation at every bind.)
-    Some((facts, if planned { plans } else { [None; PLANNED] }))
+        Some(DrawKept { facts, plans })
+    }
+
+    fn keep(self) -> KeptFacts {
+        KeptFacts(Kept::Draw(self))
+    }
+
+    fn kept(k: &KeptFacts) -> Option<DrawKept> {
+        match k.0 {
+            Kept::Draw(k) => Some(k),
+            Kept::Dispatch(_) => None,
+        }
+    }
+
+    fn taken(mut self) -> DrawKept {
+        // (The late tables' log reads the translation at every bind.)
+        if !stage_plan_on() || late_tables_on() {
+            self.plans = [None; PLANNED];
+        }
+        self
+    }
+}
+
+impl Facts for DispatchFacts {
+    fn find(this: This) -> Option<DispatchFacts> {
+        DispatchFacts::of(this)
+    }
+
+    fn keep(self) -> KeptFacts {
+        KeptFacts(Kept::Dispatch(self))
+    }
+
+    fn kept(k: &KeptFacts) -> Option<DispatchFacts> {
+        match k.0 {
+            Kept::Dispatch(f) => Some(f),
+            Kept::Draw(_) => None,
+        }
+    }
 }
 
 /// Whether what `this` keeps is what a recording would find now.
 #[cfg(test)]
 pub(in crate::vklist) fn kept_is_found(this: This) -> bool {
-    let found = DrawFacts::of(this).map(|f| (f, plans_of(this, &f.shader)));
-    let same = |(f, p): (DrawFacts, Plans)| {
-        let of = |p: Plans| p.map(|p| p.map(|(s, p)| (s, std::ptr::from_ref(p))));
-        crate::pipeline::draw_facts(this, || None)
-            .is_some_and(|k| k.facts == f && of(k.plans) == of(p))
-    };
-    found.is_some_and(same)
+    let of = |p: Plans| p.map(|p| p.map(|(s, p)| (s, std::ptr::from_ref(p))));
+    crate::pipeline::draw_facts(this, || None).is_some_and(|k| match &k.0 {
+        Kept::Draw(k) => {
+            DrawKept::find(this).is_some_and(|f| f.facts == k.facts && of(f.plans) == of(k.plans))
+        }
+        Kept::Dispatch(k) => DispatchFacts::of(this).is_some_and(|f| f == *k),
+    })
 }
 
-/// The pipeline last drawn with in one set of targets: their generation
-/// ([`Side::targets_gen`]), whether as rectangles, and it.
+/// The pipeline last drawn with in one set of targets: their number
+/// ([`Side::targets_gen`]), whether as rectangles, and it. (A dispatch has none:
+/// 0 and false.)
 type Drawn = (u64, bool, Pipeline);
 
 /// The stages whose plan an entry holds: as many as a drawn pipeline has here
@@ -150,10 +213,9 @@ type Plans = [Option<(Stage, &'static StagePlan)>; PLANNED];
 
 /// (What each draw reads lies together, ahead of the pipeline.)
 #[repr(C)]
-struct Entry {
+struct Entry<F> {
     pipeline: usize,
-    facts: DrawFacts,
-    plans: Plans,
+    facts: F,
     drawn: Option<Drawn>,
 }
 
@@ -174,18 +236,18 @@ fn plans_of(this: This, shader: &[u8; MEMO_STAGES]) -> Plans {
     plans
 }
 
-/// A recording's [`DrawFacts`] by pipeline: the entries in the order they came,
+/// A recording's [`Facts`] by pipeline: the entries in the order they came,
 /// and a table of hashes that says where each is. (Two places a pipeline, of 64
 /// in all, were too few: with 48 pipelines in turn some met in one pair and were
 /// found and resolved again at every draw.)
 ///
 /// The room of both is kept from recording to recording.
-pub(in crate::vklist) struct FactsCache {
-    entries: Vec<Entry>,
+pub(in crate::vklist) struct FactsCache<F = DrawKept> {
+    entries: Vec<Entry<F>>,
     /// Per place: 0, or an index into `entries` and one. Made with the first
     /// entry.
     places: Vec<u16>,
-    /// The entry that [`FactsCache::get`] found or made last.
+    /// The entry that [`FactsCache::look`] found or made last.
     at: usize,
 }
 
@@ -199,8 +261,8 @@ fn place(pipeline: usize) -> usize {
     ((pipeline as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 54) as usize % PLACES
 }
 
-impl FactsCache {
-    pub(in crate::vklist) fn new() -> FactsCache {
+impl<F: Facts> FactsCache<F> {
+    pub(in crate::vklist) fn new() -> Self {
         FactsCache {
             entries: Vec::new(),
             places: Vec::new(),
@@ -215,15 +277,14 @@ impl FactsCache {
         }
     }
 
-    /// The facts of `pipeline`, found now if this recording has not (`None`: it
-    /// is none that they are kept of).
+    /// Whether `pipeline` has facts, found now if this recording has not.
     #[inline]
-    pub(super) fn get(&mut self, pipeline: usize) -> Option<DrawFacts> {
-        // As the draw before.
+    pub(in crate::vklist) fn look(&mut self, pipeline: usize) -> bool {
+        // As the call before.
         if let Some(e) = self.entries.get(self.at)
             && e.pipeline == pipeline
         {
-            return Some(e.facts);
+            return true;
         }
         let mut p = place(pipeline);
         // (Half of the places are empty: it ends.)
@@ -233,26 +294,25 @@ impl FactsCache {
             let at = usize::from(n) - 1;
             if self.entries[at].pipeline == pipeline {
                 self.at = at;
-                return Some(self.entries[at].facts);
+                return true;
             }
             p = (p + 1) % PLACES;
         }
-        let this = pipeline as This;
-        let (facts, plans) = facts_of(this)?;
-        self.keep(pipeline, facts, plans)
+        let Some(facts) = facts_of(pipeline as This) else {
+            return false;
+        };
+        self.keep(pipeline, facts);
+        true
     }
 
-    /// The plan of stage `i` of `pipeline`, which [`FactsCache::get`] was just
-    /// asked for.
+    /// The facts of the pipeline that [`Self::look`] was just asked for.
     #[inline]
-    pub(super) fn plan(&self, pipeline: usize, i: usize) -> Option<(Stage, &'static StagePlan)> {
-        let e = self.entries.get(self.at)?;
-        debug_assert_eq!(e.pipeline, pipeline);
-        *e.plans.get(i).filter(|_| e.pipeline == pipeline)?
+    pub(in crate::vklist) fn last(&self) -> Option<&F> {
+        self.entries.get(self.at).map(|e| &e.facts)
     }
 
     #[inline(never)]
-    fn keep(&mut self, pipeline: usize, facts: DrawFacts, plans: Plans) -> Option<DrawFacts> {
+    fn keep(&mut self, pipeline: usize, facts: F) {
         if self.entries.len() == MOST {
             self.clear();
         }
@@ -266,28 +326,56 @@ impl FactsCache {
         self.entries.push(Entry {
             pipeline,
             facts,
-            plans,
             drawn: None,
         });
-        Some(facts)
     }
 
-    /// The pipeline resolved for `pipeline`, which [`FactsCache::get`] was just
-    /// asked for, in the targets of generation `targets`.
+    /// The pipeline resolved for `pipeline`, which [`FactsCache::look`] was just
+    /// asked for, in the targets of number `targets`.
     #[inline]
-    pub(super) fn drawn(&self, pipeline: usize, targets: u64, rects: bool) -> Option<&Pipeline> {
+    pub(in crate::vklist) fn drawn(
+        &self,
+        pipeline: usize,
+        targets: u64,
+        rects: bool,
+    ) -> Option<&Pipeline> {
         let e = self.entries.get(self.at)?;
         let (t, r, p) = e.drawn.as_ref()?;
         (e.pipeline == pipeline && (*t, *r) == (targets, rects)).then_some(p)
     }
 
-    /// `p` is what [`FactsCache::drawn`] was asked for.
-    pub(super) fn drew(&mut self, pipeline: usize, targets: u64, rects: bool, p: Pipeline) {
+    /// `p` is what [`FactsCache::drawn`] was asked for. What was there before.
+    pub(in crate::vklist) fn drew(
+        &mut self,
+        pipeline: usize,
+        targets: u64,
+        rects: bool,
+        p: Pipeline,
+    ) -> Option<Drawn> {
         if let Some(e) = self.entries.get_mut(self.at)
             && e.pipeline == pipeline
         {
-            e.drawn = Some((targets, rects, p));
+            return e.drawn.replace((targets, rects, p));
         }
+        None
+    }
+}
+
+impl FactsCache {
+    /// The facts of `pipeline`, found now if this recording has not (`None`: it
+    /// is none that they are kept of).
+    #[inline]
+    pub(super) fn get(&mut self, pipeline: usize) -> Option<DrawFacts> {
+        self.look(pipeline).then(|| self.last().map(|k| k.facts))?
+    }
+
+    /// The plan of stage `i` of `pipeline`, which [`FactsCache::get`] was just
+    /// asked for.
+    #[inline]
+    pub(super) fn plan(&self, pipeline: usize, i: usize) -> Option<(Stage, &'static StagePlan)> {
+        let e = self.entries.get(self.at)?;
+        debug_assert_eq!(e.pipeline, pipeline);
+        *e.facts.plans.get(i).filter(|_| e.pipeline == pipeline)?
     }
 }
 
@@ -308,6 +396,13 @@ pub(in crate::vklist) fn quiet() -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn kept(n: usize) -> DrawKept {
+        DrawKept {
+            facts: facts(n),
+            plans: [None; PLANNED],
+        }
+    }
 
     fn facts(n: usize) -> DrawFacts {
         DrawFacts {
@@ -332,7 +427,7 @@ mod tests {
         let at = |n: usize| 0x7ff0_0000 + n * 0x180;
         for round in 0..3 {
             for n in 0..MOST {
-                c.keep(at(n), facts(n + round), [None; PLANNED]);
+                c.keep(at(n), kept(n + round));
             }
             for n in (0..MOST).rev().chain(0..MOST) {
                 assert_eq!(c.get(at(n)), Some(facts(n + round)));
@@ -340,7 +435,7 @@ mod tests {
                 assert!(c.drawn(at(n) + 1, 1, false).is_none());
             }
             if round == 1 {
-                c.keep(at(MOST), facts(7), [None; PLANNED]);
+                c.keep(at(MOST), kept(7));
                 assert_eq!(c.entries.len(), 1);
                 assert_eq!(c.get(at(MOST)), Some(facts(7)));
             }

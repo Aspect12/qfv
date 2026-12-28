@@ -35,8 +35,15 @@ const TEMPORAL_RESOLVE: &str = "c89f7bd38af4f529";
 /// ([`TEMPORAL_RESOLVE`]), followed by a compute-write -> all-shading-read
 /// barrier. Ported from dagorhir-larpiest/dagorhir 03af73832 (`draw.rs`,
 /// on Blackwell there; on every card here: one barrier a frame).
-pub(super) fn temporal_resolve_barrier(hash: &str) -> bool {
-    hash.starts_with(TEMPORAL_RESOLVE) && crate::toggled!("VICTORY_VK_TEMPORAL_RESOLVE_BARRIER", on)
+///
+/// `is`: whether it is ([`is_temporal_resolve`]).
+pub(super) fn temporal_resolve_barrier(is: bool) -> bool {
+    is && crate::toggled!("VICTORY_VK_TEMPORAL_RESOLVE_BARRIER", on)
+}
+
+/// Whether the shader of `hash` is the temporal resolve.
+pub(super) fn is_temporal_resolve(hash: &str) -> bool {
+    hash.starts_with(TEMPORAL_RESOLVE)
 }
 
 /// `VICTORY_VK_FENCE_PROGRAMS=<hash prefix>,..` (diagnostic, main 12-12,

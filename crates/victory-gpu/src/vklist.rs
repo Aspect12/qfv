@@ -111,6 +111,7 @@ pub(crate) use bind_memo::*;
 use calls::*;
 pub(crate) use counters::*;
 use describe::*;
+pub(crate) use dispatch::*;
 pub(crate) use draw::*;
 pub(crate) use execute::*;
 pub(crate) use held::*;

@@ -65,7 +65,7 @@ fn place(t: usize, i: usize, n: usize) -> usize {
 
 /// A structured view of a placed buffer: every `n` another shape (the
 /// buffer's length is part of it, as a model's buffers have).
-fn buffer_view(n: usize, at: u64) -> ([u32; 14], [u32; 16]) {
+pub(super) fn buffer_view(n: usize, at: u64) -> ([u32; 14], [u32; 16]) {
     let mut resource = [0u32; 14];
     (resource[0], resource[4], resource[6], resource[7]) = (1, 4096 + n as u32 * 16, 1, 0x1_0001);
     (resource[9], resource[11]) = (1, 1);
@@ -163,7 +163,7 @@ fn gpu_vk_dense_bench_views() {
 }
 
 /// `ID3D12GraphicsCommandList` calls the other tests have no use for.
-fn execute_indirect(l: This, signature: This, arguments: This, offset: u64) {
+pub(super) fn execute_indirect(l: This, signature: This, arguments: This, offset: u64) {
     slot::<extern "system" fn(This, This, u32, This, u64, This, u64)>(l, 0x1d8)(
         l,
         signature,
@@ -176,7 +176,7 @@ fn execute_indirect(l: This, signature: This, arguments: This, offset: u64) {
 }
 
 /// A buffer of 64 KiB of title memory at `at`.
-fn buffer(at: usize) -> This {
+pub(super) fn buffer(at: usize) -> This {
     let mut desc = [0u32; 14];
     (desc[0], desc[4], desc[6], desc[7]) = (1, 0x1_0000, 1, 0x1_0001);
     (desc[9], desc[11]) = (1, 1);
@@ -211,7 +211,7 @@ fn draw_signature() -> This {
 }
 
 /// A signature of one argument of type `kind` at `stride`.
-fn signature(kind: u32, stride: u32) -> This {
+pub(super) fn signature(kind: u32, stride: u32) -> This {
     #[repr(C)]
     struct Desc {
         stride: u32,
@@ -406,7 +406,7 @@ fn gpu_vk_dense_bench_dispatches() {
 
 /// An unordered access view that a program uses, at `offset` dwords of the table of
 /// root `slot`.
-fn table_uav(slot: u8, offset: u32) -> victory_shader::UsedResource {
+pub(super) fn table_uav(slot: u8, offset: u32) -> victory_shader::UsedResource {
     victory_shader::UsedResource {
         kind: victory_shader::ResourceType::Uav,
         root: RootType::Table,

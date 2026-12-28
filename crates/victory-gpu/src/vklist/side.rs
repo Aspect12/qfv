@@ -158,6 +158,10 @@ pub(crate) struct Side {
     /// drew with.
     pub(super) draw_facts: bool,
     pub(super) facts: FactsCache,
+    /// [`dispatch_facts_on`] for this recording, and the same of the pipelines it
+    /// dispatched with.
+    pub(super) dispatch_facts: bool,
+    pub(super) computes: FactsCache<DispatchFacts>,
     /// [`bind_memo_on`] for this recording (it was asked at every root call).
     pub(super) bind_memo: bool,
     /// The calls of this recording are named one by one: breadcrumbs
@@ -306,6 +310,8 @@ pub(crate) fn new_side(pipeline: This, kind: u32) -> Option<Side> {
         last_gfx_fast: None,
         draw_facts: false,
         facts: FactsCache::new(),
+        dispatch_facts: false,
+        computes: FactsCache::new(),
         bind_memo: false,
         tagged: false,
         cmp_pipes: PipeCache::new(),

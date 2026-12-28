@@ -41,6 +41,8 @@ impl Side {
         self.last_gfx_fast = None;
         self.draw_facts = draw_facts_on();
         self.facts.clear();
+        self.dispatch_facts = dispatch_facts_on() && self.opt && self.w28a;
+        self.computes.clear();
         self.bind_memo = bind_memo_on();
         self.tagged = victory_vk::list::card_time::on();
         self.cmp_pipes.clear();

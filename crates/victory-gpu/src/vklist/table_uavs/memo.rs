@@ -12,7 +12,14 @@
 //!   handle's key is the handle ([`texture`]). The texture itself is asked for each
 //!   time: it comes and goes.
 //!
-//! `VICTORY_VK_TABLE_UAV_MEMO` (on; `=0`: every view is read anew, as before).
+//! - A view at a texture handle, and one of a resource object, is an entry of the
+//!   views' table, and its record names the entry and its generation. While the
+//!   entry has that generation the view is the same, and so are the resource it
+//!   names, its memory and its kind ([`entry`]). (Nearly every texture that the
+//!   title writes is at a handle.)
+//!
+//! `VICTORY_VK_TABLE_UAV_MEMO` (on; `=0`: every view is read anew, as before);
+//! `VICTORY_VK_TABLE_UAV_ENTRIES` (on; `=0`: every entry is).
 
 use std::cell::Cell;
 
@@ -25,6 +32,22 @@ pub(super) fn on() -> bool {
     crate::toggled!("VICTORY_VK_TABLE_UAV_MEMO", on)
 }
 
+#[inline]
+fn entries_on() -> bool {
+    crate::toggled!("VICTORY_VK_TABLE_UAV_ENTRIES", on)
+}
+
+/// What the view of a table entry names.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct Named {
+    /// The texture it is an unordered access view of.
+    pub(super) texture: Option<TexKey>,
+    /// The buffer range that a program writes through it.
+    pub(super) written: Option<(u64, u64)>,
+}
+
+const ENTRIES: usize = 256;
+
 const SHAPES: usize = 128;
 const TEXTURES: usize = 256;
 
@@ -34,6 +57,12 @@ type Shape = (u32, u64, u64);
 
 std::thread_local! {
     static BY_SHAPE: [Cell<Shape>; SHAPES] = const { [const { Cell::new((0, 0, 0)) }; SHAPES] };
+    /// By the record's key (never 0: an entry's generation is not).
+    static BY_ENTRY: [Cell<(u64, Named)>; ENTRIES] = const {
+        [const {
+            Cell::new((0, Named { texture: None, written: None }))
+        }; ENTRIES]
+    };
     /// By the record's key (never 0: its kind is in it).
     static BY_RECORD: [Cell<(u64, TexKey)>; TEXTURES] =
         const { [const { Cell::new((0, TexKey::Handle(0))) }; TEXTURES] };
@@ -73,6 +102,56 @@ pub(super) fn texture(words: [u32; 3]) -> Option<TexKey> {
         let texture = key_of(&view_of_words(words)?)?;
         slot.set((key, texture));
         Some(texture)
+    })
+}
+
+/// What the view of the table entry that record `words` names is of, or `None`:
+/// it is no entry's record, the entry is gone, or it cannot be kept.
+#[inline]
+pub(super) fn entry(words: [u32; 3]) -> Option<Named> {
+    use crate::descriptor::{RecordKind, VIEW_TAG, entry_live, record_kind};
+    let [tag, i, generation] = words;
+    if tag != VIEW_TAG
+        || generation == 0
+        || record_kind(words) != RecordKind::Entry
+        || entry_live(i) != generation
+        || !entries_on()
+    {
+        return None;
+    }
+    let key = record_key(words);
+    BY_ENTRY.with(|all| {
+        let slot = &all[(key.wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 56) as usize % ENTRIES];
+        let (held, named) = slot.get();
+        if held == key {
+            return Some(named);
+        }
+        let named = named_by(&view_of_words(words)?)?;
+        slot.set((key, named));
+        Some(named)
+    })
+}
+
+/// What `view` names (`None`: it may name something else later).
+fn named_by(view: &View) -> Option<Named> {
+    use crate::vk_tex::mips::is_handle;
+    let texture = match view {
+        View::Unordered(resource, ..) if *resource != 0 => {
+            crate::resource::texture_memory(*resource as crate::object::This).map(|(data, _)| {
+                if is_handle(data as u64) {
+                    TexKey::Handle(data as u64)
+                } else {
+                    TexKey::Resource(*resource)
+                }
+            })
+        }
+        // (Its resource is made when it is first asked for: not kept until then.)
+        View::Placed(true, resource, _) if resource[0] != 1 => Some(key_of(view)?),
+        _ => None,
+    };
+    Some(Named {
+        texture,
+        written: written_by(view),
     })
 }
 

@@ -369,18 +369,16 @@ pub(super) fn twin_uses(
     back: &mut Vec<Arc<VkTexture>>,
 ) -> TwinUses {
     let mut uses = (Vec::new(), Vec::new());
-    twin_uses_into(roots, shaders, back, &mut uses, false);
+    twin_uses_into(roots, TableUavs::Of(shaders, false), back, &mut uses);
     uses
 }
 
-/// [`twin_uses`] into `uses` (both cleared first, their room kept), walked
-/// as [`each_table_uav`] does with `opt`.
+/// [`twin_uses`] of `uavs` into `uses` (both cleared first, their room kept).
 pub(super) fn twin_uses_into(
     roots: &[Root],
-    shaders: &[Arc<crate::pipeline::Shader>],
+    uavs: TableUavs,
     back: &mut Vec<Arc<VkTexture>>,
     uses: &mut TwinUses,
-    opt: bool,
 ) {
     use crate::vk_tex::twin::Planes;
     let (out, pooled) = uses;
@@ -392,16 +390,17 @@ pub(super) fn twin_uses_into(
     if !twins_on && !alias_on && !back_on {
         return;
     }
-    each_table_uav(shaders, opt, |slot, offset| {
+    uavs.each(|slot, offset| {
         let Some((found, tex)) = table_uav_texture(roots, slot, offset) else {
             return;
         };
         crate::vk_texback::note(back, &tex);
-        if alias_on {
-            let img = tex.texture();
-            if img.alias().is_some() && !pooled.iter().any(|o| Arc::ptr_eq(o, &img)) {
-                pooled.push(img);
-            }
+        // (Few are pooled: no reference to the others.)
+        if alias_on
+            && let Some(img) = tex.texture_if(|i| i.alias().is_some())
+            && !pooled.iter().any(|o| Arc::ptr_eq(o, &img))
+        {
+            pooled.push(img);
         }
         if !twins_on {
             return;
