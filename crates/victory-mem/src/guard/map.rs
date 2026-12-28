@@ -185,6 +185,14 @@ impl Slab {
         let _ = n;
     }
 
+    /// Asks for all of entry `n`.
+    #[inline]
+    pub(super) fn prefetch_all(&self, n: u32) {
+        if let Some(at) = n.checked_sub(1) {
+            super::prefetch_guard(self.cell(at));
+        }
+    }
+
     /// An entry for `g`, counted from 0.
     fn put(&mut self, g: PageGuard) -> u32 {
         if let Some(at) = self.free.pop() {

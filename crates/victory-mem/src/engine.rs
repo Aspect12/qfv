@@ -111,6 +111,8 @@ pub mod p99;
 #[cfg(all(test, not(loom)))]
 mod p99_tests;
 pub mod prearm;
+#[cfg(all(test, not(loom)))]
+mod release_bench;
 mod tex_bypass;
 #[cfg(test)]
 mod watch_bench;

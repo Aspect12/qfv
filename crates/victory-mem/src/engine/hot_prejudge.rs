@@ -259,6 +259,13 @@ struct PrejudgeScratch {
     fx_tex: Vec<Range>,
 }
 
+#[cfg(test)]
+thread_local! {
+    /// The calling thread's kept effects are the shipped build's, without the
+    /// count of an arena's written bytes that tests read (the benches).
+    pub(super) static AS_SHIPPED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
 thread_local! {
     static PREJUDGE_SCRATCH: std::cell::RefCell<PrejudgeScratch> =
         std::cell::RefCell::new(PrejudgeScratch::default());
@@ -725,6 +732,9 @@ impl Engine {
         }
         #[cfg(test)]
         {
+            if AS_SHIPPED.get() {
+                return self.kept_effects_lean_prod(kept, true);
+            }
             let (runs, groups, group_pages) = Self::kept_groups(kept);
             let need: Vec<bool> = vec![true; groups.len()];
             let (mut backed, mut aliases, mut ends) = (Vec::new(), Vec::new(), Vec::new());

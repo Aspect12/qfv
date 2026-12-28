@@ -74,6 +74,9 @@ use crate::final_class::FinalUnits;
 use crate::own::CopyBackPlan;
 use crate::{PhysPage, PhysRange, Range, TextureId};
 
+pub(crate) mod arm_walk;
+#[cfg(all(test, not(loom)))]
+mod arm_walk_tests;
 #[cfg(test)]
 mod hot_pf_tests;
 mod map;
@@ -600,8 +603,44 @@ struct JudgeScratch {
     entries: Vec<u32>,
 }
 
+/// Buffers of [`GuardTable::after_push_kept`], kept for their capacity.
+#[derive(Default)]
+struct ArmScratch {
+    /// The pages of the pushed runs, then those of the kept ones: each once
+    /// where runs of it come together, and those runs' places in their list.
+    pages: Vec<PhysPage>,
+    runs: Vec<(u32, u32)>,
+    /// How many of them are the pushed runs'.
+    pushed: usize,
+    /// The kept runs' pages ascend, each once.
+    kept_in_order: bool,
+    /// Entries ([`map::Slab::entries`]).
+    at: Vec<u32>,
+    /// The kept pages with nothing to change.
+    kept: Vec<arm_walk::KeptPage>,
+}
+
+impl ArmScratch {
+    fn group(&mut self, pushed: &[PhysRange], kept: &[PhysRange]) {
+        self.pages.clear();
+        self.runs.clear();
+        for runs in [pushed, kept] {
+            self.pushed = self.pages.len();
+            let mut at = 0;
+            for of_page in runs.chunk_by(|a, b| a.page == b.page) {
+                let end = at + of_page.len() as u32;
+                self.pages.push(of_page[0].page);
+                self.runs.push((at, end));
+                at = end;
+            }
+        }
+        self.kept_in_order = self.pages[self.pushed..].is_sorted_by(|a, b| a < b);
+    }
+}
+
 thread_local! {
     static JUDGE_SCRATCH: std::cell::Cell<JudgeScratch> = std::cell::Cell::default();
+    static ARM_SCRATCH: std::cell::Cell<ArmScratch> = std::cell::Cell::default();
 }
 
 /// The units whose hashes differ.
@@ -790,9 +829,7 @@ impl PageGuard {
             self.hist = [0; WL];
         } else {
             let d = d as usize;
-            for i in (d..WL).rev() {
-                self.hist[i] = self.hist[i - d];
-            }
+            self.hist.copy_within(..WL - d, d);
             for h in &mut self.hist[..d] {
                 *h = 0;
             }
@@ -930,6 +967,11 @@ struct SortedPageSet {
     set: HashSet<PhysPage>,
     sorted: Vec<PhysPage>,
     dirty: bool,
+    /// Mend `sorted` by what changed ([`arm_walk`]): the pages `added`, and
+    /// whether any is `gone`; else every change has it made again.
+    merge: bool,
+    added: Vec<PhysPage>,
+    gone: bool,
 }
 
 impl SortedPageSet {
@@ -941,7 +983,11 @@ impl SortedPageSet {
     #[inline]
     fn insert(&mut self, p: PhysPage) -> bool {
         if self.set.insert(p) {
-            self.dirty = true;
+            if self.merge {
+                self.added.push(p);
+            } else {
+                self.dirty = true;
+            }
             true
         } else {
             false
@@ -951,7 +997,11 @@ impl SortedPageSet {
     #[inline]
     fn remove(&mut self, p: &PhysPage) -> bool {
         if self.set.remove(p) {
-            self.dirty = true;
+            if self.merge {
+                self.gone = true;
+            } else {
+                self.dirty = true;
+            }
             true
         } else {
             false
@@ -963,6 +1013,33 @@ impl SortedPageSet {
         self.set.iter()
     }
 
+    /// The pages, ascending.
+    fn in_order(&mut self) -> &[PhysPage] {
+        if self.dirty {
+            self.sorted.clear();
+            self.sorted.extend(self.set.iter().copied());
+            self.sorted.sort_unstable();
+            self.dirty = false;
+        }
+        let gone = std::mem::take(&mut self.gone);
+        if gone {
+            self.sorted.retain(|p| self.set.contains(p));
+            self.added.retain(|p| self.set.contains(p));
+        }
+        if !self.added.is_empty() {
+            self.added.sort_unstable();
+            self.sorted.append(&mut self.added);
+            // (Two runs in order: the stable sort merges them.)
+            self.sorted.sort();
+            if gone {
+                // One that went and came back.
+                self.sorted.dedup();
+            }
+        }
+        debug_assert_eq!(self.sorted.len(), self.set.len());
+        &self.sorted
+    }
+
     /// Visits every page in ascending order; removes pages where `f` returns
     /// `false` in place so `self.sorted` stays sorted without setting `dirty`.
     #[inline]
@@ -970,12 +1047,7 @@ impl SortedPageSet {
         if self.set.is_empty() {
             return;
         }
-        if self.dirty {
-            self.sorted.clear();
-            self.sorted.extend(self.set.iter().copied());
-            self.sorted.sort_unstable();
-            self.dirty = false;
-        }
+        self.in_order();
         let set = &mut self.set;
         self.sorted.retain(|&p| {
             if f(p) {
@@ -1034,6 +1106,8 @@ struct Inner {
     /// [`rest_now`] ticks (0: off).
     rest_pages: SortedPageSet,
     rest_ticks: u32,
+    /// How [`GuardTable::after_push_kept`] walks its pages.
+    walks: arm_walk::Walks,
 }
 
 /// Changes a page's protection, keeping `guarded_pages` exact.
@@ -1633,10 +1707,14 @@ impl GuardTable {
     pub fn new() -> GuardTable {
         let open = std::sync::Arc::new(watch::OpenSlots::default());
         let watch = watch::WatchSet::with_open(std::sync::Arc::clone(&open));
+        let walks = arm_walk::Walks::from_env();
         GuardTable {
             inner: Mutex::new(Inner {
                 pages: GuardPages::default(),
-                hot_pages: SortedPageSet::default(),
+                hot_pages: SortedPageSet {
+                    merge: walks.merge,
+                    ..SortedPageSet::default()
+                },
                 sub: 0,
                 frame: None,
                 sub_frame: None,
@@ -1651,7 +1729,11 @@ impl GuardTable {
                 w28b_force: None,
                 armed_final_force: None,
                 remap: remap_modes_env(),
-                rest_pages: SortedPageSet::default(),
+                rest_pages: SortedPageSet {
+                    merge: walks.merge,
+                    ..SortedPageSet::default()
+                },
+                walks,
                 rest_ticks: card_rest_ticks_env(),
             }),
             open,
@@ -1683,6 +1765,17 @@ impl GuardTable {
     /// process-wide switch is (tests).
     pub fn force_w28b(&self, on: bool) {
         self.lock().w28b_force = Some(on);
+    }
+
+    /// This table's walks of the arm ([`arm_walk`]; tests and benches). Before
+    /// any unit is hot.
+    #[cfg(test)]
+    pub(crate) fn force_walks(&self, walks: arm_walk::Walks) {
+        let mut inner = self.lock();
+        assert!(inner.hot_pages.is_empty() && inner.rest_pages.is_empty());
+        inner.walks = walks;
+        inner.hot_pages.merge = walks.merge;
+        inner.rest_pages.merge = walks.merge;
     }
 
     /// This table's [`keep_open_on`] rule, whatever the process-wide one is.
@@ -2079,6 +2172,9 @@ impl GuardTable {
     ) -> (Vec<GuardOp>, Vec<PhysRange>, Vec<PhysRange>) {
         let mut raw: Vec<(PhysPage, u16)> = Vec::with_capacity(backed.len() + pushed.len());
         let mut hot_runs: Vec<PhysRange> = Vec::new();
+        // The pages the runs are on, before the lock is taken.
+        let mut sc = ARM_SCRATCH.take();
+        sc.group(pushed, kept);
         let mut inner = self.lock();
         let Inner {
             pages,
@@ -2095,8 +2191,10 @@ impl GuardTable {
             rest_pages,
             rest_ticks,
             w28b_force,
+            walks,
             ..
         } = &mut *inner;
+        let walks = *walks;
         let w28 = w28b_force.unwrap_or_else(crate::w28b::on);
         let rule = HotRule::now(keep_force.unwrap_or_else(keep_open_on));
         // H18b-C: the streak re-arm in force, and its budget for this pass.
@@ -2133,8 +2231,27 @@ impl GuardTable {
         // re-armed at the last submission. (Before the pushes below, so a
         // unit that turns hot now starts its countdown at the full value.)
         if age_now && !hot_pages.is_empty() {
+            // (The streak's re-arm has a budget, spent unit by unit.)
+            let wide = walks.wide && !rearm_on;
+            sc.at.clear();
+            if walks.once
+                && let GuardMap::Slab(slab) = &pages.map
+            {
+                slab.entries(hot_pages.in_order(), &mut sc.at);
+            }
+            let mut k = 0;
             hot_pages.retain_sorted(|p| {
-                let Some(g) = pages.get_mut(&p).filter(|g| g.hot != 0) else {
+                let found = match (&mut pages.map, sc.at.get(k)) {
+                    (GuardMap::Slab(slab), Some(&n)) => {
+                        if let Some(&next) = sc.at.get(k + arm_walk::AHEAD) {
+                            slab.prefetch_all(next);
+                        }
+                        slab.entry(n)
+                    }
+                    (map, _) => map.get_mut(&p),
+                };
+                k += 1;
+                let Some(g) = found.filter(|g| g.hot != 0) else {
                     return false;
                 };
                 g.roll(now);
@@ -2145,6 +2262,15 @@ impl GuardTable {
                 } else {
                     g.hist[0]
                 };
+                if wide {
+                    let aged = arm_walk::age_page(g, since_rearm, rule);
+                    c.hot_units -= u64::from(aged.cooled.count_ones());
+                    g.changed_frame = 0;
+                    if aged.rearm != 0 {
+                        raw.push((p, aged.rearm));
+                    }
+                    return g.hot != 0;
+                }
                 let mut rearm = 0u16;
                 for u in 0..N {
                     let bit = 1u16 << u;
@@ -2298,7 +2424,27 @@ impl GuardTable {
                 raw.push((r.page, arm));
             }
         };
-        if w28 {
+        // Every entry the runs need, found at once; none is added or removed
+        // from here on.
+        let once = walks.once && w28 && matches!(pages.map, GuardMap::Slab(_));
+        sc.at.clear();
+        if let GuardMap::Slab(slab) = &mut pages.map
+            && once
+        {
+            slab.entries(&sc.pages, &mut sc.at);
+            for (k, &(lo, hi)) in sc.runs[..sc.pushed].iter().enumerate() {
+                if let Some(&next) = sc.at[..sc.pushed].get(k + arm_walk::AHEAD) {
+                    slab.prefetch_all(next);
+                }
+                if let Some(g) = slab.entry(sc.at[k]) {
+                    for r in &pushed[lo as usize..hi as usize] {
+                        push_run(g, r);
+                    }
+                }
+            }
+            let reused = pushed.len() - sc.pushed;
+            crate::w28b::add(true, crate::w28b::C_TABLE_REUSED, reused as u64);
+        } else if w28 {
             let mut reused = 0u64;
             let mut i = 0;
             while i < pushed.len() {
@@ -2329,15 +2475,47 @@ impl GuardTable {
         // and the `unkept` scan), and unchanged open hot runs skip `push_run`.
         let mut unkept: Vec<PhysRange> = Vec::new();
         let mut any_fin_pending = false;
+        sc.kept.clear();
         {
             let mut i = 0;
+            let mut k = sc.pushed;
             while i < kept.len() {
                 let page = kept[i].page;
-                let mut j = i + 1;
-                while j < kept.len() && kept[j].page == page {
-                    j += 1;
-                }
-                if let Some(g) = pages.get_mut(&page) {
+                let (j, found) = match &mut pages.map {
+                    GuardMap::Slab(slab) if once => (sc.runs[k].1 as usize, slab.entry(sc.at[k])),
+                    map => {
+                        let mut j = i + 1;
+                        while j < kept.len() && kept[j].page == page {
+                            j += 1;
+                        }
+                        (j, map.get_mut(&page))
+                    }
+                };
+                k += 1;
+                if let Some(g) = found {
+                    // Nothing to do for any of the page's runs, nearly always.
+                    if once && g.fin.pending == 0 && g.protect == Protect::WriteGuard {
+                        // (Whole units, ascending: as the carry has them.)
+                        let (mut mask, mut plain) = (0u16, true);
+                        for r in &kept[i..j] {
+                            let units = unit_mask(r.offset, r.len);
+                            plain &= (r.offset | r.len) % UNIT == 0 && units > mask;
+                            mask |= units;
+                        }
+                        if g.armed & mask == 0 && g.hot & mask == mask {
+                            let open = g.hot & !g.armed;
+                            sc.kept.push(arm_walk::KeptPage {
+                                runs: (i as u32, j as u32),
+                                hot: g.hot,
+                                open,
+                                same: plain
+                                    && open == mask
+                                    && arm_walk::runs_of(mask) as usize == j - i,
+                            });
+                            i = j;
+                            continue;
+                        }
+                    }
                     if g.fin.pending == 0 && g.protect == Protect::WriteGuard {
                         for r in &kept[i..j] {
                             let mask = unit_mask(r.offset, r.len);
@@ -2428,11 +2606,37 @@ impl GuardTable {
 
         // The hot units that are open now go into the next submission.
         if !hot_pages.is_empty() {
+            // The kept pages, in the hot ones' order. (Neither the rest above
+            // nor another page's runs change their masks.)
+            let mut known = (sc.kept.iter())
+                .map(|k| (kept[k.runs.0 as usize].page, *k))
+                .peekable();
+            if !sc.kept_in_order {
+                known.by_ref().for_each(drop);
+            }
+            hot_runs.reserve(kept.len() + kept.len() / 8);
+            // Kept runs that go into the list as they are.
+            let mut copied = 0..0usize;
             hot_pages.retain_sorted(|p| {
-                let Some(g) = pages.get(&p).filter(|g| g.hot != 0) else {
-                    return false;
+                while known.next_if(|k| k.0 < p).is_some() {}
+                let (hot, open) = match known.next_if(|k| k.0 == p) {
+                    Some((_, k)) if k.same => {
+                        let (lo, hi) = (k.runs.0 as usize, k.runs.1 as usize);
+                        if copied.end != lo {
+                            hot_runs.extend_from_slice(&kept[copied.clone()]);
+                            copied.start = lo;
+                        }
+                        copied.end = hi;
+                        return true;
+                    }
+                    Some((_, k)) => (k.hot, k.open),
+                    None => pages.get(&p).map_or((0, 0), |g| (g.hot, g.hot & !g.armed)),
                 };
-                for_each_unit_run(g.hot & !g.armed, |first, n| {
+                if hot == 0 {
+                    return false;
+                }
+                hot_runs.extend_from_slice(&kept[std::mem::take(&mut copied)]);
+                for_each_unit_run(open, |first, n| {
                     hot_runs.push(PhysRange {
                         page: p,
                         offset: first * UNIT,
@@ -2441,6 +2645,7 @@ impl GuardTable {
                 });
                 true
             });
+            hot_runs.extend_from_slice(&kept[copied]);
         }
 
         // Every arm above is the OS truth for a watched unit too.
@@ -2451,6 +2656,7 @@ impl GuardTable {
             *sub += 1;
         }
         drop(inner);
+        ARM_SCRATCH.set(sc);
         (merge_ops(raw, Protect::WriteGuard), hot_runs, unkept)
     }
 
