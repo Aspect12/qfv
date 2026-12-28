@@ -132,6 +132,7 @@ Common switches:
 | `VICTORY_SHADER_RAY_GUARD=0` | Give ray queries rays that Vulkan has no meaning for (not a number, or between two ends the wrong way round) as they are; without it they miss |
 | `VICTORY_WAVE_IDLE_LOOPS=0` | Let a console wave without a live lane into loops that only scalars end, where a wave64 program is run as two host waves |
 | `VICTORY_VK_DRIVER_CACHE_RESET=0` | Keep an NVIDIA pipeline cache of 3.8 GB or more at startup (removed by default: past 4 GiB the driver finds no new pipeline in it) |
+| `VICTORY_VK_SKIP_BAD=0` | Make the compute shaders that `victory warm` found to crash or hang this graphics driver (`pipelines\vk\warm-bad.txt` in the cache directory) all the same. By default the game leaves them out, and what they draw is missing |
 | `VICTORY_VK_CLASS_C_GPU_DETILE=0` | Read tiled textures in the title's card memory (class C) back over PCIe and untile them on the CPU, as up to v0.4.1, not in a compute shader on the card. Much slower where CPU reads of card memory are slow (30–100 MB/s on some systems) |
 | `VICTORY_VK_TEX_LAYOUT_MEMO=0` | Work a texture description's size and layouts out each time the game asks, not once |
 | `VICTORY_VK_MIPS_ASYNC_RETIRE=0` | Give back what a released streamed texture held on the game's thread, not on `vk-mips-retire` |
