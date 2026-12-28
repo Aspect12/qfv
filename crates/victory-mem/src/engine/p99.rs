@@ -30,12 +30,15 @@
 //!   inside a wide one ([`NAME_COVER_MIN`]) of the same call. Root views run to
 //!   the end of their home, GiBs, in nearly every list, and each walked the
 //!   named bits of all of it again.
+//! - `VICTORY_MEM_CLAIM_MERGE`: a claim finds the carried hot runs on its pages
+//!   by one walk of both lists. It searched its pages for every hot run, a
+//!   thousand and more, and made the carry anew though it hardly ever took one.
 //!
 //! Each gives the same answer as the code it stands in for.
 
 use std::sync::OnceLock;
 
-use crate::PhysRange;
+use crate::{PhysPage, PhysRange};
 
 fn on(cell: &OnceLock<bool>, name: &str) -> bool {
     *cell.get_or_init(|| std::env::var(name).map_or(true, |v| v.trim() != "0"))
@@ -79,6 +82,12 @@ pub fn name_cover_on() -> bool {
     }
     static ON: OnceLock<bool> = OnceLock::new();
     on(&ON, "VICTORY_MEM_NAME_COVER")
+}
+
+/// `VICTORY_MEM_CLAIM_MERGE` (default on).
+pub fn claim_merge_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    on(&ON, "VICTORY_MEM_CLAIM_MERGE")
 }
 
 #[cfg(test)]
@@ -134,4 +143,94 @@ pub(super) fn merge_unkept(runs: &mut Vec<PhysRange>, mut back: Vec<PhysRange>) 
         runs.push(r);
     }
     runs.extend(back);
+}
+
+/// Takes out of `hot` the runs that touch a unit of `units` (the claim's, by
+/// page) on a page not in `unbacked` (sorted). Both keep their order.
+pub(super) fn take_claimed(
+    hot: &mut Vec<PhysRange>,
+    units: &[(PhysPage, u16)],
+    unbacked: &[PhysPage],
+) -> Vec<PhysRange> {
+    let mut taken = Vec::new();
+    // The first of `units` not below the run's page. The hot runs ascend, but
+    // for a start over where the resting units' runs end.
+    let (mut k, mut last) = (0, None);
+    hot.retain(|r| {
+        if last > Some(r.page) {
+            k = 0;
+        }
+        last = Some(r.page);
+        while units.get(k).is_some_and(|u| u.0 < r.page) {
+            k += 1;
+        }
+        let on = units
+            .get(k)
+            .is_some_and(|u| u.0 == r.page && u.1 & crate::guard::unit_mask(r.offset, r.len) != 0)
+            && unbacked.binary_search(&r.page).is_err();
+        if on {
+            taken.push(*r);
+        }
+        !on
+    });
+    taken
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{PAGE, SectionId};
+
+    /// The claimed runs and the rest are those a search of each run finds, in
+    /// their order, for a carry with resting runs before the hot ones.
+    #[test]
+    fn p99_a_claim_takes_the_hot_runs_a_search_finds() {
+        let mut x = 0x9e37_79b9_7f4a_7c15u64;
+        let mut below = |n: u64| {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            x % n
+        };
+        let pg = |n: u64| PhysPage {
+            section: SectionId(1 + n as u32 / 40),
+            page: n as u32 % 40,
+        };
+        let mut taken_n = 0;
+        for _ in 0..2000 {
+            let mut hot = Vec::new();
+            for _ in 0..2 {
+                let from = hot.len();
+                for _ in 0..below(40) {
+                    let unit = below(16);
+                    let units = 1 + below(16 - unit);
+                    hot.push(PhysRange {
+                        page: pg(below(80)),
+                        offset: (unit * PAGE / 16) as u32,
+                        len: (units * PAGE / 16) as u32,
+                    });
+                }
+                hot[from..].sort_unstable_by_key(|r| (r.page, r.offset));
+            }
+            let mut units = Vec::new();
+            for n in 0..80 {
+                match below(6) {
+                    0 => units.push((pg(n), u16::MAX)),
+                    1 => units.push((pg(n), 0x0ff0)),
+                    _ => {}
+                }
+            }
+            units.sort_unstable();
+            let unbacked: Vec<_> = (units.iter().map(|u| u.0))
+                .filter(|_| below(6) == 0)
+                .collect();
+            let (on, off): (Vec<_>, Vec<_>) = hot.iter().copied().partition(|r| {
+                super::super::claims_hot_run(&units, r) && unbacked.binary_search(&r.page).is_err()
+            });
+            assert_eq!(take_claimed(&mut hot, &units, &unbacked), on);
+            assert_eq!(hot, off);
+            taken_n += on.len();
+        }
+        assert!(taken_n > 5000);
+    }
 }
