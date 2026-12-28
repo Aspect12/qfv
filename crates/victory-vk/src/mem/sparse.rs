@@ -32,7 +32,10 @@
 //! - Sparse buffers take device-local memory only (Q2): cold pages give
 //!   back their backing and become CPU memory again; they don't spill.
 
+mod extents;
+pub(crate) mod fill_lane;
 pub mod hold;
+pub(crate) mod land;
 pub mod later;
 pub(crate) mod many;
 mod spare;
@@ -206,6 +209,8 @@ pub struct SparsePool {
     hold: hold::Hold,
     /// Blocks made ahead of need ([`spare`]).
     spares: spare::Spares,
+    /// The blocks' own buffers ([`fill_lane`]).
+    fill: fill_lane::Buffers,
 }
 
 /// H30 (`VICTORY_VK_SPARSE_NARROW_WAIT`, on by default; `=0` / `off` the old
@@ -545,7 +550,7 @@ pub fn take_flush_report() -> String {
     format!(
         "n={} runs={} pages={} pruned={} remaps={} lock={:.0} call={:.0} zero={}/{} \
          blocks[cushion_mb={} fill_pm={} made={} make_ms={:.1} make_max_ms={:.2} freed={} \
-         free_ms={:.1} free_max_ms={:.2} kept={}]",
+         free_ms={:.1} free_max_ms={:.2} kept={}] land_by_runs=[{}]",
         s[0],
         s[1],
         s[2],
@@ -564,6 +569,7 @@ pub fn take_flush_report() -> String {
         k[BS_FREED_NS] as f64 / 1e6,
         k[BS_FREED_MAX] as f64 / 1e6,
         k[BS_KEPT],
+        land::take_report(),
     )
 }
 
@@ -595,6 +601,8 @@ fn block_stat(n: usize, ns: usize, max: usize, took: u64) {
 #[derive(Default)]
 pub struct EmptyBlocks {
     blocks: Vec<vk::DeviceMemory>,
+    /// The buffers over them ([`fill_lane`]).
+    buffers: Vec<vk::Buffer>,
     /// The pool's [`SparsePool::bytes`] without them, for the log.
     left: (u64, u64),
 }
@@ -604,6 +612,10 @@ impl EmptyBlocks {
     pub fn free(self, device: &ash::Device) -> u64 {
         use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
         let bytes = self.blocks.len() as u64 * block_bytes();
+        for &b in &self.buffers {
+            // SAFETY: as the memory below.
+            unsafe { device.destroy_buffer(b, None) };
+        }
         for &mem in &self.blocks {
             let t0 = Instant::now();
             crate::vram::mem_freed(mem);
@@ -1070,6 +1082,12 @@ impl BindCall {
         // H28: on the card timeline's host intervals (window only).
         crate::list::card_gap::host(crate::list::card_gap::Host::BindSparse, t_call);
         crate::list::card_gap::waits::bind_sent(self.value, self.what);
+        land::sent(
+            self.value,
+            self.binds.len(),
+            self.binds.iter().map(|b| b.size / PAGE).sum(),
+            matches!(self.what, BindWhat::RemapWaits | BindWhat::RemapFull),
+        );
         r.map_err(|r| Error::vk("vkQueueBindSparse", r))
     }
 }
@@ -1258,6 +1276,7 @@ impl SparsePool {
             remapped: Vec::new(),
             hold: hold::Hold::new(hold::sparse_hold_on()),
             spares: spare::Spares::default(),
+            fill: fill_lane::Buffers::default(),
         };
         // From here `pool` owns the handles: an error path destroys it.
         if pretouch_wanted(
@@ -1371,10 +1390,25 @@ impl SparsePool {
     }
 
     /// A backing for each of `pages` (the engine's `plan.back`), in order:
-    /// reclaimed backings from the busiest block first, then new ones from
-    /// blocks allocated as needed. Queues no binds.
+    /// reclaimed backings from the busiest block first (many: from the longest
+    /// free stretches, [`extents`]), then new ones from blocks allocated as
+    /// needed. Queues no binds.
     pub fn back(&mut self, dev: &Device, pages: &[PhysPage]) -> Result<Vec<(PhysPage, Backing)>> {
         let mut out: Vec<(PhysPage, Backing)> = Vec::with_capacity(pages.len());
+        // Many pages: the longest stretches first ([`extents`]). What is left
+        // after that needs new blocks.
+        if extents::wanted(pages.len()) {
+            let plan = extents::plan(&self.free_by_block, pages.len());
+            extents::take(&mut self.free_by_block, &plan);
+            let taken = (plan.iter()).flat_map(|e| {
+                (e.start..e.start + e.len).map(|page| Backing {
+                    block: e.block,
+                    page,
+                })
+            });
+            out.extend(pages.iter().copied().zip(taken));
+            self.free_count -= out.len();
+        }
         // The busiest block stays that until its last page is taken, so the
         // blocks are looked over once, not once a page (hundreds of blocks,
         // up to a thousand pages a release).
@@ -1386,7 +1420,7 @@ impl SparsePool {
             .map(|(i, v)| Reverse((v.len(), i)))
             .collect();
         let mut at = order.pop().map(|Reverse((_, i))| i);
-        for &p in pages {
+        for &p in &pages[out.len()..] {
             let b = loop {
                 let Some(block) = at else {
                     match self.new_block(dev) {
@@ -1854,6 +1888,7 @@ impl SparsePool {
             // All pages of block `i` are in `free_by_block`: every alias was
             // zero-bound, and its release epoch has retired on the card.
             out.blocks.extend(self.blocks[i].take());
+            out.buffers.extend(self.fill.take(i));
             self.free_by_block[i].clear();
             self.free_by_block[i].shrink_to_fit();
             self.live_blocks -= 1;
@@ -1987,6 +2022,9 @@ impl SparsePool {
         // SAFETY: ours, and idle (callers wait before destroying).
         unsafe {
             dev.device.destroy_buffer(self.buffer, None);
+            for b in self.fill.drain() {
+                dev.device.destroy_buffer(b, None);
+            }
             for m in self.blocks.iter().flatten() {
                 crate::vram::mem_freed(*m);
                 dev.device.free_memory(*m, None);
@@ -2013,6 +2051,9 @@ pub(crate) mod tests {
 
     const SECOND: u64 = 1_000_000_000;
     const SHORT: u64 = 100_000_000;
+
+    mod bind_bench;
+    mod fill_buffers;
 
     /// One pool for the test binary (its pre-touch takes ~1.5 s), taken by
     /// one test at a time. Each test uses its own addresses and sections.
@@ -2132,6 +2173,7 @@ pub(crate) mod tests {
             remapped: Vec::new(),
             hold: hold::Hold::new(false),
             spares: spare::Spares::default(),
+            fill: fill_lane::Buffers::default(),
         };
         assert_eq!(pool.bytes(), (3 * block_bytes(), 5 * PAGE));
         std::mem::forget(pool); // no handles to destroy: nothing was made
@@ -2205,6 +2247,7 @@ pub(crate) mod tests {
             remapped: Vec::new(),
             hold: hold::Hold::new(false),
             spares: spare::Spares::default(),
+            fill: fill_lane::Buffers::default(),
         };
         for page in [9, 3, 7, 4, 5, 8] {
             pool.push_free(Backing { block: 1, page });
@@ -2689,6 +2732,7 @@ pub(crate) mod tests {
             remapped: Vec::new(),
             hold: hold::Hold::new(false),
             spares: spare::Spares::default(),
+            fill: fill_lane::Buffers::default(),
         }
     }
 
