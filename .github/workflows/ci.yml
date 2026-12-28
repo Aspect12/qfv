@@ -75,9 +75,12 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           key: ws-tests
-      # Skip tests that require a physical Vulkan 1.4 GPU on headless CI runners.
+      # Skip tests that require a physical Vulkan 1.4 GPU on headless CI runners,
+      # and keep real-time `serial_*` tests out of the parallel pass.
       - name: Run CPU test suite
-        run: cargo test --workspace --locked -- --skip ::gpu_ --skip ::vk_gpu_ --skip ::warp_
+        run: cargo test --workspace --locked -- --skip ::gpu_ --skip ::vk_gpu_ --skip ::warp_ --skip ::serial_
+      - name: Run serial CPU tests
+        run: cargo test --workspace --locked -- ::serial_ --test-threads=1
 
   launcher:
     name: Launcher (Clippy & Tests)
