@@ -152,11 +152,21 @@ pub(super) fn v5_on(xg: &XlatGpu) -> bool {
     crate::toggled!("VICTORY_VK_GPU_DESC_XLAT_V5", on) && on(xg)
 }
 
+/// Every slot counts as the ring's (a test process has no ring).
+#[cfg(test)]
+pub(super) static ALL_RING: AtomicBool = AtomicBool::new(false);
+
 /// Sets the sweep's range to the ring's slots of the claimed heap (once:
 /// the ring does not move; before it is known no slot is in it).
 pub(super) fn set_ring(xg: &XlatGpu, heap: &Heap, slots: u32) {
     static SET: AtomicBool = AtomicBool::new(false);
     if SET.load(Relaxed) {
+        return;
+    }
+    #[cfg(test)]
+    if ALL_RING.load(Relaxed) {
+        SET.store(true, Relaxed);
+        xg.set_sweep_range(0, slots);
         return;
     }
     let Some((r0, r1)) = crate::vram_home::vk_ring_bounds() else {
@@ -470,6 +480,32 @@ pub(super) fn met(i: u32, frame: u32) {
     }
     if f == 0 || fs.wrapping_sub(f) > NAMING_FRAMES {
         NAMED.with(|n| n.borrow_mut().push(i));
+    }
+}
+
+/// [`met`] for the entries of one staging: the table and the frame at hand.
+pub(super) struct Marks {
+    hot: &'static [AtomicU64],
+    frame: u32,
+    stamp: u32,
+}
+
+impl Marks {
+    pub(super) fn new(frame: u32) -> Self {
+        Marks {
+            hot: hot(),
+            frame,
+            stamp: stamp(frame),
+        }
+    }
+
+    #[inline(always)]
+    pub(super) fn met(&self, i: u32) {
+        let at = self.hot.get(i as usize);
+        // Nearly always: met in this frame already.
+        if at.is_none_or(|c| (c.load(Relaxed) >> 32) as u32 != self.stamp) {
+            met(i, self.frame);
+        }
     }
 }
 
