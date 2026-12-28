@@ -281,119 +281,21 @@ impl Side {
             pend.split[SP_PIPE_FAST] += 1;
             Some(*cached)
         } else {
-            let mut fmt_key = [0u32; 8];
-            let fmt_n = targets.formats.len().min(8);
-            fmt_key[..fmt_n].copy_from_slice(&targets.formats[..fmt_n]);
-            // Wave 12B: the pipelines this recording resolved (not only the last).
-            let gkey: GfxKey = (
-                *pipeline,
-                fmt_key,
-                fmt_n as u8,
-                targets.depth_format,
-                targets.samples,
+            let asked = Asked {
+                b,
+                pipeline: *pipeline,
+                targets,
+                number: *targets_gen,
+                seen: target_ids.then_some(&targets_seen[..]),
                 ia_rects,
-            );
-            // (With numbered targets a pipeline whose facts are at hand has its
-            // place there, and goes into the cache only if the recording draws
-            // with it in targets of other formats too.)
-            let cached = !*target_ids || known.is_none() || facts.drew_any(*pipeline);
-            let hit = if !cached {
-                None
-            } else if opt {
-                if targets.formats.len() <= 8 {
-                    gfx_pipes.get(gfx_slot(&gkey), &gkey)
-                } else {
-                    None
-                }
-            } else if let Some((cp, cf, cn, cd, cs, cr, ref cached)) = *last_gfx_pipe
-                && cp == *pipeline
-                && cn == fmt_n as u8
-                && cf == fmt_key
-                && cd == targets.depth_format
-                && cs == targets.samples
-                && cr == ia_rects
-            {
-                Some(*cached)
-            } else {
-                None
+                rect,
+                opt,
             };
-            let p = if let Some(p) = hit {
-                pend.split[SP_PIPE_CACHE] += 1;
-                p
-            } else {
-                pend.split[SP_PIPE_ASKED] += 1;
-                let Some(vk) = vk_of() else {
-                    skip(Skip::NoPipeline, "draw");
-                    return;
-                };
-                let ticket = match crate::vkpipe::graphics(
-                    vk,
-                    &targets.formats,
-                    targets.depth_format,
-                    targets.samples,
-                    ia_rects,
-                ) {
-                    Ok(t) => t,
-                    Err(why) => {
-                        if rect {
-                            rect_lost(&why);
-                        }
-                        skip(Skip::Refused, &why);
-                        return;
-                    }
-                };
-                let p = match wait_ticket(&b.compile, ticket, true) {
-                    Ok(p) => p,
-                    Err(Wait::Failed(why)) => {
-                        if rect {
-                            rect_lost(&why);
-                        }
-                        skip(Skip::Refused, &why);
-                        return;
-                    }
-                    Err(Wait::Busy) => {
-                        skip(Skip::NotReady, "its pipeline is still being made");
-                        return;
-                    }
-                    Err(Wait::TimedOut(why)) => {
-                        if timeout_fails() {
-                            tracing::error!(%why, "vk: a recording fails");
-                            *failed = Some(why);
-                            skip(Skip::Failed, "a pipeline did not come");
-                        } else {
-                            timed_out(&why);
-                        }
-                        return;
-                    }
-                };
-                if cached && targets.formats.len() <= 8 {
-                    if opt {
-                        gfx_pipes.put(gfx_slot(&gkey), gkey, p);
-                    } else {
-                        *last_gfx_pipe = Some((
-                            *pipeline,
-                            fmt_key,
-                            fmt_n as u8,
-                            targets.depth_format,
-                            targets.samples,
-                            ia_rects,
-                            p,
-                        ));
-                    }
-                }
-                p
+            let kept = known.is_some().then_some(&mut *facts);
+            let Some(p) = asked.pipe(kept, gfx_pipes, last_gfx_pipe, pend, failed) else {
+                return;
             };
-            if known.is_some() {
-                // (The one it was drawn with in other targets goes into the cache.)
-                if let Some((n, rects, old)) = facts.drew(*pipeline, *targets_gen, ia_rects, p)
-                    && *target_ids
-                    && opt
-                    && let Some(&(formats, len, depth, samples)) = targets_seen.get(n as usize)
-                {
-                    let key: GfxKey = (*pipeline, formats, len, depth, samples, rects);
-                    gfx_pipes.put(gfx_slot(&key), key, old);
-                }
-            } else {
+            if known.is_none() {
                 *last_gfx_fast = Some((*pipeline, *targets_gen, ia_rects, p));
             }
             Some(p)
@@ -880,6 +782,143 @@ impl Side {
             say_tables("draw", &ids, shaders_of(), &roots[0], heaps);
         }
         split_marks.mark(6);
+    }
+}
+
+/// A pipeline that a draw needs for its targets and that is not the one at hand.
+struct Asked<'a> {
+    b: &'static Backend,
+    pipeline: usize,
+    targets: &'a Targets,
+    /// The targets' number ([`Side::targets_gen`]).
+    number: u64,
+    /// With [`target_ids_on`], what each number stands for.
+    seen: Option<&'a [TargetsKey]>,
+    ia_rects: bool,
+    /// The draw is of rectangles.
+    rect: bool,
+    /// [`Side::opt`].
+    opt: bool,
+}
+
+impl Asked<'_> {
+    /// The pipeline: one that the recording resolved before, or the compile pool's.
+    /// `None`: the draw is skipped (which is counted), or the recording fails.
+    ///
+    /// `facts`: those that [`FactsCache::get`] just found, if it did. (Not in the
+    /// draw's own code, which goes here once or twice a pipeline: 3 KB of it.)
+    #[inline(never)]
+    fn pipe(
+        &self,
+        facts: Option<&mut FactsCache>,
+        gfx_pipes: &mut PipeCache<GfxKey, GFX_CACHE>,
+        last_gfx_pipe: &mut Option<(usize, [u32; 8], u8, u32, u32, bool, Pipeline)>,
+        pend: &mut Pending,
+        failed: &mut Option<String>,
+    ) -> Option<Pipeline> {
+        let Asked {
+            pipeline,
+            targets,
+            ia_rects,
+            rect,
+            opt,
+            ..
+        } = *self;
+        let mut fmt_key = [0u32; 8];
+        let fmt_n = targets.formats.len().min(8);
+        fmt_key[..fmt_n].copy_from_slice(&targets.formats[..fmt_n]);
+        // Wave 12B: the pipelines this recording resolved (not only the last).
+        let gkey: GfxKey = (
+            pipeline,
+            fmt_key,
+            fmt_n as u8,
+            targets.depth_format,
+            targets.samples,
+            ia_rects,
+        );
+        // (With numbered targets a pipeline whose facts are at hand has its place
+        // there, and goes into the cache only if the recording draws with it in
+        // targets of other formats too.)
+        let cached = targets.formats.len() <= 8
+            && (self.seen.is_none() || facts.as_ref().is_none_or(|f| f.drew_any(pipeline)));
+        let hit = if !cached {
+            None
+        } else if opt {
+            gfx_pipes.get(gfx_slot(&gkey), &gkey)
+        } else if let Some((cp, cf, cn, cd, cs, cr, ref p)) = *last_gfx_pipe
+            && (cp, cf, cn, cd, cs, cr) == gkey
+        {
+            Some(*p)
+        } else {
+            None
+        };
+        let p = if let Some(p) = hit {
+            pend.split[SP_PIPE_CACHE] += 1;
+            p
+        } else {
+            pend.split[SP_PIPE_ASKED] += 1;
+            let Some(vk) = crate::pipeline::vk_of(pipeline as This) else {
+                skip(Skip::NoPipeline, "draw");
+                return None;
+            };
+            let ticket = match crate::vkpipe::graphics(
+                vk,
+                &targets.formats,
+                targets.depth_format,
+                targets.samples,
+                ia_rects,
+            ) {
+                Ok(t) => t,
+                Err(why) => {
+                    if rect {
+                        rect_lost(&why);
+                    }
+                    skip(Skip::Refused, &why);
+                    return None;
+                }
+            };
+            let p = match wait_ticket(&self.b.compile, ticket, true) {
+                Ok(p) => p,
+                Err(Wait::Failed(why)) => {
+                    if rect {
+                        rect_lost(&why);
+                    }
+                    skip(Skip::Refused, &why);
+                    return None;
+                }
+                Err(Wait::Busy) => {
+                    skip(Skip::NotReady, "its pipeline is still being made");
+                    return None;
+                }
+                Err(Wait::TimedOut(why)) => {
+                    if timeout_fails() {
+                        tracing::error!(%why, "vk: a recording fails");
+                        *failed = Some(why);
+                        skip(Skip::Failed, "a pipeline did not come");
+                    } else {
+                        timed_out(&why);
+                    }
+                    return None;
+                }
+            };
+            if cached && opt {
+                gfx_pipes.put(gfx_slot(&gkey), gkey, p);
+            } else if cached {
+                let (cp, cf, cn, cd, cs, cr) = gkey;
+                *last_gfx_pipe = Some((cp, cf, cn, cd, cs, cr, p));
+            }
+            p
+        };
+        // (The one it was drawn with in other targets goes into the cache.)
+        if let Some(facts) = facts
+            && let Some((n, rects, old)) = facts.drew(pipeline, self.number, ia_rects, p)
+            && opt
+            && let Some(&(formats, len, depth, samples)) = self.seen.and_then(|s| s.get(n as usize))
+        {
+            let key: GfxKey = (pipeline, formats, len, depth, samples, rects);
+            gfx_pipes.put(gfx_slot(&key), key, old);
+        }
+        Some(p)
     }
 }
 
