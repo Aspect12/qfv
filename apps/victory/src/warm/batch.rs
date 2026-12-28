@@ -12,7 +12,8 @@
 //! and which are saved ([`Journal`], [`journal_line`]). When it crashes or
 //! hangs, what it had saved is kept, and only the records being made at that
 //! moment are suspects: a child of one thread makes them again, one by one.
-//! One that fails alone goes into `warm-bad.txt` and is left out from then on;
+//! One that fails alone goes into `warm-bad.txt` (`warm_bad`) and is left out
+//! from then on, by the runs too;
 //! then the queue goes on. If all of them pass, the crash was not a
 //! pipeline's (memory, most likely), and the next child gets half the threads.
 //!
@@ -34,7 +35,7 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
 use victory_gpu::pipeline::WarmJournal as Journal;
-use victory_gpu::pipeline::warm_stamp;
+use victory_gpu::pipeline::{warm_bad, warm_stamp};
 
 use super::queue::Queue;
 
@@ -56,6 +57,8 @@ pub struct Plan<'a> {
     /// The stamp identity's print: a warm for another exe or card starts
     /// over.
     pub identity: &'a str,
+    /// The card's line, for the records found bad on it.
+    pub card: &'a str,
     /// Records a child makes at most (0: the whole queue).
     pub batch: usize,
     pub hang: Duration,
@@ -393,7 +396,10 @@ fn run_with(p: &Plan, hears: &Hears, child: &mut RunChild) -> Result<Ended> {
         })?;
         let bad = todo.settle(&batch, &ran)?;
         let batch_done = batch.records.iter().copied();
-        let batch_done = batch_done.filter(|&r| todo.state[r] == State::Done);
+        let batch_done = batch_done
+            .filter(|&r| todo.state[r] == State::Done)
+            // Only `warm-bad.txt` keeps a bad one out: without it, it is tried again.
+            .filter(|r| !bad.contains(r));
         let _ = progress.add(batch_done.map(|r| records[r].as_str()));
         let why = match &ran.how {
             How::Ok { stopped } => {
@@ -413,9 +419,10 @@ fn run_with(p: &Plan, hears: &Hears, child: &mut RunChild) -> Result<Ended> {
                 (hears.say)(&format!(
                     "vk bad       record {} ({why}) is left out from now on: {}",
                     r + 1,
-                    super::queue::bad_path(p.dir).display()
+                    warm_bad::path(p.dir).display()
                 ));
-                let _ = super::queue::add_bad(p.dir, &records[r], &format!("a child warm {why}"));
+                let why = format!("a child warm {why}");
+                let _ = warm_bad::add(p.dir, &records[r], p.identity, p.card, &why);
                 end.bad += 1;
             }
         }
@@ -628,7 +635,9 @@ fn parse_journal(line: &str) -> Option<Journal> {
 mod tests {
     use std::cell::RefCell;
 
-    use super::super::queue::read_bad;
+    fn read_bad(dir: &Path) -> HashSet<String> {
+        warm_bad::left_out(dir, "this exe")
+    }
     use super::super::test_dir;
     use super::*;
 
@@ -652,6 +661,7 @@ mod tests {
             work: &[],
             dir,
             identity: "this exe",
+            card: "this card",
             batch: 0,
             hang: LIMIT,
             jobs: 4,
@@ -832,6 +842,11 @@ mod tests {
             let known = read_bad(dir.path());
             assert_eq!(known.len(), 1);
             assert!(known.contains(&q.records[42]));
+            assert_eq!(warm_bad::read(dir.path())[0].card, "this card");
+            // Nothing says it was made: with the list gone it is tried again,
+            // and it alone.
+            std::fs::remove_file(warm_bad::path(dir.path())).unwrap();
+            assert_eq!(warm(&plan(&q, dir.path()), &|_| Does::Well).1, [(1, 4)]);
         }
     }
 

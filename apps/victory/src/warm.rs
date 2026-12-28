@@ -11,6 +11,7 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
+use victory_gpu::pipeline::warm_bad;
 use victory_gpu::pipeline::warm_stamp::{self, Done, Require};
 
 mod batch;
@@ -348,7 +349,15 @@ fn run_vk(o: &Options, cfg: &victory_core::Config, dir: &Path) -> Result<()> {
             compute = found.compute;
         }
     }
-    let bad = queue::read_bad(dir);
+    // Before the backend: its card query makes an instance of its own, and
+    // the converter's revision is read without the device's part. A child has
+    // none: its parent chose its records.
+    let identity =
+        (!o.no_stamp).then(|| warm_stamp::identity(&std::env::current_exe().unwrap_or_default()));
+    let bad = identity
+        .as_ref()
+        .map(|id| warm_bad::left_out(dir, &id.fingerprint()))
+        .unwrap_or_default();
     let size = |hash: &str| vk_list::container_bytes(&containers, hash);
     let mut q = queue::build(&lists, &compute, o.all_compute, &bad, o.core, &size);
     if o.journal {
@@ -362,7 +371,7 @@ fn run_vk(o: &Options, cfg: &victory_core::Config, dir: &Path) -> Result<()> {
         say!(
             "vk bad       {} records left out: a child warm crashed or hung on them ({})",
             q.bad,
-            queue::bad_path(dir).display()
+            warm_bad::path(dir).display()
         );
     }
     let records = q.records.iter().map(String::as_str);
@@ -419,14 +428,9 @@ fn run_vk(o: &Options, cfg: &victory_core::Config, dir: &Path) -> Result<()> {
     if o.dry_run {
         return Ok(());
     }
-    // Before the backend: its card query makes an instance of its own, and
-    // the converter's revision is read without the device's part.
-    let identity = (!o.no_stamp).then(|| {
-        let exe = std::env::current_exe().unwrap_or_default();
-        let now = warm_stamp::identity(&exe);
-        warm_stamp::clear_of_another_driver(dir, &now);
-        now
-    });
+    if let Some(now) = &identity {
+        warm_stamp::clear_of_another_driver(dir, now);
+    }
     let names: Vec<String> = lists.iter().map(|l| l.name.clone()).collect();
     let stamp = |done: Done| {
         if let Some(id) = &identity {
@@ -568,6 +572,7 @@ fn run_in_children(
         work: &work,
         dir,
         identity: &print,
+        card: identity.map_or("", |id| id.get("card")),
         batch: o.batch.unwrap_or(0),
         hang: o.hang,
         jobs: o.jobs.unwrap_or_else(cores),
@@ -654,6 +659,13 @@ fn run_in_children(
         started.elapsed().as_secs_f64()
     );
     if !end.stopped && end.done >= total {
+        match warm_bad::retested(dir, &q.records, &print) {
+            Ok(0) => {}
+            Ok(n) => say!(
+                "vk bad       {n} entries of earlier warms were tried again and are off the list"
+            ),
+            Err(e) => say!("vk bad       the list was not rewritten: {e}"),
+        }
         stamp(at_end.clone());
     }
     Ok(())

@@ -781,6 +781,9 @@ pub mod vk_cover;
 pub mod vk_list;
 #[cfg(windows)]
 pub mod vk_warm;
+// The pipelines that crash the driver: a warm finds them, a run leaves them out.
+#[cfg(windows)]
+pub mod warm_bad;
 // What the pipeline blob was warmed for (`victory warm --status`).
 #[cfg(windows)]
 pub mod warm_stamp;

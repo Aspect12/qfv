@@ -16,6 +16,15 @@ pub(crate) fn make(shaders: &[Arc<Shader>], state: Option<PsoState>) -> Option<V
     let b = active()?;
     let kind = match shaders {
         [] => refuse("no shaders".into(), shaders),
+        // The driver would take the game down with it (`warm_bad`). It is
+        // still noted: a later warm tries it again.
+        #[cfg(windows)]
+        [cs] if cs.stage == "compute"
+            && let Some(why) = crate::pipeline::warm_bad::refuses(&cs.hash) =>
+        {
+            crate::pipeline::vk_warm::note_compute(shaders);
+            refuse(why, shaders)
+        }
         [cs] if cs.stage == "compute" => match prepare(b, cs, Stage::Compute, 0) {
             Ok((p, _)) => match p.spirv.get() {
                 Ok(spirv) => {

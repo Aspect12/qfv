@@ -324,7 +324,8 @@ fn revision() -> String {
     crate::vkpipe::revision_base()
 }
 
-fn card() -> String {
+/// The card's line, which has its driver's version.
+pub(super) fn card() -> String {
     match victory_vk::identity::card() {
         Ok(c) => c.line(),
         Err(e) => format!("unknown ({e})"),

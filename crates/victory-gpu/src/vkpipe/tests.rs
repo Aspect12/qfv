@@ -1075,6 +1075,57 @@ fn gpu_vk_compute_pso_translates_at_create_and_makes_its_pipeline() {
     }
 }
 
+// Issues #10 and #20: a compute shader on `warm-bad.txt` (a warm crashed the
+// driver with it) is refused at create, before it is translated or the driver
+// is asked; the same shader off the list is made.
+#[test]
+fn gpu_vk_a_compute_pso_known_to_crash_the_driver_is_refused() {
+    use crate::pipeline::warm_bad::TEST;
+    if !in_vk() {
+        return;
+    }
+    let b = backend();
+    let container = b"issue 10 test container: compute, one root UAV".to_vec();
+    // (the program's SPIR-V is made for a layout with one)
+    let sampler = StaticSampler {
+        filter: 0x55,
+        address: [1, 3, 3],
+        mip_lod_bias: 0.0,
+        max_anisotropy: 4,
+        comparison: 8,
+        border: 0,
+        min_lod: 0.0,
+        max_lod: 8.0,
+    };
+    prime_translation(
+        "compute",
+        &container,
+        host(HwStage::Cs, hex(CS_DXIL), 2, vec![0], vec![sampler]),
+    );
+    let hash = crate::pipeline::cache_dir::container_hash(&container);
+    TEST.with_borrow_mut(|t| t.insert(hash.clone()));
+    let p = compute_pso(&container);
+    TEST.with_borrow_mut(|t| t.clear());
+    let pso = vk_of(p).expect("a vk PSO");
+    assert_eq!(pso.compute_ticket(), None);
+    assert!(
+        pso.refused()
+            .is_some_and(|why| why.contains(&hash) && why.contains("warm-bad.txt")),
+        "{:?}",
+        pso.refused()
+    );
+    let q = compute_pso(&container);
+    let pso = vk_of(q).expect("a vk PSO");
+    let ticket = pso
+        .compute_ticket()
+        .unwrap_or_else(|| panic!("no compute ticket: {:?}", pso.refused()));
+    made(b, ticket).expect("the compute pipeline");
+    vvl_clean();
+    for o in [p, q] {
+        assert_eq!(release(o), 0);
+    }
+}
+
 // P4, vk-lead 12-02: a graphics PSO from a stream keeps its translated
 // stages (vertex, then pixel at its own place in the push block) and its
 // state, with no pipeline yet; `graphics` asks the pool once per distinct

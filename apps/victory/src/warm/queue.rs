@@ -1,7 +1,7 @@
 //! What a `victory warm` compiles, in order: the lists' records and, with
 //! `--all-compute`, a record for every compute shader in the game's
 //! archive, made into one queue without repeats or the records known to
-//! break the driver (`warm-bad.txt`).
+//! break the driver (`warm_bad`, `warm-bad.txt`).
 //!
 //! A compute pipeline is named by its container alone: the root layout
 //! comes from the translation (`RootLayout::for_title`), with no title root
@@ -22,10 +22,6 @@ use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 use std::sync::{Mutex, mpsc};
 
 use victory_shader::{Container, DxilProgram, FourCC, HwStage, ShaderKind, native_programs};
-
-/// The file of records a child warm crashed or hung on, in the pipeline
-/// folder's `vk` folder: left out of every later queue.
-pub const BAD_FILE: &str = "warm-bad.txt";
 
 /// Whether a whole shader container holds a compute program: its DXIL
 /// bitcode says so, or (bitcode stripped) every native program in it is a
@@ -245,44 +241,6 @@ pub fn build(
     ends.retain(|&end| end > q.core);
     q.parts = ends;
     q
-}
-
-/// The records of `warm-bad.txt` in pipeline folder `dir`.
-pub fn read_bad(dir: &Path) -> HashSet<String> {
-    std::fs::read_to_string(bad_path(dir))
-        .unwrap_or_default()
-        .lines()
-        .map(str::trim_end)
-        .filter(|l| !l.is_empty() && !l.starts_with('#'))
-        .map(str::to_owned)
-        .collect()
-}
-
-pub fn bad_path(dir: &Path) -> std::path::PathBuf {
-    dir.join("vk").join(BAD_FILE)
-}
-
-/// Adds `record` to `warm-bad.txt`.
-pub fn add_bad(dir: &Path, record: &str, why: &str) -> std::io::Result<()> {
-    use std::io::Write as _;
-    let path = bad_path(dir);
-    if let Some(p) = path.parent() {
-        std::fs::create_dir_all(p)?;
-    }
-    let new = !path.exists();
-    let mut f = std::fs::OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(&path)?;
-    if new {
-        writeln!(
-            f,
-            "# Records a child `victory warm` crashed or hung on; every later warm leaves them out.\n\
-             # Delete this file to try them again (after a driver update, say)."
-        )?;
-    }
-    writeln!(f, "# {why}")?;
-    writeln!(f, "{record}")
 }
 
 /// Every whole container in `files` (`scan`: one file's containers) whose
@@ -654,16 +612,6 @@ mod tests {
         );
         assert_eq!(q.records, vec![c(1), g(1), g(2)]);
         assert_eq!((q.core, q.extra_compute, q.repeats, q.bad), (1, 0, 0, 0));
-    }
-
-    #[test]
-    fn the_bad_file_round_trips() {
-        let dir = crate::warm::test_dir("bad");
-        assert!(read_bad(dir.path()).is_empty());
-        add_bad(dir.path(), &c(1), "a child crashed").unwrap();
-        add_bad(dir.path(), &g(2), "a child hung").unwrap();
-        let bad = read_bad(dir.path());
-        assert_eq!(bad, [c(1), g(2)].into_iter().collect());
     }
 
     #[test]
