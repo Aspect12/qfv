@@ -39,7 +39,7 @@ pub(crate) struct GraphicsPso {
     /// The vertex shader's location of each input element.
     pub(super) locations: Vec<u32>,
     /// The rectangle list's geometry stage, made on the first draw that needs it.
-    pub(super) rect_gs: OnceLock<Result<Prepared, Why>>,
+    pub(super) rect_gs: OnceLock<rect::Stage>,
     /// The ticket of each distinct set of bound formats.
     pub(super) tickets: Mutex<HashMap<Bound, Ticket>>,
     /// H23: the last pair of `tickets` handed out, read with no lock.

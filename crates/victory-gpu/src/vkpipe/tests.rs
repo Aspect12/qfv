@@ -1163,9 +1163,48 @@ fn gpu_vk_graphics_pso_keeps_its_stages_and_asks_per_format_set() {
         assert_eq!(m.push[Stage::Vertex as usize].base, 0);
         assert_eq!(m.push_bytes, 32);
     }
+    // A first bind of stages whose words were let go, and the first rectangle
+    // draw: this thread, the recording's, reads no file, and the pipeline
+    // comes all the same.
+    let let_go = || {
+        for s in pso.stages() {
+            assert!(s.spirv.let_go(), "in the translation cache");
+            assert!(s.spirv.held().is_none(), "no one else holds the words");
+        }
+    };
+    let reads = victory_vk::shader::cache::recorder_fs_reads;
+    let idle = || {
+        while pso.backend().compile.busy() > 0 {
+            std::thread::sleep(Duration::from_millis(2));
+        }
+    };
+    idle();
+    let_go();
+    let before = reads();
+    let cold = graphics_by(pso, &[28], 45, 1, false, true).expect("a ticket");
+    assert_eq!(reads(), before, "the recording reads nothing");
+    let m = made(pso.backend(), cold).unwrap_or_else(|e| panic!("{e}"));
+    assert_eq!(m.push_bytes, 32);
+    idle();
+    let_go();
+    let rects = graphics_by(pso, &[28], 0, 1, true, true).expect("a ticket");
+    assert_eq!(reads(), before, "nor for the rectangle stage");
+    match made(pso.backend(), rects) {
+        Ok(m) => assert_eq!(m.bind_point, vk::PipelineBindPoint::GRAPHICS),
+        Err(why) => assert!(why.starts_with(WHY_RECT_NO_STAGE), "{why}"),
+    }
+    assert_ne!(rects, rgba);
+    // With the switch off it reads both, which the count shows.
+    idle();
+    let_go();
+    let here = graphics_by(pso, &[10], 45, 1, false, false).expect("a ticket");
+    assert_eq!(reads(), before + 2, "vertex and pixel");
+    assert!(made(pso.backend(), here).is_ok());
+    assert_eq!(pso.pool_asks(), 6);
+
     // A format with no Vulkan one is refused, and nothing is asked.
     assert!(graphics(pso, &[0xfff], 0, 1, false).is_err());
-    assert_eq!(pso.pool_asks(), 3);
+    assert_eq!(pso.pool_asks(), 6);
 
     // The plain description carries no state: its stages are kept, no pipeline.
     let head = GraphicsHead {

@@ -107,6 +107,48 @@ impl KeyProgram {
     }
 }
 
+/// Files opened while a recording asked for a pipeline ([`Asking`]).
+static RECORDER_FS_READS: AtomicU64 = AtomicU64::new(0);
+
+thread_local! {
+    static ASKING: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// While it lives, this thread is a recording's that asks for a pipeline:
+/// what it reads from disk is counted ([`recorder_fs_reads`]), and with
+/// `VICTORY_VK_PIPE_ASYNC_READ` on that is nothing.
+pub struct Asking {
+    before: bool,
+    _this_thread: std::marker::PhantomData<*const ()>,
+}
+
+impl Asking {
+    pub fn begin() -> Asking {
+        Asking {
+            before: ASKING.replace(true),
+            _this_thread: std::marker::PhantomData,
+        }
+    }
+}
+
+impl Drop for Asking {
+    fn drop(&mut self) {
+        ASKING.set(self.before);
+    }
+}
+
+/// A shader file is about to be opened on this thread.
+pub fn note_fs_read() {
+    if ASKING.get() {
+        RECORDER_FS_READS.fetch_add(1, Ordering::Relaxed);
+    }
+}
+
+/// The shader files that recordings opened as they asked for a pipeline.
+pub fn recorder_fs_reads() -> u64 {
+    RECORDER_FS_READS.load(Ordering::Relaxed)
+}
+
 pub struct Cache {
     dir: PathBuf,
     /// Serialises this process's renames; readers never take it.
@@ -126,6 +168,7 @@ impl Cache {
     }
 
     pub fn get(&self, key: &Key) -> Option<Spirv> {
+        note_fs_read();
         let bytes = fs::read(self.dir.join(entry_name(key))).ok()?;
         decode_entry(key, &bytes)
     }
@@ -133,6 +176,7 @@ impl Cache {
     /// Whether `key` has an entry file (not read or checked: a torn one is
     /// still a miss to [`Cache::get`]).
     pub fn has(&self, key: &Key) -> bool {
+        note_fs_read();
         self.dir.join(entry_name(key)).is_file()
     }
 
