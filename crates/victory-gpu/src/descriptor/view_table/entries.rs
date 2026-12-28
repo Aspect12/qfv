@@ -82,7 +82,7 @@ pub(super) fn words_of(view: &View) -> Words {
 
 /// Its 16 lanes folded in pairs, as [`crate::front_cache::shape_hash`].
 #[inline]
-fn hash(w: &Words) -> u64 {
+pub(super) fn hash(w: &Words) -> u64 {
     let lane = |i: usize| u64::from(w[2 * i]) | u64::from(w[2 * i + 1]) << 32;
     let mut h = 0x8ebc_6af0_9c88_c6e3u64;
     for i in 0..8 {
