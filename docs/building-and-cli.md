@@ -199,6 +199,10 @@ Common switches:
 | `VICTORY_VK_PREARM_NEW_VIEW=0` | Do not guard a new view of such a page when it is mapped |
 | `VICTORY_MEM_PROTECT_CEILING=0` | Do not raise the threads that hold the memory engine's and the page table's locks (`VICTORY_LOCK_CEILING=0` turns off this and every other such raise) |
 | `VICTORY_MEM_GUARD_SLAB=0` | Keep the entries of the write guards' table in the hash map itself, which moves them all as it grows, not in chunks that stay where they are |
+| `VICTORY_TITLE_LARGE_PAGES_EARLY=0` | Make each of the game's memory pools in 2 MiB pages when the game asks for it, not all at its first reservation. Later there may not be enough unbroken memory left (`VICTORY_TITLE_LARGE_PAGES=0`: no 2 MiB pages for the game's pools) |
+| `VICTORY_VK_DROP_DXIL=0` | Keep the game's shader containers in memory after their translation. Else those not asked for in a while are let go and read again from the cache folder when needed |
+| `VICTORY_VK_DESC_RAM_DIET=0` | Keep the page table that the card's descriptor writer no longer reads, and a full-size copy of its staging buffer in memory |
+| `VICTORY_VK_ARCH_A_AVX2=0` | Copy the records of a page for that writer first and sort them after, not both in one pass |
 | `VICTORY_VK_STAGE_CARVE=0` | A staging piece of its own for each run of bytes a release uploads |
 | `VICTORY_VK_STAGING_SPARE=0` | Make a staging slab only when an upload finds the others full |
 | `VICTORY_VK_STAGING_SPARE_ASIDE=0` | Make the spare staging slab on the submit watcher, from half a slab free, and not while the PC is short of memory |
@@ -215,6 +219,8 @@ Common switches:
 | `VICTORY_ALIAS_CUTS=0` | Commit a page of game memory again through QFV's own view of it, though the game's mapping has done it, and the other way round |
 | `VICTORY_DSTORAGE_LATE_PRIO=2` | Run the storage workers for reads that have waited too long at the level of the game's recording and job threads, as in v0.4.1, not one below (`1`, the default; `0`: normal). `VICTORY_BENCH_AB` flips between 1 (on) and 2 (off). The `dstorage: last` line has it (`late_prio=`) |
 | `VICTORY_HOOK_STREAM_LATE=1` | Give the game's streaming thread a processor in short bursts while it is late and starved (off by default). `VICTORY_HOOK_STREAM_LATE_MS` (80), `_PRIO` (2), `_BURST_MS` (12), `_COOLDOWN_MS` (24) and `_STARVE_PCT` (30) tune it, and `VICTORY_HOOK_STREAM_LATE_SMART=0` is v0.4.1's way: [title-hooks.md](title-hooks.md#streaming-textures-and-world-in-time) |
+| `VICTORY_TITLE_PHASE_ORDER=0` | Let the game's recording threads take its render phases in the order they are queued, not the longest first: [title-hooks.md](title-hooks.md#the-order-of-the-render-phases). `VICTORY_BENCH_AB` flips it. The `phase_order:` line of the log says how long a frame's recording took |
+| `VICTORY_TITLE_ASYNC_COMPUTE_MASK=0x<hex>` | The passes that the game sends to its asynchronous compute queue, a bit for each (unset: the game's own, `0xDE4F`; `0x0`: none) |
 | `VICTORY_DSTORAGE_CEILING=0` | Leave a storage worker at its own low priority while it holds the lock that the game's requests need |
 | `VICTORY_VK_SPARSE_COMPACT=0` | Do not move live pages out of thin blocks of the sparse pool when the card is nearly full |
 | `VICTORY_VK_MID_VRAM=0` | Give a 16 GB card the buffer sizes of a larger one (`VICTORY_VK_ALIAS_HDR_ZERO_CLEAR` then is off too) |

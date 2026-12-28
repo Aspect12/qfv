@@ -119,7 +119,9 @@ hashes in those comments identify the exact revisions.
   forward (`title_hooks/fixes/season.rs`, with `sov87/larp-weather-fix`).
 - **[Clancy](https://github.com/ka1qux/clancy-larp)** by ka1qux (`1409975`,
   GPL-3.0-or-later): why a story list that was not cleared before a load must not
-  move the season, and the wait for quiet play.
+  move the season, and the wait for quiet play. From `6cb4853b10b2`: the order of
+  the render phases (`title_hooks/phase_order.rs`, from its `phase_order.rs` and
+  `hooks.rs`).
 - **VI-Patch "Weather fix"** by ZiZc3, TaPiOn-, and idarius: which season belongs
   to which chapter. No code of it is used.
 - **[sov87/larp-weather-fix](https://github.com/sov87/larp-weather-fix)**

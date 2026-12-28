@@ -67,6 +67,7 @@ fn the_hooks_go_in_and_the_hooked_code_runs() {
         std::env::set_var("VICTORY_HOOK_VRAM_BUDGET", "1");
         std::env::set_var("VICTORY_LOG_BLOCK_ARENA", "1");
         std::env::set_var("VICTORY_HOOK_STREAM_LATE", "1");
+        std::env::set_var("VICTORY_TITLE_ASYNC_COMPUTE_MASK", "0xD64F");
     }
     let prepared = prepare(&std::fs::read(path).unwrap()).unwrap();
     let hash = prepared.original_hash.to_hex();

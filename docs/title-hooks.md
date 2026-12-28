@@ -19,6 +19,40 @@ frame over all threads; 12 are 1 ms of a frame on a 5600X.
 | `VICTORY_HOOK_WAVE_SHADOW` | Wave heights are read from host memory, not from the card's memory over PCIe | −1.8 ± 1.1 thread-ms of the title's at the house: likely, not certain. Next to nothing lands in the city |
 | `VICTORY_HOOK_TLS_INLINE` | The title's 53,246 reads of its thread-local storage take one load each, not a call to a thunk of ours | the thunks took 0.64 thread-ms at the house (kernel trace): about the most it can win. No frame-time gain was shown |
 | `VICTORY_HOOK_INSERTQ` | 19 SSE4a instructions run without an exception each | not needed on AMD, where it changes nothing. Not measured on Intel: there it rests on its unit tests |
+| `VICTORY_TITLE_PHASE_ORDER` | The recording threads take the longest render phases first | see [below](#the-order-of-the-render-phases) |
+
+### The order of the render phases
+
+The title records a frame's parallel render phases on five threads, which take
+them from a queue in its order. A long phase late in the queue starts late, and
+the frame waits for it alone. With `VICTORY_TITLE_PHASE_ORDER` (on by default)
+the longest phases that are ready go first, by a running average of what each
+took. The command lists are still submitted in the title's order.
+
+Two of the five threads always take the oldest phase. A phase can wait for lists
+that were queued before its own: if all five ran phases taken out of order, none
+would record those lists, and the title would hang.
+
+The log has a line every 10 seconds, with the frames of either state apart
+(`on`, `off`):
+
+- `span_p50_ms`, `span_p90_ms`: from the start of the recording threads to the
+  end of the last phase, all batches of a frame together. This is the figure to
+  bring down.
+- `run_p50_ms`, `run_p90_ms`: the whole of the title's function around it, with
+  its serial phases and the submissions.
+- `promoted`: phases that went ahead. `fifo_reserved`: phases that were taken in
+  the title's order because three were ahead already.
+- `last_phase`: the phase that most often ended last, by its number, and in how
+  many of the frames. `longest phases` are the averages.
+
+The queue and the rule of the two threads are from
+[Clancy](https://github.com/ka1qux/clancy-larp) (`6cb4853b10b2`,
+GPL-3.0-or-later).
+
+`VICTORY_TITLE_ASYNC_COMPUTE_MASK=0x<hex>` is a tool, not a setting: it names the
+passes that go to the asynchronous compute queue, a bit for each. It changes
+nothing unless it is set. The title's own mask is `0xDE4F`.
 
 ### Streaming: textures and world in time
 
@@ -378,6 +412,7 @@ The code is in `crates/victory-loader/src/title_hooks/`.
   each hook that counts something. The hooks themselves never log.
 - **In-run comparisons.** In a diagnostics build, `VICTORY_AB` and
   `VICTORY_BENCH_AB` can flip `VICTORY_HOOK_WAVE_SHADOW`,
+  `VICTORY_TITLE_PHASE_ORDER`,
   `VICTORY_HOOK_STREAM_LATE` and `VICTORY_HOOK_STREAM_LATE_SMART` while the
   title runs.
   The other hooks need one run each way.
