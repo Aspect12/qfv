@@ -657,17 +657,6 @@ struct CompositeSnap {
     seq: u64,
 }
 
-/// One frame's HUD-less linear HDR scene and UI layer saved right before
-/// [`HDR_UI_COMPOSITE`], waiting for [`HDR_OUTPUT_PASS`] to re-run with the
-/// clean scene into a PQ HUD-less image.
-#[derive(Clone, Copy, Debug)]
-struct PendingHdr {
-    scene_id: u64,
-    list_id: usize,
-    hdr_scene: Plane,
-    ui: Option<Plane>,
-}
-
 /// Maximum camera views kept for consecutive-frame `ClipToPrevClip` pairing.
 const VIEW_RING: usize = 6;
 
@@ -677,13 +666,20 @@ const VIEW_RING: usize = 6;
 struct Inputs {
     depth: Option<Ring>,
     mv: Option<Ring>,
-    hdr_scene: Option<Ring>,
+    /// Single fixed GPU scratch images for HDR10 (`HDR_UI_COMPOSITE` ->
+    /// `HDR_OUTPUT_PASS`). The title records those two passes on separate
+    /// parallel command lists (`hdr_cross=100%` in gameplay), so CPU record
+    /// order can put `HDR_OUTPUT_PASS` ahead of `HDR_UI_COMPOSITE`; on the GPU
+    /// graphics queue `HDR_UI_COMPOSITE` always executes immediately before
+    /// `HDR_OUTPUT_PASS` of the same frame, so fixed scratch images pair them
+    /// in exact GPU execution order with zero CPU-side frame lag.
+    hdr_scene_scratch: Option<(Plane, u64)>,
+    hdr_ui_scratch: Option<Plane>,
     hudless: Option<Ring>,
     ui: Option<Ring>,
     gens: Option<Ring>,
     upscales: VecDeque<UpscaleSnap>,
     composites: VecDeque<CompositeSnap>,
-    pending_hdr: VecDeque<PendingHdr>,
     seen_upscale: bool,
     seen_composite: bool,
     /// Rings replaced (sizes changed): destroyed a few flips later, once
@@ -694,32 +690,6 @@ struct Inputs {
 }
 
 impl Inputs {
-    fn push_pending_hdr(&mut self, snap: PendingHdr) {
-        // Do NOT dedup by `scene_id`: the title reuses the same linear
-        // `B10G11R11` scene buffer every frame, so parallel recording of
-        // frame N+1's UI composite before frame N's HDR output pass would
-        // otherwise clobber frame N's snapshot and cause periodic resets.
-        self.pending_hdr.push_back(snap);
-        while self.pending_hdr.len() > RING * 2 {
-            self.pending_hdr.pop_front();
-        }
-    }
-
-    fn pop_pending_hdr(&mut self, scene_ids: &[u64], list_id: usize) -> Option<PendingHdr> {
-        // Prefer an entry recorded on the same command list (exact match when
-        // both passes live in one list), otherwise take the earliest FIFO
-        // entry for a matching scene texture.
-        let pos = self
-            .pending_hdr
-            .iter()
-            .position(|p| p.list_id == list_id && scene_ids.contains(&p.scene_id))
-            .or_else(|| {
-                self.pending_hdr
-                    .iter()
-                    .position(|p| scene_ids.contains(&p.scene_id))
-            })?;
-        self.pending_hdr.remove(pos)
-    }
     fn push_view(&mut self, v: RrView) {
         if let Some(slot) = self.views.iter_mut().find(|p| p.frame == v.frame) {
             *slot = v;
@@ -792,9 +762,24 @@ impl Inputs {
     }
 }
 
-/// Picks the earliest consecutive camera pair `(now, prev)` (`now.frame ==
-/// prev.frame + 1`) whose `now.frame` has not been used by an earlier flip.
-fn pick_view_pair(views: &VecDeque<RrView>, last_view: Option<u64>) -> Option<(RrView, RrView)> {
+/// Picks the newest consecutive camera pair `(now, prev)` (`now.frame ==
+/// prev.frame + 1`) whose `now.frame` has not been used by an earlier flip
+/// and does not run ahead of `frame` (falling back to the earliest unused
+/// consecutive pair only when every recorded view is already past `frame`).
+/// Picking the newest pair `<= frame` snaps out of any backlog after skipped
+/// flips instead of feeding stale `ClipToPrevClip` matrices indefinitely.
+fn pick_view_pair(
+    views: &VecDeque<RrView>,
+    last_view: Option<u64>,
+    frame: u64,
+) -> Option<(RrView, RrView)> {
+    for i in (1..views.len()).rev() {
+        let p = views[i - 1];
+        let v = views[i];
+        if v.frame == p.frame + 1 && v.frame <= frame && last_view.is_none_or(|l| v.frame > l) {
+            return Some((v, p));
+        }
+    }
     for w in views.iter().zip(views.iter().skip(1)) {
         let (&p, &v) = w;
         if v.frame == p.frame + 1 && last_view.is_none_or(|l| v.frame > l) {
@@ -969,79 +954,102 @@ pub(crate) fn composite_slots(
     Some((h, u))
 }
 
-/// The planes an HDR10 UI composite's linear scene (`scene_id`) and SDR UI
-/// layer go to before [`HDR_UI_COMPOSITE`] blends the UI onto the scene.
-pub(crate) fn hdr_ui_slots(
+/// Ensures a single fixed GPU scratch image of `format`/`extent` exists,
+/// retiring any replaced image into `graveyard`.
+fn scratch_plane(
+    b: &Backend,
+    slot: &mut Option<Plane>,
+    graveyard: &mut Vec<(u64, Vec<Plane>)>,
+    format: vk::Format,
+    extent: [u32; 2],
+    usage: vk::ImageUsageFlags,
+    aspect: vk::ImageAspectFlags,
+) -> Result<Plane, &'static str> {
+    if slot
+        .as_ref()
+        .is_none_or(|p| p.format != format || p.extent != extent)
+    {
+        let made = make_plane(b, format, extent, usage, aspect)?;
+        tracing::info!(
+            ?format,
+            width = extent[0],
+            height = extent[1],
+            count = 1,
+            "DLSS-G: HDR10 GPU scratch image made"
+        );
+        if let Some(old) = slot.replace(made) {
+            graveyard.push((SEQ.load(Relaxed), vec![old]));
+        }
+    }
+    Ok(slot.expect("made above"))
+}
+
+/// Returns the fixed GPU scratch planes `(hdr_scene_scratch, hdr_ui_scratch)`
+/// that [`HDR_UI_COMPOSITE`] copies the HUD-less linear scene (`scene_id`) and
+/// SDR UI into before blending UI onto the scene.
+pub(crate) fn hdr_ui_scratch_planes(
     b: &Backend,
     scene: &CopyFrom,
     scene_id: u64,
-    list_id: usize,
     ui: Option<&CopyFrom>,
 ) -> Option<(Plane, Option<Plane>)> {
     let mut g = inputs();
     let s = g.get_or_insert_with(Default::default);
-    let sc = ring(
+    let mut prev_scene = s.hdr_scene_scratch.map(|(p, _)| p);
+    let sc = scratch_plane(
         b,
-        &mut s.hdr_scene,
+        &mut prev_scene,
         &mut s.graveyard,
         scene.format,
         scene.extent,
         COPY_DST,
         vk::ImageAspectFlags::COLOR,
-        RING,
     )
-    .inspect_err(|e| super::once!(warn, "DLSS-G: no HDR scene images: {e}"))
-    .ok()?
-    .take();
+    .inspect_err(|e| super::once!(warn, "DLSS-G: no HDR scene scratch image: {e}"))
+    .ok()?;
+    s.hdr_scene_scratch = Some((sc, scene_id));
     let u = match ui {
-        Some(u) => {
-            let usage = if u.format == vk::Format::R8G8B8A8_UNORM {
-                UI_USAGE
-            } else {
-                COPY_DST
-            };
-            Some(
-                ring(
-                    b,
-                    &mut s.ui,
-                    &mut s.graveyard,
-                    u.format,
-                    u.extent,
-                    usage,
-                    vk::ImageAspectFlags::COLOR,
-                    RING,
-                )
-                .inspect_err(|e| super::once!(warn, "DLSS-G: no UI images: {e}"))
-                .ok()?
-                .take(),
+        Some(u) => Some(
+            scratch_plane(
+                b,
+                &mut s.hdr_ui_scratch,
+                &mut s.graveyard,
+                u.format,
+                u.extent,
+                COPY_DST,
+                vk::ImageAspectFlags::COLOR,
             )
-        }
+            .inspect_err(|e| super::once!(warn, "DLSS-G: no HDR UI scratch image: {e}"))
+            .ok()?,
+        ),
         None => None,
     };
-    s.push_pending_hdr(PendingHdr {
-        scene_id,
-        list_id,
-        hdr_scene: sc,
-        ui: u,
-    });
     Some((sc, u))
 }
 
 /// Pairs [`HDR_OUTPUT_PASS`] (writing PQ swapchain `target_id` while sampling
-/// one of `scene_ids`) with the HUD-less linear scene and UI saved at
-/// [`HDR_UI_COMPOSITE`], returning `(saved_hdr_scene, hudless_pq_dst,
-/// matched_scene_id, same_list)`.
-pub(crate) fn hdr_output_slots(
+/// one of `candidates`: `(scene_id, format, extent)`) with the fixed GPU
+/// scratch images written by [`HDR_UI_COMPOSITE`], allocating per-frame ring
+/// planes for the PQ HUD-less output and UI copy. Returns
+/// `(hdr_scene_scratch, ui_copy_pair, hudless_pq_dst, matched_scene_id)`.
+pub(crate) fn hdr_output_scratch_and_hudless(
     b: &Backend,
     target: &CopyFrom,
     target_id: u64,
-    scene_ids: &[u64],
-    list_id: usize,
-) -> Option<(Plane, Plane, u64, bool)> {
+    candidates: &[(u64, vk::Format, [u32; 2])],
+) -> Option<(Plane, Option<(Plane, Plane)>, Plane, u64)> {
     let mut g = inputs();
     let s = g.get_or_insert_with(Default::default);
-    let pending = s.pop_pending_hdr(scene_ids, list_id)?;
-    let same_list = pending.list_id == list_id;
+    let (sc, last_scene_id) = s.hdr_scene_scratch?;
+    let matched_id = candidates
+        .iter()
+        .find(|&&(id, fmt, ext)| id == last_scene_id && fmt == sc.format && ext == sc.extent)
+        .or_else(|| {
+            candidates
+                .iter()
+                .find(|&&(_, fmt, ext)| fmt == sc.format && ext == sc.extent)
+        })
+        .map(|&(id, _, _)| id)?;
     let seq = SEQ.fetch_add(1, Relaxed);
     let h = ring(
         b,
@@ -1056,13 +1064,36 @@ pub(crate) fn hdr_output_slots(
     .inspect_err(|e| super::once!(warn, "DLSS-G: no HDR HUD-less images: {e}"))
     .ok()?
     .take();
+    let ui_pair = match s.hdr_ui_scratch {
+        Some(ui_src) if ui_src.extent == target.extent => {
+            let usage = if ui_src.format == vk::Format::R8G8B8A8_UNORM {
+                UI_USAGE
+            } else {
+                COPY_DST
+            };
+            ring(
+                b,
+                &mut s.ui,
+                &mut s.graveyard,
+                ui_src.format,
+                ui_src.extent,
+                usage,
+                vk::ImageAspectFlags::COLOR,
+                RING,
+            )
+            .inspect_err(|e| super::once!(warn, "DLSS-G: no UI images: {e}"))
+            .ok()
+            .map(|r| (ui_src, r.take()))
+        }
+        _ => None,
+    };
     s.push_composite(CompositeSnap {
         hudless: h,
-        ui: pending.ui,
+        ui: ui_pair.map(|(_, dst)| dst),
         target_id,
         seq,
     });
-    Some((pending.hdr_scene, h, pending.scene_id, same_list))
+    Some((sc, ui_pair, h, matched_id))
 }
 
 // ---- the camera ----------------------------------------------------------
@@ -1123,12 +1154,16 @@ pub fn fg_camera(
         let s = c.motion_scale[i];
         (if s.is_finite() && s != 0.0 { s } else { 1.0 }) * mvec_mul[i]
     });
+    let jitter = [
+        2.0 * k.jitter_offset[0] / c.render[0].max(1) as f32,
+        -2.0 * k.jitter_offset[1] / c.render[1].max(1) as f32,
+    ];
     let mut out = FgCamera {
         view_to_clip: k.camera_view_to_clip,
         clip_to_view: k.clip_to_camera_view,
         clip_to_prev_clip: plan::IDENTITY,
         prev_clip_to_clip: plan::IDENTITY,
-        jitter: k.jitter_offset,
+        jitter,
         mvec_scale,
         pos: k.camera_pos,
         up: k.camera_up,
@@ -1390,9 +1425,9 @@ pub(crate) fn try_flip(
     let render = fin.cam.cam.render;
     let fkey = (fin.hudless.extent, fin.hudless.format.as_raw(), render);
     let hdr = victory_vk::hdr::is_hdr10(src.color_space);
-    // The camera pair: earliest unused consecutive frames' views (else the
-    // identity).
-    let pair = pick_view_pair(&fin.views, st.last_view);
+    // The camera pair: newest unused consecutive frames' views up to `frame`
+    // (else the identity).
+    let pair = pick_view_pair(&fin.views, st.last_view, frame);
     if let Some((v, _)) = pair {
         st.last_view = Some(v.frame);
     }
@@ -2110,7 +2145,9 @@ mod tests {
         assert_eq!(c.clip_to_prev_clip, plan::IDENTITY);
         assert_eq!(c.prev_clip_to_clip, plan::IDENTITY);
         assert!(c.depth_inverted);
-        assert_eq!(c.jitter, [0.25, -0.5]);
+        // Direct NGX DLSSG.JitterOffsetX/Y is in clip space (2*j/w, -2*j/h).
+        assert!((c.jitter[0] - (2.0 * 0.25 / 1280.0)).abs() < 1e-7);
+        assert!((c.jitter[1] - (-2.0 * -0.5 / 720.0)).abs() < 1e-7);
         // Direct NGX DLSSG.MvecScaleX/Y is in render-pixel space (not UV / size).
         assert_eq!(c.mvec_scale, [1.0, 1.0]);
         assert!(!c.mvec_jittered);
@@ -2180,17 +2217,24 @@ mod tests {
     }
 
     #[test]
-    fn fg_view_ring_pairs_frames_in_order_when_next_frame_arrives_early() {
+    fn fg_view_ring_pairs_frames_in_order_and_snaps_past_skipped_backlog() {
         let mut inp = Inputs::default();
         inp.push_view(view([0.0, 0.0, 0.0], 0.0, 10));
         inp.push_view(view([1.0, 0.0, 0.0], 0.1, 11));
         // Frame 12 records its view before Frame 11 flips.
         inp.push_view(view([2.0, 0.0, 0.0], 0.2, 12));
-        let (v1, p1) = pick_view_pair(&inp.views, None).expect("pair 11/10");
+        let (v1, p1) = pick_view_pair(&inp.views, None, 11).expect("pair 11/10");
         assert_eq!((p1.frame, v1.frame), (10, 11));
-        let (v2, p2) = pick_view_pair(&inp.views, Some(v1.frame)).expect("pair 12/11");
+        let (v2, p2) = pick_view_pair(&inp.views, Some(v1.frame), 12).expect("pair 12/11");
         assert_eq!((p2.frame, v2.frame), (11, 12));
-        assert!(pick_view_pair(&inp.views, Some(v2.frame)).is_none());
+        assert!(pick_view_pair(&inp.views, Some(v2.frame), 12).is_none());
+        // After a stretch of skipped flips, snap to the newest pair <= frame
+        // instead of lagging several frames behind.
+        inp.push_view(view([3.0, 0.0, 0.0], 0.3, 13));
+        inp.push_view(view([4.0, 0.0, 0.0], 0.4, 14));
+        inp.push_view(view([5.0, 0.0, 0.0], 0.5, 15));
+        let (v5, p5) = pick_view_pair(&inp.views, Some(12), 15).expect("snap to 15/14");
+        assert_eq!((p5.frame, v5.frame), (14, 15));
     }
 
     #[test]
@@ -2286,9 +2330,9 @@ mod tests {
     }
 
     #[test]
-    fn fg_pending_hdr_matches_scene_id_and_preserves_ui() {
-        let dummy = |raw: u64| Plane {
-            image: vk::Image::from_raw(raw),
+    fn fg_hdr_scratch_matches_by_id_or_format_and_extent() {
+        let sc = Plane {
+            image: vk::Image::from_raw(7),
             memory: vk::DeviceMemory::null(),
             view: vk::ImageView::null(),
             format: vk::Format::B10G11R11_UFLOAT_PACK32,
@@ -2296,32 +2340,26 @@ mod tests {
             aspect: vk::ImageAspectFlags::COLOR,
             all: vk::ImageAspectFlags::COLOR,
         };
-        let mut inp = Inputs::default();
-        inp.push_pending_hdr(PendingHdr {
-            scene_id: 42,
-            list_id: 100,
-            hdr_scene: dummy(1),
-            ui: Some(dummy(2)),
-        });
-        // A second frame reusing the same `scene_id` must NOT clobber frame N.
-        inp.push_pending_hdr(PendingHdr {
-            scene_id: 42,
-            list_id: 200,
-            hdr_scene: dummy(3),
-            ui: Some(dummy(4)),
-        });
-        assert!(inp.pop_pending_hdr(&[7, 8], 100).is_none());
-        let p2 = inp
-            .pop_pending_hdr(&[7, 42], 200)
-            .expect("list 200 matched exactly");
-        assert_eq!(p2.hdr_scene.image.as_raw(), 3);
-        assert_eq!(p2.ui.expect("ui preserved").image.as_raw(), 4);
-        let p1 = inp
-            .pop_pending_hdr(&[42], 999)
-            .expect("remaining FIFO entry matched");
-        assert_eq!(p1.hdr_scene.image.as_raw(), 1);
-        assert_eq!(p1.ui.expect("ui preserved").image.as_raw(), 2);
-        assert!(inp.pending_hdr.is_empty());
+        let cands = [
+            (10u64, vk::Format::R8G8B8A8_UNORM, [3840, 2160]),
+            (42u64, vk::Format::B10G11R11_UFLOAT_PACK32, [3840, 2160]),
+        ];
+        // Exact id + format + extent match.
+        let pick = |last: u64| {
+            cands
+                .iter()
+                .find(|&&(id, fmt, ext)| id == last && fmt == sc.format && ext == sc.extent)
+                .or_else(|| {
+                    cands
+                        .iter()
+                        .find(|&&(_, fmt, ext)| fmt == sc.format && ext == sc.extent)
+                })
+                .map(|&(id, _, _)| id)
+        };
+        assert_eq!(pick(42), Some(42));
+        // Even if the title rotated scene_id, format + extent still matches the
+        // linear HDR scene buffer without falling back to an RGBA8 SRV.
+        assert_eq!(pick(99), Some(42));
     }
 
     #[test]

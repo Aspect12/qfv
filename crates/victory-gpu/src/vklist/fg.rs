@@ -148,14 +148,18 @@ fn ui_format(f: vk::Format) -> bool {
     )
 }
 
-/// Copies `src` (`GENERAL`) back into a live title image `dst` (`GENERAL`,
-/// same extent) and transitions `hudless` from `UNDEFINED` to `GENERAL` so
-/// `HDR_OUTPUT_PASS` can render the HUD-less PQ picture into `hudless`.
+/// Copies `src` (`GENERAL`, the fixed GPU scratch written by `HDR_UI_COMPOSITE`
+/// immediately earlier in the same frame's GPU execution order) back into a
+/// live title image `dst` (`GENERAL`, same extent), copies the GPU UI scratch
+/// into this frame's per-frame UI ring slot if present, and transitions
+/// `hudless` from `UNDEFINED` to `GENERAL` so `HDR_OUTPUT_PASS` can render the
+/// HUD-less PQ picture into `hudless`.
 fn record_hdr_restore_and_take(
     d: &ash::Device,
     cb: vk::CommandBuffer,
     src: &fg::Plane,
     dst: vk::Image,
+    ui_copy: Option<(fg::Plane, fg::Plane)>,
     hudless: &fg::Plane,
 ) {
     use vk::AccessFlags2 as A;
@@ -165,22 +169,45 @@ fn record_hdr_restore_and_take(
         .src_access_mask(A::MEMORY_WRITE)
         .dst_stage_mask(S::COPY)
         .dst_access_mask(A::TRANSFER_READ | A::TRANSFER_WRITE)];
-    let take_hudless = [vk::ImageMemoryBarrier2::default()
-        .src_stage_mask(S::ALL_COMMANDS)
-        .src_access_mask(A::MEMORY_READ | A::MEMORY_WRITE)
-        .dst_stage_mask(S::COLOR_ATTACHMENT_OUTPUT)
-        .dst_access_mask(A::COLOR_ATTACHMENT_READ | A::COLOR_ATTACHMENT_WRITE)
-        .old_layout(vk::ImageLayout::UNDEFINED)
-        .new_layout(vk::ImageLayout::GENERAL)
-        .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
-        .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
-        .image(hudless.image)
-        .subresource_range(
-            vk::ImageSubresourceRange::default()
-                .aspect_mask(hudless.all)
-                .level_count(1)
-                .layer_count(1),
-        )];
+    let mut img_bars = Vec::with_capacity(2);
+    img_bars.push(
+        vk::ImageMemoryBarrier2::default()
+            .src_stage_mask(S::ALL_COMMANDS)
+            .src_access_mask(A::MEMORY_READ | A::MEMORY_WRITE)
+            .dst_stage_mask(S::COLOR_ATTACHMENT_OUTPUT)
+            .dst_access_mask(A::COLOR_ATTACHMENT_READ | A::COLOR_ATTACHMENT_WRITE)
+            .old_layout(vk::ImageLayout::UNDEFINED)
+            .new_layout(vk::ImageLayout::GENERAL)
+            .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+            .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+            .image(hudless.image)
+            .subresource_range(
+                vk::ImageSubresourceRange::default()
+                    .aspect_mask(hudless.all)
+                    .level_count(1)
+                    .layer_count(1),
+            ),
+    );
+    if let Some((_, ui_dst)) = ui_copy {
+        img_bars.push(
+            vk::ImageMemoryBarrier2::default()
+                .src_stage_mask(S::ALL_COMMANDS)
+                .src_access_mask(A::MEMORY_READ | A::MEMORY_WRITE)
+                .dst_stage_mask(S::COPY)
+                .dst_access_mask(A::TRANSFER_WRITE)
+                .old_layout(vk::ImageLayout::UNDEFINED)
+                .new_layout(vk::ImageLayout::GENERAL)
+                .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+                .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+                .image(ui_dst.image)
+                .subresource_range(
+                    vk::ImageSubresourceRange::default()
+                        .aspect_mask(ui_dst.all)
+                        .level_count(1)
+                        .layer_count(1),
+                ),
+        );
+    }
     let layer = vk::ImageSubresourceLayers::default()
         .aspect_mask(vk::ImageAspectFlags::COLOR)
         .layer_count(1);
@@ -193,14 +220,15 @@ fn record_hdr_restore_and_take(
             depth: 1,
         });
     // SAFETY: a recording command buffer outside a pass (`external_foreign`,
-    // which also adds a full post-barrier and re-emits all state). `src` and
-    // `hudless` are ours; `dst` is a live title texture in `GENERAL`.
+    // which also adds a full post-barrier and re-emits all state). `src`,
+    // `ui_copy` and `hudless` are ours; `dst` is a live title texture in
+    // `GENERAL`.
     unsafe {
         d.cmd_pipeline_barrier2(
             cb,
             &vk::DependencyInfo::default()
                 .memory_barriers(&before)
-                .image_memory_barriers(&take_hudless),
+                .image_memory_barriers(&img_bars),
         );
         d.cmd_copy_image(
             cb,
@@ -210,6 +238,24 @@ fn record_hdr_restore_and_take(
             vk::ImageLayout::GENERAL,
             &[region],
         );
+        if let Some((ui_src, ui_dst)) = ui_copy {
+            let ui_region = vk::ImageCopy::default()
+                .src_subresource(layer)
+                .dst_subresource(layer)
+                .extent(vk::Extent3D {
+                    width: ui_dst.extent[0],
+                    height: ui_dst.extent[1],
+                    depth: 1,
+                });
+            d.cmd_copy_image(
+                cb,
+                ui_src.image,
+                vk::ImageLayout::GENERAL,
+                ui_dst.image,
+                vk::ImageLayout::GENERAL,
+                &[ui_region],
+            );
+        }
     }
 }
 
@@ -318,8 +364,7 @@ impl Side {
                 "DLSS-G: HDR10 UI composite sampled no 8-bit UI layer of the target's size (said once)"
             );
         }
-        let list_id = self as *const Side as usize;
-        let Some((sc, u)) = fg::hdr_ui_slots(b, &scene, scene_id, list_id, ui.as_ref()) else {
+        let Some((sc, u)) = fg::hdr_ui_scratch_planes(b, &scene, scene_id, ui.as_ref()) else {
             return;
         };
         sl::once!(
@@ -378,36 +423,48 @@ impl Side {
             .get(1)
             .and_then(|ps| super::srv_textures(&self.roots[0], ps))
             .unwrap_or_default();
-        let candidates: Vec<(u64, Arc<crate::vk_tex::VkTexture>)> = srvs
+        let candidates: Vec<(u64, vk::Format, [u32; 2], Arc<crate::vk_tex::VkTexture>)> = srvs
             .into_iter()
-            .filter(|tx| {
+            .filter_map(|tx| {
                 let i = tx.texture();
-                i.desc.extent.width == old_target.extent.width
+                (i.desc.extent.width == old_target.extent.width
                     && i.desc.extent.height == old_target.extent.height
-                    && i.first_level == 0
+                    && i.first_level == 0)
+                    .then(|| {
+                        (
+                            u64::from(tx.texture_id().0),
+                            i.format,
+                            [i.desc.extent.width, i.desc.extent.height],
+                            tx.clone(),
+                        )
+                    })
             })
-            .map(|tx| (u64::from(tx.texture_id().0), tx))
             .collect();
-        let scene_ids: Vec<u64> = candidates.iter().map(|(id, _)| *id).collect();
+        let cand_keys: Vec<(u64, vk::Format, [u32; 2])> = candidates
+            .iter()
+            .map(|&(id, fmt, ext, _)| (id, fmt, ext))
+            .collect();
         let target = fg::CopyFrom {
             image: old_target.image,
             format: old_target.format,
             extent: [old_target.extent.width, old_target.extent.height],
             aspect: vk::ImageAspectFlags::COLOR,
         };
-        let list_id = self as *const Side as usize;
-        let Some((saved_scene, hudless, matched_id, same_list)) =
-            fg::hdr_output_slots(b, &target, note.id, &scene_ids, list_id)
+        let Some((saved_scene, ui_copy, hudless, matched_id)) =
+            fg::hdr_output_scratch_and_hudless(b, &target, note.id, &cand_keys)
         else {
             sl::once!(
                 warn,
                 target_id = note.id,
-                ?scene_ids,
-                "DLSS-G: HDR10 output pass saw no pending HUD-less linear scene (said once)"
+                ?cand_keys,
+                "DLSS-G: HDR10 output pass saw no HDR10 GPU scratch image yet (said once)"
             );
             return;
         };
-        let Some((_, scene_tex)) = candidates.into_iter().find(|(id, _)| *id == matched_id) else {
+        let Some((_, _, _, scene_tex)) = candidates
+            .into_iter()
+            .find(|(id, _, _, _)| *id == matched_id)
+        else {
             return;
         };
         let scene_held = Held::new(&scene_tex);
@@ -425,8 +482,8 @@ impl Side {
             scene_format = ?saved_scene.format,
             width = old_target.extent.width,
             height = old_target.extent.height,
-            same_list,
-            "DLSS-G: HDR10 output pass hooked: rendering HUD-less PQ picture for frame generation"
+            ui = ui_copy.is_some(),
+            "DLSS-G: HDR10 output pass hooked: rendering HUD-less PQ picture from GPU scratch for frame generation"
         );
         let dev = &b.dev.device;
         let hudless_target = victory_vk::list::ColorTarget {
@@ -437,7 +494,7 @@ impl Side {
         self.targets.colors[0] = hudless_target;
         if let Phase::Open(rec) = &mut self.phase {
             rec.external_foreign(|cb| {
-                record_hdr_restore_and_take(dev, cb, &saved_scene, scene_image, &hudless);
+                record_hdr_restore_and_take(dev, cb, &saved_scene, scene_image, ui_copy, &hudless);
             });
             rec.set_targets(&self.targets.colors, self.targets.depth);
             rec.draw(vertices, instances, first, first_instance);

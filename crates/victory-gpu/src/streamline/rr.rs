@@ -60,10 +60,11 @@ impl RrView {
     /// The view of the title's 120-word block, or why it is refused:
     /// words 0..15 the world-to-view rotation `R` (row-vector form, row 3
     /// and column 3 `[0,0,0,1]`), 16..31 the projection (`w16` = sx, `w21` =
-    /// sy), 32..47 `Rᵀ` (rows right, up, back), 48..50 the position. Every
-    /// word used must be finite, `R`'s rows orthonormal (1e-3), block 32
-    /// its transpose (1e-3), the scales above 0 and the position within
-    /// 1e6 m.
+    /// sy), 32..47 `Rᵀ` (rows right, up, back), 48..50 `-pos` (negated world
+    /// position, matching `BENCH_HOLD view_from` and tequila `rr.rs`
+    /// `View::of`). Every word used must be finite, `R`'s rows orthonormal
+    /// (1e-3), block 32 its transpose (1e-3), the scales above 0 and the
+    /// position within 1e6 m.
     pub fn of_constants(w: &[u32]) -> Result<RrView, &'static str> {
         if w.len() < 51 {
             return Err("the view block is short");
@@ -102,7 +103,7 @@ impl RrView {
         if !(scale[0] > 0.0 && scale[1] > 0.0) {
             return Err("a projection scale is not above 0");
         }
-        let pos = [f(48), f(49), f(50)];
+        let pos = [-f(48), -f(49), -f(50)];
         if pos.iter().map(|p| p * p).sum::<f32>().sqrt() >= 1e6 {
             return Err("the camera is too far out");
         }
@@ -510,7 +511,7 @@ mod tests {
         w[47] = 1.0;
         w[16] = 1.3;
         w[21] = 2.3;
-        w[48..51].copy_from_slice(&pos);
+        w[48..51].copy_from_slice(&pos.map(|v| -v));
         w.into_iter().map(f32::to_bits).collect()
     }
 
