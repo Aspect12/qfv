@@ -130,6 +130,8 @@ impl Side {
             gfx_pipes,
             fade_pipes,
             targets_gen,
+            target_ids,
+            targets_seen,
             last_gfx_fast,
             stage_shaders,
             bake_pipe,
@@ -291,7 +293,13 @@ impl Side {
                 targets.samples,
                 ia_rects,
             );
-            let hit = if opt {
+            // (With numbered targets a pipeline whose facts are at hand has its
+            // place there, and goes into the cache only if the recording draws
+            // with it in targets of other formats too.)
+            let cached = !*target_ids || known.is_none() || facts.drew_any(*pipeline);
+            let hit = if !cached {
+                None
+            } else if opt {
                 if targets.formats.len() <= 8 {
                     gfx_pipes.get(gfx_slot(&gkey), &gkey)
                 } else {
@@ -358,7 +366,7 @@ impl Side {
                         return;
                     }
                 };
-                if targets.formats.len() <= 8 {
+                if cached && targets.formats.len() <= 8 {
                     if opt {
                         gfx_pipes.put(gfx_slot(&gkey), gkey, p);
                     } else {
@@ -376,7 +384,15 @@ impl Side {
                 p
             };
             if known.is_some() {
-                facts.drew(*pipeline, *targets_gen, ia_rects, p);
+                // (The one it was drawn with in other targets goes into the cache.)
+                if let Some((n, rects, old)) = facts.drew(*pipeline, *targets_gen, ia_rects, p)
+                    && *target_ids
+                    && opt
+                    && let Some(&(formats, len, depth, samples)) = targets_seen.get(n as usize)
+                {
+                    let key: GfxKey = (*pipeline, formats, len, depth, samples, rects);
+                    gfx_pipes.put(gfx_slot(&key), key, old);
+                }
             } else {
                 *last_gfx_fast = Some((*pipeline, *targets_gen, ia_rects, p));
             }

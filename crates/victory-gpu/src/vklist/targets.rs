@@ -48,6 +48,19 @@ impl Targets {
 /// The most colour targets a set has.
 pub(super) const MAX_COLORS: usize = 8;
 
+/// What of a set of targets a pipeline is made for: the colours' formats and their
+/// count, the depth format, the samples.
+pub(super) type TargetsKey = ([u32; MAX_COLORS], u8, u32, u32);
+
+/// `VICTORY_VK_TARGET_IDS` (on; `=0`: a number for each call, as before), read at a
+/// recording's begin: targets of the same formats and samples have one number in a
+/// recording ([`Side::targets_gen`]). The title sets its targets anew for every
+/// slice of a shadow map and every tile of an atlas, and each time every pipeline
+/// was looked up again.
+pub(super) fn target_ids_on() -> bool {
+    crate::toggled!("VICTORY_VK_TARGET_IDS", on)
+}
+
 /// The part of a texture a target view covers.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct Slice {

@@ -152,7 +152,12 @@ pub(crate) struct Side {
     pub(super) fade_pipes: PipeCache<GfxKey>,
     /// Wave H14d: 1-entry fast path for consecutive draws using the same
     /// `(pipeline, targets_gen, ia_rects)` without constructing/hashing `GfxKey`.
+    ///
+    /// The number of the bound targets for a pipeline: with `target_ids` that of
+    /// their formats and samples in `targets_seen`, else new for each set.
     pub(super) targets_gen: u64,
+    pub(super) target_ids: bool,
+    pub(super) targets_seen: Vec<TargetsKey>,
     pub(super) last_gfx_fast: Option<(usize, u64, bool, Pipeline)>,
     /// [`draw_facts_on`] for this recording, and the facts of the pipelines it
     /// drew with.
@@ -307,6 +312,8 @@ pub(crate) fn new_side(pipeline: This, kind: u32) -> Option<Side> {
         gfx_pipes: PipeCache::new(),
         fade_pipes: PipeCache::new(),
         targets_gen: 0,
+        target_ids: false,
+        targets_seen: Vec::new(),
         last_gfx_fast: None,
         draw_facts: false,
         facts: FactsCache::new(),

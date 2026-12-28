@@ -344,6 +344,15 @@ impl<F: Facts> FactsCache<F> {
         (e.pipeline == pipeline && (*t, *r) == (targets, rects)).then_some(p)
     }
 
+    /// Whether this recording drew with `pipeline`, which [`FactsCache::look`] was
+    /// just asked for, in any targets.
+    #[inline]
+    pub(super) fn drew_any(&self, pipeline: usize) -> bool {
+        self.entries
+            .get(self.at)
+            .is_some_and(|e| e.pipeline == pipeline && e.drawn.is_some())
+    }
+
     /// `p` is what [`FactsCache::drawn`] was asked for. What was there before.
     pub(in crate::vklist) fn drew(
         &mut self,

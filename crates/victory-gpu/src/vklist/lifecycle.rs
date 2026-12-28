@@ -43,6 +43,9 @@ impl Side {
         self.facts.clear();
         self.dispatch_facts = dispatch_facts_on() && self.opt && self.w28a;
         self.computes.clear();
+        self.target_ids = target_ids_on();
+        self.targets_seen.clear();
+        self.number_targets();
         self.bind_memo = bind_memo_on();
         self.tagged = victory_vk::list::card_time::on();
         self.cmp_pipes.clear();
@@ -379,7 +382,6 @@ impl Side {
         self.topology = 0;
         self.index = IndexView::default();
         self.targets.clear();
-        self.targets_gen = self.targets_gen.wrapping_add(1);
         self.values = values::State::default();
         self.last_gfx_pipe = None;
         self.last_gfx_bind = None;
