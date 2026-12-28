@@ -92,6 +92,7 @@ pub const KEY_SWITCHES: &[&str] = &[
     "VICTORY_SHADER_OVERRIDES",
     "VICTORY_VK_FORCE_AF",
     "VICTORY_VK_MESH_TRIM",
+    "VICTORY_VK_W30_BDA_GROUP",
     "VICTORY_VK_ROBUST_NARROW",
     "VICTORY_SHADER_F16_NATIVE",
     "VICTORY_HOST_WAVE",
@@ -232,6 +233,11 @@ pub fn effective_switches(
     // `VICTORY_VK_MESH_TRIM` re-keys the mesh stages it trims: stamped when it
     // is not the default.
     if let Some(part) = crate::vkpipe::mesh_trim_stamp(get("VICTORY_VK_MESH_TRIM").as_deref()) {
+        parts.push(part.into());
+    }
+    // `VICTORY_VK_W30_BDA_GROUP` re-keys the stages whose loads it groups:
+    // the same.
+    if let Some(part) = crate::vkpipe::bda_group_stamp(get("VICTORY_VK_W30_BDA_GROUP").as_deref()) {
         parts.push(part.into());
     }
     let raw = switches_line(RAW_SWITCHES, get);
@@ -675,6 +681,13 @@ mod tests {
         assert_ne!(trim("0"), a);
         assert_ne!(trim("all"), a);
         assert_ne!(trim("all"), trim("0"));
+        let bda = |v: &str| {
+            let get = |n: &str| (n == "VICTORY_VK_W30_BDA_GROUP").then(|| v.to_string());
+            effective_switches(bare, 1, true, 0, "vk", &get)
+        };
+        assert_eq!(bda("1"), a, "the default by name");
+        assert_ne!(bda("0"), a);
+        assert_ne!(bda("0"), trim("0"));
         // The anisotropy as its reader takes it.
         assert_eq!(force_af(None), 0);
         assert_eq!(force_af(Some("1")), 0);

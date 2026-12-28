@@ -221,6 +221,7 @@ Common switches:
 | `VICTORY_TITLE_ASYNC_COMPUTE_MASK=0x<hex>` | The passes that the game sends to its asynchronous compute queue, a bit for each (unset: the game's own, `0xDE4F`; `0x0`: none) |
 | `VICTORY_DSTORAGE_CEILING=0` | Leave a storage worker at its own low priority while it holds the lock that the game's requests need |
 | `VICTORY_VK_MESH_TRIM=0` | Leave the mesh programs of depth and shadow passes with the outputs that only a pixel shader would read. `all`: take the unread ones out of the pipelines with a pixel shader too. The log counts them (`trimmed_pipelines=`), and a change of it makes the pipelines concerned anew |
+| `VICTORY_VK_W30_BDA_GROUP=0` | Ask for each 32-bit word that a shader reads through a root view's address whether it is inside the view, not once for the words of a row. The values are the same. The log counts the shaders changed (`vk bda_group`: `modules=`, `groups=`, `loads_coalesced=`), and a change of it makes the pipelines concerned anew |
 | `VICTORY_VK_SPARSE_COMPACT=0` | Do not move live pages out of thin blocks of the sparse pool when the card is nearly full |
 | `VICTORY_VK_MID_VRAM=0` | Give a 16 GB card the buffer sizes of a larger one (`VICTORY_VK_ALIAS_HDR_ZERO_CLEAR` then is off too) |
 | `VICTORY_VK_ALIAS_HDR_ZERO_CLEAR=0` | Keep the float HDR render targets off the shared target memory on cards of up to 17 GiB |

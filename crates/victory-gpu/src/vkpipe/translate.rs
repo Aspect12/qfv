@@ -3,6 +3,11 @@
 
 use super::*;
 
+#[path = "bda_group/mod.rs"]
+mod bda_group;
+
+pub(crate) use bda_group::bda_group_stamp;
+
 /// Stage 4A: how many programs the direct emitter has made (the progress line).
 static DIRECT_SPIRV_OK: AtomicU64 = AtomicU64::new(0);
 
@@ -200,7 +205,9 @@ pub(super) fn convert(
     } else {
         (s, None)
     };
-    let final_key = simplified.unwrap_or(key.0);
+    // `VICTORY_VK_W30_BDA_GROUP` (on by default): the same for a stage that
+    // reads several words of a room-checked root view at once.
+    let (s, final_key) = bda_group::group(b, s, simplified.unwrap_or(key.0));
     let arc = Arc::new(s);
     // `VICTORY_VK_SPIRV_DROP`: these words are the cache's entry
     // `final_key` (a hit, or stored just now): a holder may let them go and
