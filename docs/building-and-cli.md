@@ -136,6 +136,10 @@ Common switches:
 | `VICTORY_VK_TEX_LAYOUT_MEMO=0` | Work a texture description's size and layouts out each time the game asks, not once |
 | `VICTORY_VK_MIPS_ASYNC_RETIRE=0` | Give back what a released streamed texture held on the game's thread, not on `vk-mips-retire` |
 | `VICTORY_VK_MIPS_BATCH_VIEWS=0` | Make the image views of a streamed texture as the game writes each one, not ahead with the image, and write a view again that already stands. The 10 s line counts both (`views_warmed=`, `views_stood=`) |
+| `VICTORY_VK_MIPS_LATE_MIRROR=0` | Make the host descriptor of a streamed texture's view on the game's thread as the game writes the view, not on the descriptor sync's threads (what is left is made at the next submit, before its lists go to the card). The `mips times` line counts both (`late_mirror=`) |
+| `VICTORY_VIEW_INDEX_HASH=0` | Find a view in the table of views in a sorted tree, not by hash |
+| `VICTORY_VK_MIPS_TSC=0` | Time the parts of the texture hooks (the `mips times` line) by the system's clock, not by the processor's time stamp counter |
+| `VICTORY_VK_PIPE_ASYNC_READ=0` | Read the SPIR-V that a pipeline's first draw needs on the thread that records the draw, not on four reader threads of the compile pool. The `vk kept SPIR-V` line has the files that recording threads read (`recorder_fs_reads=`) and the waits for the readers (`word_waits=`, `word_waits_ms=`) |
 | `VICTORY_VK_LOD_FADE=0` | Draw objects whole while the title fades them between levels of detail |
 | `VICTORY_VK_WEAK_UNION=0` | Back a page that several textures share in the sparse pool too |
 | `VICTORY_VK_SPARSE_IDLE_PCT=<percent>` | From this fill of the card's budget (80), pages idle for 600 frames (`VICTORY_VK_RECLAIM_EARLY_FRAMES`) leave the sparse pool before it grows; `0`: only from 90 % |
@@ -195,7 +199,8 @@ Common switches:
 | `VICTORY_VK_RECLAIM_REST=0` | A scan for cold pages that found few of those it was asked for is made again after 250 ms, not after a second (with the card over the pool's ceiling or 95 % of its budget it is always 250) |
 | `VICTORY_TITLE_WAITS=0` | Leave the game's own waits (`WaitForSingleObject`, `Sleep`, ...) out of the card timeline (`title:wait_obj`, `wait_multi`, `wait_addr`, `sleep`; `asleep on:`). They are timed only while a timeline is asked for |
 | `VICTORY_VK_BIND_EARLY=0` | Send a release's sparse binds after its hashes and copies, not before |
-| `VICTORY_VK_SPARSE_EXTENTS=0` | Back a large burst of new pages (32 or more) from the holes of the fullest blocks first, not from the longest free stretches. The time a sparse bind takes grows with its runs. The log sorts binds by them (`sparse_flush[...]`: `land_by_runs=[<class>:<binds>/<mean ms>/<longest ms>/<mean runs>/<mean pages>]`) |
+| `VICTORY_VK_SPARSE_EXTENTS=0` | Back a large burst of new pages (32 or more) from the holes of the fullest blocks first, not from the longest free stretches. The time a sparse bind takes grows with its runs. The log sorts binds by them (`sparse_flush[...]`: `land_by_runs=[<class>:<binds>/<mean ms>/<longest ms>/<mean runs>/<mean pages>/<mean rows of addresses>]`) |
+| `VICTORY_VK_SPARSE_RECLAIM_EXTENTS=0` | Lay the new pages of a release over the longest free stretches one after the other, not each row of addresses into the shortest free stretch that holds it. A sparse bind has at least as many runs as rows (the last field of `land_by_runs=`) |
 | `VICTORY_VK_FILL_LANE=0` | Fill large bursts of new pages (64 or more) in the prelude, after their sparse bind has landed, not on the ring copy's queue while it lands |
 | `VICTORY_VK_SPARSE_SPARES=<blocks>` | Blocks of the sparse pool made ahead of need on a thread of their own (4; none from 85 % of the budget); `0`: each in the release that needs it |
 | `VICTORY_VK_ARM_HELP=0` | Only the `vk-arm` helper sets a release's write guards; the submit thread and the copy pool wait for it |
