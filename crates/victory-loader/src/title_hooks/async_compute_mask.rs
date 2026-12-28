@@ -7,8 +7,8 @@
 //! the initialiser stores. It is only in when the switch names a mask, and
 //! then the title sends exactly those passes.
 //!
-//! The mask and its place are from recompdev/tequila (GPL-3.0-or-later),
-//! which writes the word at run time.
+//! That the mask is worth trying was reported of recompdev/tequila. No code
+//! of it is here: the places were read from the title.
 
 use super::{Class, Draft, Hook, Refused};
 
