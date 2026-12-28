@@ -30,6 +30,7 @@
 //! then the read, with no lock against the title in between).
 
 use std::collections::BTreeMap;
+use std::ops::Bound;
 use std::sync::RwLock;
 
 /// The host's page: commits and decommits are in whole pages.
@@ -53,17 +54,18 @@ impl Spans {
         if start >= end {
             return;
         }
-        let (mut lo, mut hi) = (start, end);
-        // The span before (or at) `start`, if it reaches `start`.
-        if let Some((&s, &e)) = self.map.range(..=start).next_back()
-            && e >= start
+        // The span before (or at) `start`, if it reaches `start`, grows where
+        // it is; else a new one.
+        let (lo, mut hi) = match self.map.range(..=start).next_back() {
+            Some((_, &e)) if e >= end => return,
+            Some((&s, &e)) if e >= start => (s, end),
+            _ => (start, end),
+        };
+        // Every other span starting inside `[lo, hi]` goes into this one.
+        while let Some((&s, &e)) = (self.map)
+            .range((Bound::Excluded(lo), Bound::Included(hi)))
+            .next()
         {
-            lo = s;
-            hi = hi.max(e);
-        }
-        // Every span starting inside `[lo, hi]` goes into this one.
-        let inside: Vec<(u64, u64)> = self.map.range(lo..=hi).map(|(&s, &e)| (s, e)).collect();
-        for (s, e) in inside {
             self.map.remove(&s);
             hi = hi.max(e);
         }
@@ -75,21 +77,21 @@ impl Spans {
         if start >= end {
             return;
         }
-        let mut touched: Vec<(u64, u64)> = Vec::new();
-        if let Some((&s, &e)) = self.map.range(..start).next_back()
-            && e > start
+        // The end of a span that goes on past `end`: what is left of it.
+        let mut rest = None;
+        // One that begins before `start` stays, cut there.
+        if let Some((_, e)) = self.map.range_mut(..start).next_back()
+            && *e > start
         {
-            touched.push((s, e));
+            rest = (*e > end).then_some(*e);
+            *e = start;
         }
-        touched.extend(self.map.range(start..end).map(|(&s, &e)| (s, e)));
-        for (s, e) in touched {
+        while let Some((&s, &e)) = self.map.range(start..end).next() {
             self.map.remove(&s);
-            if s < start {
-                self.map.insert(s, start);
-            }
-            if e > end {
-                self.map.insert(end, e);
-            }
+            rest = (e > end).then_some(e);
+        }
+        if let Some(e) = rest {
+            self.map.insert(end, e);
         }
     }
 
@@ -675,6 +677,48 @@ mod tests {
         assert_eq!(spans(&s), vec![(0x0, 0x9000)]);
         s.add(0x10, 0x10);
         assert_eq!(s.len(), 1);
+    }
+
+    /// Against a set of pages, over many random commits and decommits.
+    #[test]
+    fn spans_hold_what_was_added_and_not_removed() {
+        const PAGES: usize = 96;
+        let mut seed = 0x9E37_79B9_7F4A_7C15u64;
+        let mut below = |n: u64| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed % n
+        };
+        let (mut s, mut want) = (Spans::new(), [false; PAGES]);
+        for round in 0..40_000 {
+            let (a, b) = (below(PAGES as u64 + 1), below(PAGES as u64 + 1));
+            // Long ones seldom, or there is nothing left to cut.
+            let b = if round % 8 == 0 {
+                b
+            } else {
+                (a + b % 6).min(PAGES as u64)
+            };
+            let on = below(2) == 0;
+            if on {
+                s.add(a, b);
+            } else {
+                s.remove(a, b);
+            }
+            for w in want.iter_mut().take(b as usize).skip(a as usize) {
+                *w = on;
+            }
+            let mut runs = Vec::new();
+            let mut k = 0;
+            while k < PAGES {
+                let n = want[k..].iter().take_while(|&&w| w == want[k]).count();
+                if want[k] {
+                    runs.push((k as u64, (k + n) as u64));
+                }
+                k += n;
+            }
+            assert_eq!(spans(&s), runs, "round {round}: {on} {a}..{b}");
+        }
     }
 
     #[test]
