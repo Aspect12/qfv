@@ -111,6 +111,44 @@ impl Written {
     }
 }
 
+/// Puts `writes` (sorted) into `names`, small ones that touch as one: a list of some
+/// thousand dispatches declares as many ranges, in some dozens of pages, and
+/// `Recorder::finish` sorts the names once or twice more.
+///
+/// Invariant: what `finish` makes of the names is what it makes of `writes` one by
+/// one. It rounds them to whole pages, and tells them apart by length only past
+/// [`SMALL`], which no name made here is.
+pub(super) fn name_writes(names: &mut Vec<Range>, writes: &[Range]) {
+    let mut run = Range { start: 0, end: 0 };
+    for &w in writes {
+        if w.end <= w.start {
+            continue;
+        }
+        let end = w.end.checked_next_multiple_of(PAGE);
+        let pages = Range {
+            start: w.start & !(PAGE - 1),
+            end: end.unwrap_or(u64::MAX),
+        };
+        if end.is_none() || pages.end - pages.start > SMALL {
+            names.push(w);
+        } else if run.end > run.start
+            && pages.start <= run.end
+            && pages.end.max(run.end) - run.start <= SMALL
+        {
+            // (Sorted: it does not begin before the run.)
+            run.end = run.end.max(pages.end);
+        } else {
+            if run.end > run.start {
+                names.push(run);
+            }
+            run = pages;
+        }
+    }
+    if run.end > run.start {
+        names.push(run);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::super::{WrittenPages, coalesce_pages, push_unless_last};
@@ -122,6 +160,69 @@ mod tests {
         *x ^= *x >> 7;
         *x ^= *x << 17;
         *x
+    }
+
+    /// A list ends with the same names, exact ones too, whether its writes are named
+    /// one by one or joined: small and broad ones, empty ones, over each other.
+    #[test]
+    fn vk_cpu_joined_writes_name_what_each_does() {
+        let mut x = 0x1234_5678_9abc_def1u64;
+        let mut fewer = 0;
+        for round in 0..400 {
+            let some = |x: &mut u64, n: u64| {
+                let mut v: Vec<Range> = (0..n)
+                    .map(|_| {
+                        let start = 0x10_0000_0000 + next(x) % (96 << 20);
+                        let len = match next(x) % 16 {
+                            0 => 0,
+                            1 => (1 << 20) + next(x) % (40 << 20),
+                            2 => (1 << 20) - next(x) % 70_000,
+                            3 => 1 << 20,
+                            _ => next(x) % 90_000,
+                        };
+                        Range::new(start, len)
+                    })
+                    .collect();
+                v.sort_unstable();
+                v.dedup();
+                v
+            };
+            let (names, writes) = (some(&mut x, round % 40), some(&mut x, round * 2));
+            let ends = |joined: bool| {
+                let mut named = names.clone();
+                if joined {
+                    name_writes(&mut named, &writes);
+                } else {
+                    named.extend_from_slice(&writes);
+                }
+                let n = named.len();
+                let max = [1 << 20, 16 << 20, u64::MAX][round as usize % 3];
+                let mut exact = narrow_unknown(&mut named, &[], max, 1 << 16);
+                exact.iter_mut().for_each(coalesce_pages);
+                coalesce_pages(&mut named);
+                // (None: every name is exact.)
+                (named.clone(), exact.unwrap_or(named), n)
+            };
+            let (each, joined) = (ends(false), ends(true));
+            assert_eq!((&each.0, &each.1), (&joined.0, &joined.1), "{round}");
+            fewer += each.2 - joined.2;
+        }
+        assert!(fewer > 10_000, "{fewer}");
+        let mut end = Vec::new();
+        name_writes(
+            &mut end,
+            &[Range {
+                start: 5,
+                end: u64::MAX,
+            }],
+        );
+        assert_eq!(
+            end,
+            [Range {
+                start: 5,
+                end: u64::MAX
+            }]
+        );
     }
 
     /// What a list ends with is the same with the names left out: small ones and
