@@ -115,54 +115,12 @@ fn graphics_stages(
 }
 
 impl GraphicsPso {
-    /// The rectangle list's geometry stage (victory-shader's `rect_list_gs`
-    /// of the vertex and pixel programs), after the other stages' parts of the
-    /// push block.
-    fn rect_stage(&self, b: &Backend) -> &Result<Arc<Prepared>, Why> {
-        self.rect_gs
-            .get_or_init(|| Box::new(self.make_rect_stage(b)))
-    }
-
-    fn make_rect_stage(&self, b: &Backend) -> Result<Arc<Prepared>, Why> {
-        // The stages' DXIL (`VICTORY_VK_DXIL_DROP`: read from the shader
-        // cache again; the stages are in `graphics_stages`' order).
-        let stage_dxil = |want: &[&str]| {
-            self.shaders
-                .iter()
-                .find(|s| want.contains(&s.stage))
-                .map(|s| s.dxil_bytes())
-                .transpose()
-        };
-        let vs = stage_dxil(&["mesh", "vertex"])?.ok_or("no vertex shader")?;
-        let ps = stage_dxil(&["pixel"])?;
-        let ps = ps.as_deref();
-        let base = self
-            .stages
-            .iter()
-            .map(|p| p.root.push_base + p.root.push_bytes())
-            .max()
-            .unwrap_or(0)
-            .next_multiple_of(8);
-        let mut root = RootLayout::for_title(&[], &[], &[], 0, true);
-        root.push_base = base;
-        // Built straight to SPIR-V; a stage that cannot be made says why.
-        let source = Source::Rect { vs: &vs, ps };
-        let (spirv, hash) = convert(b, source, Stage::Geometry, &root)
-            .map_err(|e| format!("{WHY_RECT_NO_STAGE}: {e}"))?;
-        Ok(share_stage(Prepared {
-            stage: Stage::Geometry,
-            spirv: Kept::new(spirv),
-            root,
-            hash,
-        }))
-    }
-
     /// The programs (with their root layouts) and the stages' keys of a
     /// pipeline of this PSO, with the rectangle stage when `rects`.
     #[allow(clippy::type_complexity)]
     pub(super) fn programs(
         &self,
-        b: &Backend,
+        b: &'static Backend,
         rects: bool,
     ) -> Result<(Vec<(Stage, Arc<Spirv>, RootLayout)>, Vec<(Stage, [u8; 32])>), Why> {
         let all = self.all_stages(b, rects)?;
@@ -177,16 +135,59 @@ impl GraphicsPso {
         Ok((programs, stages))
     }
 
+    /// [`Self::programs`] with nothing read and nothing made: where each
+    /// program's words are, and the rectangle stage if it is still to be made
+    /// (its key is with the others).
+    #[allow(clippy::type_complexity)]
+    pub(super) fn sources(
+        &self,
+        b: &'static Backend,
+        rects: bool,
+    ) -> Result<
+        (
+            Vec<(Stage, WordsOf, RootLayout)>,
+            Vec<(Stage, [u8; 32])>,
+            Option<rect::Stage>,
+        ),
+        Why,
+    > {
+        let source = |p: &Arc<Prepared>| (p.stage, WordsOf::Kept(p.spirv.clone()), p.root.clone());
+        let mut programs: Vec<_> = self.stages.iter().map(source).collect();
+        let mut stages: Vec<_> = self.stages.iter().map(|p| (p.stage, p.hash)).collect();
+        let mut unmade = None;
+        if rects {
+            let rect = self.rect(b)?;
+            stages.push((Stage::Geometry, rect::name(&self.stages)));
+            match rect.made() {
+                Some(p) => programs.push(source(&p?)),
+                None => unmade = Some(rect.clone()),
+            }
+        }
+        Ok((programs, stages, unmade))
+    }
+
+    /// The rectangle stage, made or not. `Err`: the title has a geometry
+    /// shader of its own.
+    pub(super) fn rect(&self, b: &'static Backend) -> Result<&rect::Stage, Why> {
+        // A title geometry shader and a rectangle draw into a pipeline of
+        // another topology type (a type-19 one is refused when it is made).
+        if self.stages.iter().any(|p| p.stage == Stage::Geometry) {
+            return Err(WHY_RECT_TITLE_GS.into());
+        }
+        Ok(self
+            .rect_gs
+            .get_or_init(|| rect::Stage::new(b, &self.shaders, &self.stages)))
+    }
+
     /// The stages of a pipeline of this PSO in link order, with the rectangle stage when `rects`.
-    pub(super) fn all_stages(&self, b: &Backend, rects: bool) -> Result<Vec<Arc<Prepared>>, Why> {
+    pub(super) fn all_stages(
+        &self,
+        b: &'static Backend,
+        rects: bool,
+    ) -> Result<Vec<Arc<Prepared>>, Why> {
         let mut all = self.stages.to_vec();
         if rects {
-            // A title geometry shader and a rectangle draw into a pipeline of
-            // another topology type (a type-19 one is refused when it is made).
-            if self.stages.iter().any(|p| p.stage == Stage::Geometry) {
-                return Err(WHY_RECT_TITLE_GS.into());
-            }
-            all.push(self.rect_stage(b).clone()?);
+            all.push(self.rect(b)?.get()?);
         }
         Ok(all)
     }
@@ -259,7 +260,7 @@ pub(crate) fn prime_declared(pso: &VkPso) -> Result<PrimeReport, Why> {
 /// [`graphics`] call with the same arguments draws it.
 #[allow(clippy::type_complexity)]
 fn key_and_programs(
-    b: &Backend,
+    b: &'static Backend,
     g: &GraphicsPso,
     state: &PsoState,
     colors: &[u32],
@@ -282,12 +283,28 @@ fn key_and_programs(
 /// `ia_rects`: the draw's input assembler topology is the console's rectangle
 /// list (r1z4). The pipeline then has the rectangle geometry stage whatever
 /// topology type it declares; a set with and a set without are two pipelines.
+///
+/// Reads no file: words that were let go, and the rectangle stage, are the
+/// compile pool's readers' to get (`VICTORY_VK_PIPE_ASYNC_READ`).
 pub(crate) fn graphics(
     pso: &VkPso,
     colors: &[u32],
     depth: u32,
     samples: u32,
     ia_rects: bool,
+) -> Result<Ticket, Why> {
+    let read_later = victory_vk::shader::keep::async_read();
+    graphics_by(pso, colors, depth, samples, ia_rects, read_later)
+}
+
+/// [`graphics`], the words read by the pool's readers (`read_later`) or here.
+pub(super) fn graphics_by(
+    pso: &VkPso,
+    colors: &[u32],
+    depth: u32,
+    samples: u32,
+    ia_rects: bool,
+    read_later: bool,
 ) -> Result<Ticket, Why> {
     let (g, state) = pso.drawable()?;
     let rects = state.topology == RECTANGLES || ia_rects;
@@ -305,15 +322,52 @@ pub(crate) fn graphics(
         }
         return Ok(t);
     }
-    let (programs, stages) = g.programs(pso.b, rects)?;
-    let key = key_of(state, &bound, stages, &g.locations)?;
-    let t = pso.b.compile.graphics(&key, programs);
+    // From here on a first bind: a draw waits (`keep`'s "Who reads").
+    let _asking = victory_vk::shader::cache::Asking::begin();
+    let mut noted = false;
+    let t = if read_later {
+        let (mut programs, stages, made) = g.sources(pso.b, rects)?;
+        let key = key_of(state, &bound, stages, &g.locations)?;
+        if let Some(stage) = made {
+            // Noted when it is made: one that cannot be is no pipeline.
+            noted = true;
+            let (shaders, state) = (g.shaders.clone(), state.clone());
+            let (colors, root) = (colors.to_vec(), stage.root().clone());
+            let make = move || {
+                let p = stage.get().map_err(victory_vk::error::Error::Other)?;
+                note_drawn(&shaders, &state, &colors, depth, samples, ia_rects);
+                p.spirv.get()
+            };
+            programs.push((Stage::Geometry, WordsOf::Made(Box::new(make)), root));
+        }
+        pso.b.compile.graphics_from(&key, programs, None)
+    } else {
+        let (programs, stages) = g.programs(pso.b, rects)?;
+        let key = key_of(state, &bound, stages, &g.locations)?;
+        pso.b.compile.graphics(&key, programs)
+    };
     g.asks.fetch_add(1, Ordering::Relaxed);
     tickets.push((bound, t));
     if opt {
         g.recent.put(&words, t);
     }
-    #[cfg(windows)]
-    crate::pipeline::vk_warm::note_graphics(&g.shaders, state, colors, depth, samples, ia_rects);
+    if !noted {
+        note_drawn(&g.shaders, state, colors, depth, samples, ia_rects);
+    }
     Ok(t)
+}
+
+/// A pipeline a draw asked for goes on the list `victory warm --vk` reads.
+fn note_drawn(
+    shaders: &[Arc<Shader>],
+    state: &PsoState,
+    colors: &[u32],
+    depth: u32,
+    samples: u32,
+    ia_rects: bool,
+) {
+    #[cfg(windows)]
+    crate::pipeline::vk_warm::note_graphics(shaders, state, colors, depth, samples, ia_rects);
+    #[cfg(not(windows))]
+    let _ = (shaders, state, colors, depth, samples, ia_rects);
 }

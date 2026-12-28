@@ -30,7 +30,7 @@
 
 use std::collections::{HashMap, VecDeque};
 use std::hash::Hash;
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
@@ -44,6 +44,9 @@ use super::layout::{RootLayout, Spirv, Stage};
 use super::times::{self, Work};
 use crate::device::Device;
 use crate::error::{Error, Result};
+pub use words::Source;
+pub(super) use words::WORD_WAITS;
+use words::{Cold, ColdRest};
 
 /// The largest push block (Vulkan's guaranteed `maxPushConstantsSize`).
 const MAX_PUSH: u32 = 256;
@@ -56,6 +59,7 @@ mod memory_probe;
 mod retire;
 mod slot;
 mod warm;
+mod words;
 pub use age::{EVICT_S_DEFAULT, EVICT_UNUSED_S_DEFAULT, WaitOnce};
 use age::{EvictAge, FrameClock, evict_times, frames_alone};
 use slot::{Apart, Chunk, Made, Slot};
@@ -973,6 +977,25 @@ impl RecreateSpec {
         }
     }
 
+    /// What the job again is made of, nothing read yet.
+    fn cold(&self) -> Cold {
+        match self {
+            RecreateSpec::Compute { spirv, rest } => Cold::new(
+                true,
+                ColdRest::Compute(rest.clone()),
+                vec![(Stage::Compute, Source::Kept(spirv.clone()))],
+            ),
+            RecreateSpec::MonolithicGfx { programs, rest } => Cold::new(
+                true,
+                ColdRest::Graphics(Box::new(rest.clone())),
+                programs
+                    .iter()
+                    .map(|(s, p)| (*s, Source::Kept(p.clone())))
+                    .collect(),
+            ),
+        }
+    }
+
     /// The job again, its SPIR-V read back if it was let go.
     fn job(&self) -> Result<Job> {
         Ok(match self {
@@ -1312,6 +1335,8 @@ struct Queues {
     urgent: VecDeque<Job>,
     fast: VecDeque<Job>,
     opt: VecDeque<Job>,
+    /// Programs whose words the readers get ([`words`]).
+    read: VecDeque<words::Read>,
     /// Graphics pipelines currently in flight across `Job::Graphics` and
     /// `Job::Optimise`. When 0 (and `retire_fast` is empty), no thread or
     /// fast-linked pipeline can reference any GPL library in `Shared::libs`.
@@ -1319,6 +1344,13 @@ struct Queues {
     /// When `gfx_active` last dropped to 0, to debounce draining `libs`.
     last_gfx_done: Option<Instant>,
     shutdown: bool,
+}
+
+impl Queues {
+    /// Jobs and reads that no thread has taken yet.
+    fn waiting(&self) -> usize {
+        self.urgent.len() + self.fast.len() + self.opt.len() + self.read.len()
+    }
 }
 
 /// Everything the workers share. They hold `Arc`s of it, and own clones of
@@ -1371,6 +1403,8 @@ struct Shared {
     work: Condvar,
     /// The urgent worker sleeps here ([`CompilePool::hurry`] wakes it).
     urgent_work: Condvar,
+    /// The readers sleep here ([`words`]).
+    read_work: Condvar,
     /// `wait` sleeps here; a worker locks it after setting a result.
     done: Mutex<()>,
     done_cv: Condvar,
@@ -1479,6 +1513,7 @@ impl Shared {
     fn publish(&self, id: u64, r: Result<Pipeline>) {
         if let Some(slot) = self.slot(id) {
             let _ = slot.fast.set(r);
+            slot.reading.store(false, Ordering::Release);
             slot.waited.clear();
         }
         self.wake();
@@ -1807,6 +1842,7 @@ impl CompilePool {
             pipe_exec: dev.pipe_exec.clone().filter(|_| stats::on()),
             work: Condvar::new(),
             urgent_work: Condvar::new(),
+            read_work: Condvar::new(),
             done: Mutex::new(()),
             done_cv: Condvar::new(),
         });
@@ -1836,16 +1872,33 @@ impl CompilePool {
             });
             match spawned {
                 Ok(h) => pool.workers.push(h),
-                Err(e) => {
-                    pool.stop();
-                    if let Ok(sh) = Arc::try_unwrap(pool.shared) {
-                        sh.teardown();
-                    }
-                    return Err(Error::Other(format!("compile pool thread: {e}")));
+                Err(e) => return Err(pool.not_made(&e)),
+            }
+        }
+        if super::keep::async_read() {
+            for i in 0..words::READERS {
+                let sh = pool.shared.clone();
+                let spawned = compile_thread(format!("vk-pipeline-read-{i}")).spawn(move || {
+                    // As the urgent worker: a recording waits for each read.
+                    crate::set_current_thread_priority(job_priority(true, true, false));
+                    words::reader(&sh);
+                });
+                match spawned {
+                    Ok(h) => pool.workers.push(h),
+                    Err(e) => return Err(pool.not_made(&e)),
                 }
             }
         }
         Ok(pool)
+    }
+
+    /// A thread of a new pool did not start: the rest are stopped.
+    fn not_made(mut self, e: &std::io::Error) -> Error {
+        self.stop();
+        if let Ok(sh) = Arc::try_unwrap(self.shared) {
+            sh.teardown();
+        }
+        Error::Other(format!("compile pool thread: {e}"))
     }
 
     /// A compute pipeline for `spirv` (honouring its required wave size;
@@ -1900,6 +1953,22 @@ impl CompilePool {
         programs: Vec<(Stage, Arc<Spirv>, RootLayout)>,
         own: Option<&RootLayout>,
     ) -> Ticket {
+        let held = programs
+            .into_iter()
+            .map(|(s, p, r)| (s, Source::Held(p), r))
+            .collect();
+        self.graphics_from(key, held, own)
+    }
+
+    /// [`CompilePool::graphics_with`] of programs whose words need not be in
+    /// memory: the readers get those that are not, all at once, and the
+    /// pipeline is made after ([`words`]). Reads nothing on this thread.
+    pub fn graphics_from(
+        &self,
+        key: &GraphicsKey,
+        programs: Vec<(Stage, Source, RootLayout)>,
+        own: Option<&RootLayout>,
+    ) -> Ticket {
         let sh = &self.shared;
         let id = {
             let mut seen = lock(&sh.seen);
@@ -1912,21 +1981,28 @@ impl CompilePool {
             seen.graphics.insert(key.clone(), id);
             id
         };
-        let roots = roots_with(&programs, own);
+        let roots: Vec<_> = programs
+            .iter()
+            .map(|(s, _, r)| (*s, r))
+            .chain(own.map(|r| (Stage::Compute, r)))
+            .collect();
         let planned = if sh.gpl {
             sh.plan(&roots)
         } else {
             Err(Error::Unsupported("graphics pipeline libraries"))
         };
         match planned {
-            Ok((push, push_bytes, layout)) => sh.enqueue(Job::Graphics(GfxJob {
-                ticket: id,
-                key: key.clone(),
-                programs: programs.into_iter().map(|(s, p, _)| (s, p)).collect(),
-                push,
-                push_bytes,
-                layout,
-            })),
+            Ok((push, push_bytes, layout)) => sh.gather(Cold::new(
+                false,
+                ColdRest::Graphics(Box::new(GfxRest {
+                    ticket: id,
+                    key: key.clone(),
+                    push,
+                    push_bytes,
+                    layout,
+                })),
+                programs.into_iter().map(|(s, p, _)| (s, p)).collect(),
+            )),
             Err(e) => sh.publish(id, Err(e)),
         }
         Ticket(id)
@@ -1955,6 +2031,11 @@ impl CompilePool {
                 && let Some(spec) = slot.recreate.get()
             {
                 crate::pace::add(crate::pace::P::PipeRecreated, 1);
+                let _asking = super::cache::Asking::begin();
+                if super::keep::async_read() {
+                    self.shared.gather(spec.cold());
+                    return None;
+                }
                 match spec.job() {
                     Ok(job) => self.shared.enqueue_urgent(job),
                     // Its SPIR-V is gone from the cache (said by `Kept`):
@@ -1975,7 +2056,12 @@ impl CompilePool {
         let Some(slot) = self.shared.slot(t.0) else {
             return Some(limit);
         };
-        slot.waited.left(crate::pace::now_ns(), limit)
+        // The wait is for the compile: it begins when the words are there,
+        // as when the recording read them itself.
+        let read = self.shared.wait_for_words(&slot);
+        slot.waited
+            .left(crate::pace::now_ns(), limit)
+            .map(|left| left + read)
     }
 
     /// Moves `t`'s first-pipeline job ahead of every other queued job: a
@@ -2012,7 +2098,7 @@ impl CompilePool {
     /// optimised pipelines are in the blob too).
     pub fn busy(&self) -> usize {
         let q = lock(&self.shared.queues);
-        q.urgent.len() + q.fast.len() + q.opt.len() + RUNNING.load(Ordering::Relaxed) as usize
+        q.waiting() + RUNNING.load(Ordering::Relaxed) as usize
     }
 
     /// Drops every job still queued (not those being compiled): each of
@@ -2021,8 +2107,9 @@ impl CompilePool {
     /// in the driver's cache, which the caller then saves. Returns how many
     /// jobs were dropped.
     pub fn cancel_queued(&self) -> usize {
-        let jobs: Vec<Job> = {
+        let (jobs, reads) = {
             let mut q = lock(&self.shared.queues);
+            let reads: Vec<words::Read> = q.read.drain(..).collect();
             let mut jobs: Vec<Job> = q.urgent.drain(..).collect();
             jobs.extend(q.fast.drain(..));
             jobs.extend(q.opt.drain(..));
@@ -2036,15 +2123,22 @@ impl CompilePool {
             if q.gfx_active == 0 {
                 q.last_gfx_done = Some(Instant::now());
             }
-            jobs
+            (jobs, reads)
         };
+        // (A pipeline waits for up to one read a stage: it is one job.)
+        let unread: std::collections::HashSet<u64> =
+            reads.iter().map(words::Read::ticket).collect();
+        for &id in &unread {
+            self.shared
+                .publish(id, Err(Error::Other("cancelled".into())));
+        }
         for j in &jobs {
             // A ticket whose first pipeline exists keeps it (`publish`
             // sets the slot once).
             self.shared
                 .publish(j.ticket(), Err(Error::Other("cancelled".into())));
         }
-        jobs.len()
+        jobs.len() + unread.len()
     }
 
     /// As [`CompilePool::busy`], but never waits for the queues' lock: `None`
@@ -2053,7 +2147,7 @@ impl CompilePool {
     /// count on a `None`; a title thread never waits behind it.
     pub fn busy_try(&self) -> Option<usize> {
         let q = self.shared.queues.try_lock().ok()?;
-        Some(q.urgent.len() + q.fast.len() + q.opt.len() + RUNNING.load(Ordering::Relaxed) as usize)
+        Some(q.waiting() + RUNNING.load(Ordering::Relaxed) as usize)
     }
 
     /// Advances the pool's frame clock and destroys superseded `slot.fast`
@@ -2307,7 +2401,9 @@ impl CompilePool {
             q.shutdown = true;
             q.fast.clear();
             q.opt.clear();
+            q.read.clear();
         }
+        self.shared.read_work.notify_all();
         self.shared.work.notify_all();
         self.shared.urgent_work.notify_all();
         for h in self.workers.drain(..) {
@@ -4219,7 +4315,7 @@ mod tests {
         }
     }
 
-    fn root(user: u32, views: Vec<(u32, RootViewKind)>, base: u32) -> RootLayout {
+    pub(super) fn root(user: u32, views: Vec<(u32, RootViewKind)>, base: u32) -> RootLayout {
         RootLayout {
             user_data_words: user,
             root_views: views,
@@ -4230,7 +4326,7 @@ mod tests {
         }
     }
 
-    fn spirv(words: &[u32], wave_size: u32) -> Arc<Spirv> {
+    pub(super) fn spirv(words: &[u32], wave_size: u32) -> Arc<Spirv> {
         Arc::new(Spirv {
             words: words.to_vec(),
             wave_size,
@@ -4238,15 +4334,15 @@ mod tests {
     }
 
     /// The pool's world: heaps (for their set layouts), layouts, a cache dir.
-    struct World {
+    pub(super) struct World {
         heap: Heap,
         samplers: SamplerHeap,
-        layouts: Arc<Layouts>,
-        cache: Arc<Cache>,
+        pub(super) layouts: Arc<Layouts>,
+        pub(super) cache: Arc<Cache>,
         dir: std::path::PathBuf,
     }
 
-    fn world(dev: &Device, tag: &str) -> World {
+    pub(super) fn world(dev: &Device, tag: &str) -> World {
         let dir = std::env::temp_dir().join(format!("vk-pipe-{tag}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
@@ -4269,7 +4365,7 @@ mod tests {
     }
 
     impl World {
-        fn end(self, dev: &Device) {
+        pub(super) fn end(self, dev: &Device) {
             Arc::into_inner(self.layouts)
                 .expect("the pool gave its layouts back")
                 .destroy(dev);
@@ -4463,7 +4559,7 @@ mod tests {
         back: crate::device::Buf,
     }
 
-    const FORMATS: [vk::Format; 2] = [vk::Format::R8G8B8A8_UNORM, vk::Format::R32_UINT];
+    pub(super) const FORMATS: [vk::Format; 2] = [vk::Format::R8G8B8A8_UNORM, vk::Format::R32_UINT];
 
     fn targets(dev: &Device) -> Targets {
         let d = &dev.device;
@@ -4684,7 +4780,7 @@ mod tests {
         }
     }
 
-    fn key(blend_on_integer: bool) -> GraphicsKey {
+    pub(super) fn key(blend_on_integer: bool) -> GraphicsKey {
         let blend0 = Blend {
             enable: true,
             color: (

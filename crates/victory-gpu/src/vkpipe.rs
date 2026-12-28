@@ -45,8 +45,8 @@ use victory_vk::shader::cache::Key;
 use victory_vk::shader::keep::Kept;
 use victory_vk::shader::layout::{RootLayout, Spirv, Stage, Target};
 use victory_vk::shader::pipeline::{
-    Blend, DepthStencil, GraphicsKey, Layouts, PrimeReport, Raster, StencilFace, Ticket,
-    VertexAttr, Warmed,
+    Blend, DepthStencil, GraphicsKey, Layouts, PrimeReport, Raster, Source as WordsOf, StencilFace,
+    Ticket, VertexAttr, Warmed,
 };
 use victory_vk::shader::times::{self, Work};
 
@@ -58,6 +58,7 @@ mod key;
 mod make;
 mod passes;
 mod pso;
+mod rect;
 mod revision;
 mod stream;
 mod translate;

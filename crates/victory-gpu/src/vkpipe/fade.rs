@@ -40,6 +40,8 @@ enum Job {
     Form {
         b: &'static Backend,
         stages: Vec<Arc<Prepared>>,
+        /// Gives the last stage, where that is still to be made.
+        last: Option<Last>,
         key: Box<GraphicsKey>,
         asked: Asked,
     },
@@ -49,6 +51,8 @@ enum Job {
         writes: Arc<OnceLock<bool>>,
     },
 }
+
+type Last = Box<dyn FnOnce() -> Result<Arc<Prepared>, Why> + Send>;
 
 fn hand_over(job: Job) {
     static WORK: OnceLock<Mutex<Sender<Job>>> = OnceLock::new();
@@ -75,11 +79,13 @@ fn run(job: Job) {
     match job {
         Job::Form {
             b,
-            stages,
+            mut stages,
+            last,
             key,
             asked,
         } => {
-            let made = form(b, &stages, *key);
+            let whole = last.map_or(Ok(()), |last| last().map(|p| stages.push(p)));
+            let made = whole.and_then(|()| form(b, &stages, *key));
             FORMS[usize::from(made.is_err())].fetch_add(1, Ordering::Relaxed);
             if let Err(why) = &made {
                 static SAID: AtomicU64 = AtomicU64::new(0);
@@ -180,7 +186,7 @@ pub(crate) fn warm_faded(
 /// The stages in link order and the key of `g` (its `state`) drawn with these arguments, without
 /// the mask.
 fn stages_and_key(
-    b: &Backend,
+    b: &'static Backend,
     g: &GraphicsPso,
     state: &PsoState,
     colors: &[u32],
@@ -252,18 +258,45 @@ pub(crate) fn faded(
     let known = found(&lock(&g.faded));
     let asked = known.unwrap_or_else(|| {
         let asked = Asked::default();
-        match stages_and_key(pso.b, g, state, colors, depth, samples, ia_rects) {
+        let _asking = victory_vk::shader::cache::Asking::begin();
+        // A rectangle stage that is not made is this work's thread's to make.
+        let unmade = if rects && keep::async_read() {
+            g.rect(pso.b).ok().filter(|r| r.made().is_none())
+        } else {
+            None
+        };
+        let found = if unmade.is_some() {
+            let mut hashes: Vec<_> = g.stages.iter().map(|p| (p.stage, p.hash)).collect();
+            hashes.push((Stage::Geometry, rect::name(&g.stages)));
+            key_of(state, &bound, hashes, &g.locations).map(|key| (g.stages.to_vec(), key))
+        } else {
+            stages_and_key(pso.b, g, state, colors, depth, samples, ia_rects)
+        };
+        match found {
             Ok((stages, key)) => {
+                let (shaders, noted, formats) = (g.shaders.clone(), state.clone(), colors.to_vec());
+                let note = move || {
+                    #[cfg(windows)]
+                    crate::pipeline::vk_warm::note_faded(
+                        &shaders, &noted, &formats, depth, samples, ia_rects,
+                    );
+                    #[cfg(not(windows))]
+                    let _ = (shaders, noted, formats);
+                };
+                let last = match unmade.cloned() {
+                    Some(rect) => Some(Box::new(move || rect.get().inspect(|_| note())) as Last),
+                    None => {
+                        note();
+                        None
+                    }
+                };
                 hand_over(Job::Form {
                     b: pso.b,
                     stages,
+                    last,
                     key: Box::new(key),
                     asked: asked.clone(),
                 });
-                #[cfg(windows)]
-                crate::pipeline::vk_warm::note_faded(
-                    &g.shaders, state, colors, depth, samples, ia_rects,
-                );
             }
             // (the whole form says why)
             Err(_) => drop(asked.set(None)),
