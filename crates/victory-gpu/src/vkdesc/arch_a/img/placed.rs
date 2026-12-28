@@ -76,18 +76,33 @@ fn set_of(key: u64) -> usize {
 /// The entry and generation `key` has.
 #[inline]
 fn find(key: u64) -> Option<(u32, u32)> {
-    let s = set_of(key);
-    for (k, cell) in keys()[s].0.iter().enumerate() {
-        if cell.load(Acquire) == key {
-            let at = s * WAYS + k;
-            let generation = generations()[at].load(Acquire);
-            // Still the key's: the generation read is its.
+    Keys::new().find(key)
+}
+
+/// The keys' tables at hand, for a staging's records.
+pub(in super::super) struct Keys(&'static [Set], &'static [AtomicU32]);
+
+impl Keys {
+    pub(in super::super) fn new() -> Keys {
+        Keys(keys(), generations())
+    }
+
+    /// The entry and generation `key` has.
+    #[inline(always)]
+    pub(in super::super) fn find(&self, key: u64) -> Option<(u32, u32)> {
+        let s = set_of(key);
+        for (k, cell) in self.0[s].0.iter().enumerate() {
             if cell.load(Acquire) == key {
-                return Some(((OWN_BASE + at) as u32, generation));
+                let at = s * WAYS + k;
+                let generation = self.1[at].load(Acquire);
+                // Still the key's: the generation read is its.
+                if cell.load(Acquire) == key {
+                    return Some(((OWN_BASE + at) as u32, generation));
+                }
             }
         }
+        None
     }
-    None
 }
 
 /// The entry and generation record `words` has (VERIFY).

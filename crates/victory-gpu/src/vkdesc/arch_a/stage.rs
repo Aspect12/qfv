@@ -457,6 +457,7 @@ pub(super) fn stage(
     let slots = x.slots.min(t.slots.len() as u32);
     let tag = crate::descriptor::VIEW_TAG;
     let lean = lean_on();
+    let lanes_on = avx2_on();
     let cx = Cx {
         b,
         snap,
@@ -507,6 +508,7 @@ pub(super) fn stage(
             }
             return None;
         }
+        let mut known = None;
         while i < n {
             let slot = first + i;
             let grp = slot / GROUP_SLOTS;
@@ -561,9 +563,14 @@ pub(super) fn stage(
             let src = bulk
                 .filter(|_| lit == [0; 4])
                 .and_then(|b| b.get(i as usize * 32..(i + take) as usize * 32));
+            let mut sorted = None;
             let words = if let Some(src) = src.filter(|_| lean) {
-                let r = run.records();
-                r[lane0 as usize * 32..(lane0 + take) as usize * 32].copy_from_slice(src);
+                let r = &mut run.records()[lane0 as usize * 32..(lane0 + take) as usize * 32];
+                if lanes_on {
+                    sorted = Some(copy_sorted(r, src));
+                } else {
+                    r.copy_from_slice(src);
+                }
                 Words::Run(src.as_chunks().0, lane0)
             } else if let Some(src) = src {
                 decoded = [[0u32; 3]; GROUP_SLOTS as usize];
@@ -642,15 +649,40 @@ pub(super) fn stage(
             // The card's slots whose record it takes as it is: nothing to do
             // (about five in six of a page).
             let group = grp * GROUP_SLOTS;
-            let plain = match &words {
-                Words::All(w) => plain_lanes(x, w, lane0, take),
-                Words::Run(..) => plain_run(x, src.unwrap_or_default(), lane0),
+            let plain = match (&words, &sorted) {
+                (Words::All(w), _) => plain_lanes(x, w, lane0, take),
+                (_, Some(m)) => m.plain_lanes(x, src.unwrap_or_default(), lane0),
+                _ => plain_run(x, src.unwrap_or_default(), lane0),
             };
             let mut todo = lane_mask(lane0, take);
             for (half, todo) in todo.iter_mut().enumerate() {
                 let done = *todo & plain[half] & x.gpu.word(group + half as u32 * 64);
                 tally.gpu += u64::from(done.count_ones());
                 *todo &= !done;
+            }
+            // Its slots with entries that it has: as good as nothing. (Not while
+            // the pre-pass's slots wait to be met in their order.)
+            if let (Some(m), Words::Run(recs, _), true) = (&sorted, &words, torn.is_empty()) {
+                let textures = by_lane(m.textures, lane0);
+                let named = by_lane(m.textures | m.entries, lane0);
+                for half in 0..2 {
+                    let owned = x.gpu.word(group + half as u32 * 64);
+                    let lanes = todo[half] & named[half] & owned;
+                    if lanes != 0 {
+                        let known = known.get_or_insert_with(|| Known::new(cx, &w, x, (rlo, rhi)));
+                        todo[half] &= !known.owned(
+                            &w,
+                            &mut run,
+                            recs,
+                            lane0,
+                            group,
+                            half as u32,
+                            lanes,
+                            textures[half],
+                            tally,
+                        );
+                    }
+                }
             }
             while let Some(lane) = next_lane(&mut todo) {
                 let k = lane - lane0;
@@ -830,7 +862,7 @@ pub(super) fn stage(
 /// V5: `lane`'s staged record becomes that of the image table entry the slot
 /// is staged `under` (none: the title's own stays).
 #[inline]
-fn stage_under(run: &mut xl::Run<'_>, lane: u32, under: Option<[u32; 2]>) {
+pub(super) fn stage_under(run: &mut xl::Run<'_>, lane: u32, under: Option<[u32; 2]>) {
     if let Some([i, generation]) = under {
         let at = lane as usize * 32;
         let r = &mut run.records()[at + 4..at + 12];

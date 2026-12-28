@@ -158,10 +158,23 @@ pub(crate) struct Stuck {
     pub age_ms: u64,
 }
 
+/// The most emptied lists kept (a frame's signals and value writes in flight).
+const SPARE_KNOWN: usize = 256;
+
+/// `k` is in flight to `key`.
+fn note(known: &mut HashMap<Key, Vec<Known>>, spare: &mut Vec<Vec<Known>>, key: Key, k: Known) {
+    (known.entry(key))
+        .or_insert_with(|| spare.pop().unwrap_or_default())
+        .push(k);
+}
+
 #[derive(Default)]
 pub(crate) struct Core {
     q: [QState; 3],
     known: HashMap<Key, Vec<Known>>,
+    /// Emptied lists of `known`, for the next words and fences written: every
+    /// signal took a block and gave it back once it passed.
+    spare: Vec<Vec<Known>>,
     lists: HashMap<u64, ListMeta>,
     next_list: u64,
     /// The values every timeline has completed (from `completed`).
@@ -275,8 +288,12 @@ impl Core {
             self.done[i] = self.done[i].max(done[i]);
         }
         let d = self.done;
+        let spare = &mut self.spare;
         self.known.retain(|_, v| {
             v.retain(|k| k.at > d[k.queue]);
+            if v.is_empty() && spare.len() < SPARE_KNOWN {
+                spare.push(std::mem::take(v));
+            }
             !v.is_empty()
         });
     }
@@ -307,11 +324,11 @@ impl Core {
             && inflight_first()
             && let Some(v) = self.known.get(&Key::Title(w.address))
         {
-            let live: Vec<&Known> = v.iter().filter(|k| k.at > self.done[k.queue]).collect();
-            if !live.is_empty() {
+            let mut live = (v.iter().rev())
+                .filter(|k| k.at > self.done[k.queue])
+                .peekable();
+            if live.peek().is_some() {
                 return live
-                    .iter()
-                    .rev()
                     .find(|k| (k.wide || !w.wide) && holds(&w, k.value))
                     .map_or(Res::Blocked, |k| Res::After(k.queue, k.at));
             }
@@ -319,16 +336,15 @@ impl Core {
         if met(c) {
             return Res::Met;
         }
-        let (key, ok): (Key, Box<dyn Fn(&Known) -> bool>) = match *c {
-            Cond::Title(w) => (
-                Key::Title(w.address),
-                Box::new(move |k: &Known| (k.wide || !w.wide) && holds(&w, k.value)),
-            ),
-            Cond::Fence { slot, value } => (
-                Key::Fence(slot.id, slot.generation),
-                Box::new(move |k: &Known| k.value >= value),
-            ),
+        let key = match *c {
+            Cond::Title(w) => Key::Title(w.address),
+            Cond::Fence { slot, .. } => Key::Fence(slot.id, slot.generation),
             Cond::Done { .. } => unreachable!("decided above"),
+        };
+        let ok = |k: &Known| match *c {
+            Cond::Title(w) => (k.wide || !w.wide) && holds(&w, k.value),
+            Cond::Fence { value, .. } => k.value >= value,
+            Cond::Done { .. } => false,
         };
         // The earliest in-flight write that satisfies it (a completed one is
         // pruned: memory said no, so it was overwritten since).
@@ -345,29 +361,32 @@ impl Core {
     fn note_known(&mut self, qi: usize, it: &Item) {
         match it.work {
             Work::Segment { list, seg } => {
-                let writes = self.lists[&list].segs[seg].writes.clone();
-                for (address, value, wide) in writes {
-                    self.known
-                        .entry(Key::Title(address))
-                        .or_default()
-                        .push(Known {
+                for &(address, value, wide) in &self.lists[&list].segs[seg].writes {
+                    note(
+                        &mut self.known,
+                        &mut self.spare,
+                        Key::Title(address),
+                        Known {
                             value,
                             wide,
                             queue: qi,
                             at: it.value,
-                        });
+                        },
+                    );
                 }
             }
             Work::Signal { slot, value } => {
-                self.known
-                    .entry(Key::Fence(slot.id, slot.generation))
-                    .or_default()
-                    .push(Known {
+                note(
+                    &mut self.known,
+                    &mut self.spare,
+                    Key::Fence(slot.id, slot.generation),
+                    Known {
                         value,
                         wide: true,
                         queue: qi,
                         at: it.value,
-                    });
+                    },
+                );
             }
             Work::Nothing | Work::Present { .. } => {}
         }
@@ -420,6 +439,11 @@ impl Core {
                         break;
                     };
                     self.note_known(qi, &item);
+                    if cur.is_empty() {
+                        // It leaves with its batch: room at once for all that
+                        // can still join it.
+                        cur.reserve(1 + self.q[qi].held.len());
+                    }
                     cur.push(Planned { item, wait });
                 }
                 if !cur.is_empty() {
@@ -815,7 +839,7 @@ impl<T, S> EclCoalesce<T, S> {
 
     /// The queue with the oldest parked lists, if any.
     pub fn pending_queue(&self) -> Option<usize> {
-        self.oldest_first().first().copied()
+        self.oldest_after(None)
     }
 
     /// When the oldest parked call came (`None`: nothing parked).
@@ -827,14 +851,32 @@ impl<T, S> EclCoalesce<T, S> {
             .min()
     }
 
-    /// The queues with parked lists, oldest `since_ns` first (ties: lower
-    /// index first).
-    fn oldest_first(&self) -> Vec<usize> {
-        let mut v: Vec<usize> = (0..self.q.len())
-            .filter(|&i| !self.q[i].items.is_empty())
-            .collect();
-        v.sort_by_key(|&i| (self.q[i].since_ns, i));
-        v
+    /// The queues with parked lists go oldest `since_ns` first (ties: lower
+    /// index first): the first of them, or the first behind `last` (a queue's
+    /// `since_ns` and index, which its flush leaves as they were).
+    fn oldest_after(&self, last: Option<(u64, usize)>) -> Option<usize> {
+        (self.q.iter().enumerate())
+            .filter(|(_, b)| !b.items.is_empty())
+            .map(|(i, b)| (b.since_ns, i))
+            .filter(|&at| last.is_none_or(|l| at > l))
+            .min()
+            .map(|(_, i)| i)
+    }
+
+    /// Flushes the queues with parked lists that `want` names, oldest first.
+    fn take_each(
+        &mut self,
+        reason: FlushReason,
+        want: impl Fn(&Self, usize) -> bool,
+        out: &mut Vec<CoalesceFlush<T, S>>,
+    ) {
+        let mut last = None;
+        while let Some(i) = self.oldest_after(last) {
+            last = Some((self.q[i].since_ns, i));
+            if want(self, i) {
+                out.push(self.take(i, reason));
+            }
+        }
     }
 
     fn batch(&mut self, qi: usize) -> &mut QueueBatch<T, S> {
@@ -892,20 +934,23 @@ impl<T, S> EclCoalesce<T, S> {
         self.stats.calls += 1;
         self.stats.lists += lists as u64;
         let mut out = Vec::new();
-        for o in self.oldest_first() {
-            if o == qi {
-                continue;
-            }
-            if !self.cfg.per_queue {
-                out.push(self.take(o, FlushReason::DiffQueue));
-            } else if self.aged(o, self.cfg.max_age_ns, now_ns) {
-                out.push(self.take(o, FlushReason::Age));
-            }
+        if !self.cfg.per_queue {
+            self.take_each(FlushReason::DiffQueue, |_, o| o != qi, &mut out);
+        } else {
+            let old = |c: &Self, o| o != qi && c.aged(o, c.cfg.max_age_ns, now_ns);
+            self.take_each(FlushReason::Age, old, &mut out);
         }
         let aged = self.aged(qi, self.cfg.max_age_ns, now_ns);
+        // A batch leaves with its lists: room at once for all it may get.
+        let room = if force.is_some() {
+            1
+        } else {
+            self.cfg.max_calls.clamp(1, 32)
+        };
         let b = self.batch(qi);
         if b.items.is_empty() {
             b.since_ns = now_ns;
+            b.items.reserve_exact(room);
         }
         b.items.push(item);
         b.lists += lists;
@@ -942,7 +987,11 @@ impl<T, S> EclCoalesce<T, S> {
     pub fn signal(&mut self, qi: usize, sig: S) -> SignalPark<T, S> {
         let own = self.pending_calls_on(qi) > 0;
         if self.cfg.park_signals && own {
-            self.batch(qi).signals.push(sig);
+            let signals = &mut self.batch(qi).signals;
+            if signals.is_empty() {
+                signals.reserve(8);
+            }
+            signals.push(sig);
             self.stats.sig_parked += 1;
             return SignalPark::Parked;
         }
@@ -958,10 +1007,9 @@ impl<T, S> EclCoalesce<T, S> {
     /// Everything parked, now, one flush per queue, oldest `since_ns` first
     /// (empty: nothing is parked).
     pub fn flush(&mut self, reason: FlushReason) -> Vec<CoalesceFlush<T, S>> {
-        self.oldest_first()
-            .into_iter()
-            .map(|qi| self.take(qi, reason))
-            .collect()
+        let mut out = Vec::new();
+        self.take_each(reason, |_, _| true, &mut out);
+        out
     }
 
     /// Every queue's parked batch that is `older_ns` old or more at
@@ -972,13 +1020,9 @@ impl<T, S> EclCoalesce<T, S> {
         older_ns: u64,
         now_ns: u64,
     ) -> Vec<CoalesceFlush<T, S>> {
-        self.oldest_first()
-            .into_iter()
-            .filter(|&qi| self.aged(qi, older_ns, now_ns))
-            .collect::<Vec<_>>()
-            .into_iter()
-            .map(|qi| self.take(qi, reason))
-            .collect()
+        let mut out = Vec::new();
+        self.take_each(reason, |c, qi| c.aged(qi, older_ns, now_ns), &mut out);
+        out
     }
 }
 

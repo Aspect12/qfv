@@ -1,5 +1,12 @@
 use super::*;
 
+mod pages;
+
+std::thread_local! {
+    /// This thread stages pages as with `VICTORY_VK_ARCH_A_AVX2=0`.
+    pub(super) static OLD_WAY: Cell<Option<bool>> = const { Cell::new(None) };
+}
+
 /// A group's lanes as two words, at every start and length.
 #[test]
 fn vk_cpu_arch_a_lane_masks_cover_the_lanes() {
@@ -72,6 +79,80 @@ fn vk_cpu_arch_a_plain_lanes_need_nothing_of_the_cpu() {
     }
 }
 
+/// A run of any length from any lane is copied and sorted with AVX2 as a record
+/// at a time, and its plain lanes are the ones [`plain_run`] tells.
+#[test]
+fn vk_cpu_arch_a_avx2_copies_and_sorts_as_one_by_one() {
+    let mut stage = vec![0u128; xl::STAGE_RUNS * xl::RUN_BYTES / 16];
+    // SAFETY: the bytes outlive the core.
+    let x = unsafe { XCore::new(stage.as_mut_ptr().cast(), 256) };
+    for n in 0..8 {
+        x.shape_state[n].store((n % 3) as u8, Relaxed);
+    }
+    let mut seed = 0x9E37_79B9_7F4A_7C15u64;
+    let mut below = |n: u32| {
+        seed ^= seed << 13;
+        seed ^= seed >> 7;
+        seed ^= seed << 17;
+        (seed >> 20) as u32 % n
+    };
+    let tag = crate::descriptor::VIEW_TAG;
+    let mut kinds = [0u32; 5];
+    for round in 0..40 {
+        let mut page = [[0u8; 32]; GROUP_SLOTS as usize];
+        for r in page.iter_mut() {
+            let kind = below(4) << 30;
+            let w = match below(10) {
+                0 => [0; 3],
+                1 => [u32::MAX; 3],
+                2 => [tag ^ 1 << below(32), below(9), kind | below(9)],
+                // (All ones but for a word.)
+                3 => [[tag, u32::MAX, u32::MAX], [u32::MAX, 0, u32::MAX]][below(2) as usize],
+                4 => [tag, 0, kind],
+                _ => [tag, below(9), kind | below(9) << 8 | below(2)],
+            };
+            for (b, w) in r.chunks_exact_mut(4).zip(w) {
+                b.copy_from_slice(&w.to_le_bytes());
+            }
+            for b in r[12..].iter_mut() {
+                *b = below(256) as u8;
+            }
+        }
+        for lane0 in 0..GROUP_SLOTS {
+            let take = match round {
+                0 => GROUP_SLOTS - lane0,
+                _ => 1 + below(GROUP_SLOTS - lane0),
+            };
+            let recs = &page[lane0 as usize..(lane0 + take) as usize];
+            let src = recs.as_flattened();
+            let mut to = [[0xa5u8; 32]; GROUP_SLOTS as usize + 1];
+            let one = sorted_scalar(&mut to[..take as usize], recs);
+            assert_eq!(to[..take as usize], *recs);
+            assert_eq!(to[take as usize], [0xa5; 32]);
+            let mut to = [[0xa5u8; 32]; GROUP_SLOTS as usize + 1];
+            let any = copy_sorted(to[..take as usize].as_flattened_mut(), src);
+            assert_eq!(any, one, "{lane0} {take}");
+            assert_eq!(to[..take as usize], *recs);
+            assert_eq!(to[take as usize], [0xa5; 32], "one past the end");
+            assert_eq!(
+                any.plain_lanes(&x, src, lane0),
+                plain_run(&x, src, lane0),
+                "{lane0} {take}"
+            );
+            // Each record is of one kind, or past the page.
+            let all = [one.plain, one.placed, one.entries, one.textures];
+            let past = recs.iter().filter(|r| words32(r) == [u32::MAX; 3]).count() as u32;
+            let sum: u32 = all.iter().map(|m| m.count_ones()).sum();
+            assert_eq!(sum + past, take);
+            for (n, m) in kinds.iter_mut().zip(all) {
+                *n += m.count_ones();
+            }
+            kinds[4] += past;
+        }
+    }
+    assert!(kinds.iter().all(|&n| n > 100), "{kinds:?}");
+}
+
 /// What sorting a page's 128 records takes, decoded one by one and where they
 /// lie, over 4 MiB of them (the least of many turns: other work on the PC only
 /// adds). Prints; asserts nothing about time.
@@ -101,14 +182,19 @@ fn vk_cpu_p99_bench_arch_a_plain_lanes() {
         }
     }
     let mut to = vec![0u8; 4096];
-    let mut least = [f64::MAX; 2];
-    for turn in 0..400 {
-        let lean = turn % 2 == 1;
+    let mut least = [f64::MAX; 3];
+    for turn in 0..600 {
+        let way = turn % 3;
         let t = std::time::Instant::now();
         for p in &pages {
             let src = p.as_flattened();
+            if way == 2 {
+                let m = copy_sorted(&mut to, src).plain_lanes(&x, src, 0);
+                std::hint::black_box((&to, m));
+                continue;
+            }
             to.copy_from_slice(src);
-            let m = if lean {
+            let m = if way == 1 {
                 plain_run(&x, src, 0)
             } else {
                 let mut words = [[0u32; 3]; GROUP_SLOTS as usize];
@@ -120,12 +206,12 @@ fn vk_cpu_p99_bench_arch_a_plain_lanes() {
             std::hint::black_box((&to, m));
         }
         let ns = t.elapsed().as_nanos() as f64 / pages.len() as f64;
-        let at = &mut least[usize::from(lean)];
+        let at = &mut least[way];
         *at = at.min(ns);
     }
     eprintln!(
-        "a page's copy and sort: {:.0} ns decoded, {:.0} ns where it lies",
-        least[0], least[1]
+        "a page's copy and sort: {:.0} ns decoded, {:.0} ns where it lies, {:.0} ns as it is copied",
+        least[0], least[1], least[2]
     );
 }
 

@@ -1199,6 +1199,40 @@ pub(super) fn left_prearmed(at: usize) -> bool {
     s.engine.guards.unguarded_many(&[page])[0]
 }
 
+// ---- lists a thread keeps ----------------------------------------------------
+
+/// The longest list whose memory a thread keeps (1 GiB of 64 KiB pages).
+const KEPT: usize = 1 << 14;
+
+type Kept<T> = std::thread::LocalKey<std::cell::Cell<Vec<T>>>;
+
+std::thread_local! {
+    static PAGES: std::cell::Cell<Vec<PhysPage>> = const { std::cell::Cell::new(Vec::new()) };
+    static VAS: std::cell::Cell<Vec<u64>> = const { std::cell::Cell::new(Vec::new()) };
+    static MAPS: std::cell::Cell<Vec<(u64, PhysPage)>> =
+        const { std::cell::Cell::new(Vec::new()) };
+    static RUNS: std::cell::Cell<Vec<PhysRange>> = const { std::cell::Cell::new(Vec::new()) };
+    static SEGS: std::cell::Cell<Vec<Seg<'static>>> = const { std::cell::Cell::new(Vec::new()) };
+}
+
+/// `f` of `items` listed in the memory this thread keeps for such lists: every
+/// page mapped or unmapped took a few blocks that lived as long as the call. (A
+/// call inside `f` for the same kind finds none and takes its own.)
+fn listed<T, R>(
+    kept: &'static Kept<T>,
+    items: impl Iterator<Item = T>,
+    f: impl FnOnce(&[T]) -> R,
+) -> R {
+    let mut v = kept.try_with(std::cell::Cell::take).unwrap_or_default();
+    v.extend(items);
+    let r = f(&v);
+    v.clear();
+    if v.capacity() <= KEPT {
+        let _ = kept.try_with(|k| k.set(v));
+    }
+    r
+}
+
 // ---- the feed (called by xmem, under `PHYSICAL`) ---------------------------
 
 /// `mapped` calls that marked textures over newly shown pages
@@ -1246,8 +1280,9 @@ pub(super) fn mapped(base: usize, len: usize, slice: &Slice, fresh: bool) {
     let exact = victory_mem::guard::new_view_exact_on();
     if exact {
         if new_view_batch_on() {
-            let pages: Vec<PhysPage> = (0..n_pages).map(page_at).collect();
-            guard_new_view_exact_many(s, &pages, base);
+            listed(&PAGES, (0..n_pages).map(page_at), |pages| {
+                guard_new_view_exact_many(s, pages, base);
+            });
         } else {
             for k in 0..n_pages {
                 guard_new_view_exact(s, page_at(k), base + k * PAGE);
@@ -1259,10 +1294,9 @@ pub(super) fn mapped(base: usize, len: usize, slice: &Slice, fresh: bool) {
     // a page. Then (exact off) each page's view gets the card path's
     // protection, as before (after its watches, as before).
     if fresh {
-        let maps: Vec<(u64, PhysPage)> = (0..n_pages)
-            .map(|k| ((base + k * PAGE) as u64, page_at(k)))
-            .collect();
-        for (k, took) in s.engine.map_many(&maps).into_iter().enumerate() {
+        let maps = (0..n_pages).map(|k| ((base + k * PAGE) as u64, page_at(k)));
+        let taken = listed(&MAPS, maps, |maps| s.engine.map_many(maps));
+        for (k, took) in taken.into_iter().enumerate() {
             if took {
                 shown = Some(match shown {
                     Some((from, n)) => (from, n + 1),
@@ -1444,12 +1478,12 @@ fn new_view_batch_on() -> bool {
 /// all of them at once, and runs that continue from one page into the next
 /// at this view are one `VirtualProtect`.
 fn guard_new_view_exact_many(s: &State, pages: &[PhysPage], base: usize) {
-    let vas: Vec<u64> = (0..pages.len()).map(|k| (base + k * PAGE) as u64).collect();
-    s.engine
-        .with_new_view_units_many(pages, &vas, |now, parts| {
+    let vas = (0..pages.len()).map(|k| (base + k * PAGE) as u64);
+    listed(&VAS, vas, |vas| {
+        s.engine.with_new_view_units_many(pages, vas, |now, parts| {
             let r = s.views.read();
             let _l = stripe::lock_many(pages.iter().copied());
-            let mut segs: Vec<Seg> = Vec::new();
+            let mut segs = again(SEGS.try_with(std::cell::Cell::take).unwrap_or_default());
             let mut any_part = false;
             for (k, (&page, now)) in pages.iter().zip(now).enumerate() {
                 let Some((to @ (Protect::WriteGuard | Protect::NoAccess), units)) = *now else {
@@ -1502,7 +1536,20 @@ fn guard_new_view_exact_many(s: &State, pages: &[PhysPage], base: usize) {
                 );
                 start = end;
             }
+            if segs.capacity() <= KEPT {
+                let _ = SEGS.try_with(|k| k.set(again(segs)));
+            }
         });
+    });
+}
+
+/// `v` emptied, its memory for segments of another borrow (the same block: the
+/// elements are of one layout, and none is made).
+fn again<'b>(mut v: Vec<Seg<'_>>) -> Vec<Seg<'b>> {
+    v.clear();
+    v.into_iter()
+        .map(|_| -> Seg<'b> { unreachable!("emptied") })
+        .collect()
 }
 
 /// The view at `at` (`size` bytes, showing `slice`) was taken away. Pages in
@@ -1517,12 +1564,11 @@ pub(super) fn unmapped(at: usize, size: usize, slice: &Slice, base: usize, end: 
     s.views.remove(at, size, section, first);
     // One engine call for the view's pages (`Engine::unmap_many`: the
     // watches over them follow in one protector call).
-    let vas: Vec<u64> = (0..size.div_ceil(PAGE))
+    let vas = (0..size.div_ceil(PAGE))
         .map(|k| at + k * PAGE)
         .filter(|&va| va >= base && va < end)
-        .map(|va| va as u64)
-        .collect();
-    s.engine.unmap_many(&vas);
+        .map(|va| va as u64);
+    listed(&VAS, vas, |vas| s.engine.unmap_many(vas));
     // WP-M17: the textures over the pages just unmapped have less of
     // themselves mapped (the residency step recomputes which levels are
     // present; a no-op while the feed is off).
@@ -1587,27 +1633,32 @@ pub(super) fn will_write(first: &Slice, within: usize, len: usize) {
     let Some(end) = within.checked_add(len) else {
         return;
     };
-    let runs: Vec<PhysRange> = (within / PAGE..end.div_ceil(PAGE))
-        .map(|k| {
-            let lo = within.max(k * PAGE) - k * PAGE;
-            let hi = end.min((k + 1) * PAGE) - k * PAGE;
-            PhysRange {
-                page: PhysPage {
-                    section: SectionId(id),
-                    page: (first.index + k) as u32,
-                },
-                offset: lo as u32,
-                len: (hi - lo) as u32,
-            }
-        })
-        .collect();
+    let runs = (within / PAGE..end.div_ceil(PAGE)).map(|k| {
+        let lo = within.max(k * PAGE) - k * PAGE;
+        let hi = end.min((k + 1) * PAGE) - k * PAGE;
+        PhysRange {
+            page: PhysPage {
+                section: SectionId(id),
+                page: (first.index + k) as u32,
+            },
+            offset: lo as u32,
+            len: (hi - lo) as u32,
+        }
+    });
+    listed(&RUNS, runs, |runs| will_write_runs(s, runs));
+}
+
+fn will_write_runs(s: &State, runs: &[PhysRange]) {
+    if runs.is_empty() {
+        return;
+    }
     let _up = ceiling::raise();
     // `VICTORY_VK_DS_ACQUIRE`: no copy-back may land on these bytes once
     // they are written (`Engine::acquire_for_overwrite`).
     if victory_mem::engine::ds_acquire_on() {
-        s.engine.acquire_for_overwrite(&runs);
+        s.engine.acquire_for_overwrite(runs);
     }
-    s.engine.will_write_phys(&runs);
+    s.engine.will_write_phys(runs);
 }
 
 /// Wave H13a: [`will_write`] over a multi-segment plain destination whose
@@ -1616,29 +1667,18 @@ pub(super) fn will_write_slices(ranges: &[(Slice, usize, usize)]) {
     let Some(s) = state() else {
         return;
     };
-    let mut runs = Vec::with_capacity(ranges.len());
-    for (slice, lo, hi) in ranges {
+    let runs = ranges.iter().filter_map(|(slice, lo, hi)| {
         let id = slice.section.4.load(Ordering::Acquire);
-        if id == 0 || hi <= lo {
-            continue;
-        }
-        runs.push(PhysRange {
+        (id != 0 && hi > lo).then(|| PhysRange {
             page: PhysPage {
                 section: SectionId(id),
                 page: slice.index as u32,
             },
             offset: *lo as u32,
             len: (hi - lo) as u32,
-        });
-    }
-    if !runs.is_empty() {
-        let _up = ceiling::raise();
-        // As `will_write`.
-        if victory_mem::engine::ds_acquire_on() {
-            s.engine.acquire_for_overwrite(&runs);
-        }
-        s.engine.will_write_phys(&runs);
-    }
+        })
+    });
+    listed(&RUNS, runs, |runs| will_write_runs(s, runs));
 }
 
 /// [`written`] for bytes `[lo, hi)` of each page, already looked up (one
@@ -1647,18 +1687,17 @@ pub(super) fn written_slices(ranges: &[(Slice, usize, usize)]) {
     let Some(s) = state() else {
         return;
     };
-    let runs: Vec<PhysRange> = ranges
-        .iter()
-        .map(|(slice, lo, hi)| PhysRange {
-            page: PhysPage {
-                section: id_of(&slice.section),
-                page: slice.index as u32,
-            },
-            offset: *lo as u32,
-            len: (hi - lo) as u32,
-        })
-        .collect();
-    s.engine.record_phys(&runs, Producer::DirectStorage);
+    let runs = ranges.iter().map(|(slice, lo, hi)| PhysRange {
+        page: PhysPage {
+            section: id_of(&slice.section),
+            page: slice.index as u32,
+        },
+        offset: *lo as u32,
+        len: (hi - lo) as u32,
+    });
+    listed(&RUNS, runs, |runs| {
+        s.engine.record_phys(runs, Producer::DirectStorage)
+    });
 }
 
 /// A section was freed (nothing shows it, nothing holds it).
