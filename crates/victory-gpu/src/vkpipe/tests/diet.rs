@@ -1,7 +1,6 @@
 //! What the title's pipelines take in memory (`vkpipe::diet`).
 
 use super::*;
-use crate::vkpipe::diet::{COOL_S, Container, Cooled, now_s, sweep};
 
 /// The process's working set and private bytes.
 fn memory() -> (i64, i64) {
@@ -96,102 +95,11 @@ fn prime_compute(container: &[u8]) {
     prime_translation("compute", container, t);
 }
 
-/// A folder of the test's own, gone with it.
-fn folder() -> tempfile::TempDir {
-    tempfile::tempdir().expect("a folder")
-}
-
-fn save(folder: &std::path::Path, bytes: &[u8]) {
-    let hash = blake3::hash(bytes).to_hex();
-    std::fs::write(folder.join(format!("{}.cdxil", &hash[..16])), bytes).expect("written");
-}
-
-fn container(bytes: &[u8]) -> Container {
-    Container::new(bytes, *blake3::hash(bytes).as_bytes())
-}
-
-// Containers go when nothing asked for them a while and their file has these
-// very bytes, and only then; asked for again they are the same.
+// With the SPIR-V let go: a new set of formats, a new pipeline of the same
+// shaders and the same formats again are the pipelines that they are with it in
+// memory, and equal stages and states are one object.
 #[test]
-fn vk_cpu_containers_go_only_for_a_file_that_has_them() {
-    let dir = folder();
-    let later = || now_s() + COOL_S;
-    let bytes = b"a container of a console shader".to_vec();
-    let c = container(&bytes);
-    assert_eq!(c.cool(dir.path(), now_s()), Cooled::Nothing, "just made");
-    assert_eq!(c.cool(dir.path(), later()), Cooled::Stays, "no file");
-    save(dir.path(), &bytes);
-    let file = std::fs::read_dir(dir.path())
-        .unwrap()
-        .next()
-        .unwrap()
-        .unwrap()
-        .path();
-    std::fs::write(&file, b"other bytes").unwrap();
-    let c = container(&bytes);
-    assert_eq!(c.cool(dir.path(), later()), Cooled::Stays, "another's file");
-    assert!(c.is_held());
-    save(dir.path(), &bytes);
-    let c = container(&bytes);
-    assert_eq!(c.cool(dir.path(), later()), Cooled::Gone);
-    assert!(!c.is_held());
-    assert_eq!(c.len(), bytes.len(), "its length needs no read");
-    assert!(!c.is_held());
-    assert_eq!(c.bytes()[..], bytes[..]);
-    assert!(c.is_held() && !c.due(now_s()), "and warm again");
-    // Lent out as a slice: it stays, and the slice with it.
-    let slice: &[u8] = &c;
-    assert_eq!(c.cool(dir.path(), later()), Cooled::Nothing);
-    assert_eq!(slice, bytes);
-    // The file altered or gone once the bytes are: nothing, never other bytes.
-    let c = container(&bytes);
-    assert_eq!(c.cool(dir.path(), later()), Cooled::Gone);
-    std::fs::write(&file, b"other bytes").unwrap();
-    assert!(c.bytes().is_empty() && c.is_empty());
-    std::fs::remove_file(&file).unwrap();
-    assert!(c.bytes().is_empty());
-    save(dir.path(), &bytes);
-    assert_eq!(c.bytes()[..], bytes[..], "back with the file");
-}
-
-// Thousands of them: the memory comes back. (How much of it the system sees
-// again is the allocator's: under wine 35 MiB of 59 from its heap.)
-#[test]
-fn serial_vk_containers_let_go_give_their_memory_back() {
-    let dir = folder();
-    let make = |i: u32| -> Vec<u8> {
-        let words = (0..5120u32).map(|k| k.wrapping_mul(0x9e37_79b9) ^ i);
-        words.flat_map(u32::to_le_bytes).collect()
-    };
-    const N: u32 = 3000;
-    let start = memory().0;
-    let all: Vec<Container> = (0..N).map(|i| container(&make(i))).collect();
-    for i in 0..N {
-        save(dir.path(), &make(i));
-    }
-    let full = memory().0;
-    let now = now_s() + COOL_S;
-    assert!(all.iter().all(|c| c.cool(dir.path(), now) == Cooled::Gone));
-    assert!(all.iter().all(|c| !c.is_held()));
-    let left = memory().0;
-    let mb = |b: i64| b as f64 / f64::from(1 << 20);
-    eprintln!(
-        "{N} containers of 20 KiB: {:.1} MiB resident, {:.1} let go",
-        mb(full - start),
-        mb(full - left)
-    );
-    assert!(full - left > 25 << 20, "{full} {left}");
-    for i in (0..N).step_by(97) {
-        assert_eq!(all[i as usize].bytes()[..], make(i)[..]);
-    }
-}
-
-// With the containers and the SPIR-V let go: a new set of formats, a new
-// pipeline of the same shaders and the same formats again are the pipelines
-// that they are with both in memory; what a recording asks of a shader needs no
-// read.
-#[test]
-fn gpu_vk_pipelines_are_made_with_the_containers_and_words_let_go() {
+fn gpu_vk_pipelines_are_made_with_the_words_let_go() {
     if !in_vk() {
         return;
     }
@@ -230,21 +138,13 @@ fn gpu_vk_pipelines_are_made_with_the_containers_and_words_let_go() {
     let compute = vk_of(c).unwrap().compute_ticket().expect("a ticket");
     made(b, compute).expect("made");
 
-    let dir = folder();
-    for bytes in [&vs, &ps, &cs] {
-        save(dir.path(), bytes);
-    }
-    let gone = sweep(crate::pipeline::each_shader, dir.path(), now_s() + COOL_S);
-    assert_eq!(gone, 3);
     victory_vk::shader::keep::cool(1 << 40);
     for s in pso.stages() {
         assert!(s.spirv.held().is_none(), "{:?}'s words are gone", s.stage);
     }
     let shaders = crate::pipeline::shaders_of(p);
-    assert!(shaders.iter().all(|s| !s.container.is_held()));
     assert_eq!(shaders[1].program_name().as_deref(), Some("PS_DietPixel"));
     assert!(!shaders[0].is_st_ds() && !shaders[0].resolves_light());
-    assert!(shaders.iter().all(|s| !s.container.is_held()), "no read");
 
     let second = graphics(pso, &[10], 40, 1, false).expect("a ticket");
     assert_ne!(first, second);
@@ -284,7 +184,7 @@ fn gpu_vk_stages_made_by_threads_at_once_can_all_be_let_go() {
     prime_compute(&cs);
     let mut found = None;
     crate::pipeline::each_shader(&mut |s| {
-        if s.container.bytes()[..] == cs[..] {
+        if s.container == cs {
             found = Some(s.clone());
         }
     });

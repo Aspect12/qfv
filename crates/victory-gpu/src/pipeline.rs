@@ -18,7 +18,6 @@ use std::sync::{Arc, Mutex, OnceLock};
 
 use crate::object::{self, E_INVALIDARG, HRESULT, Iid, Object, PIPELINE, Table, This, guid};
 use crate::resource::PAGEABLE_IIDS;
-use crate::vkpipe::diet::{self, Container};
 
 pub(crate) const PIPELINE_IIDS: [Iid; 4] = [
     guid(
@@ -60,9 +59,7 @@ pub(crate) struct Shader {
     /// Wave H8e: precomputed `BAKE_PIXEL_SHADERS` prefix match (checked once
     /// at shader creation instead of string-prefix scanning on every draw).
     pub(crate) is_bake: bool,
-    /// The bytes it is, in memory only while they are of use
-    /// ([`crate::vkpipe::diet`]).
-    pub(crate) container: Container,
+    pub(crate) container: Vec<u8>,
     /// [`Shader::program_name`], once asked.
     #[cfg(windows)]
     name: OnceLock<Option<Box<str>>>,
@@ -140,7 +137,7 @@ static SHADERS: Mutex<Option<HashMap<[u8; 32], Arc<Shader>>>> = Mutex::new(None)
 fn shader(stage: &'static str, bytes: &[u8]) -> Arc<Shader> {
     let full = blake3::hash(bytes);
     let mut shaders = SHADERS.lock().unwrap_or_else(|e| e.into_inner());
-    let shader = shaders
+    shaders
         .get_or_insert_with(HashMap::new)
         .entry(*full.as_bytes())
         .or_insert_with(|| {
@@ -152,7 +149,7 @@ fn shader(stage: &'static str, bytes: &[u8]) -> Arc<Shader> {
                 stage,
                 hash,
                 is_bake,
-                container: Container::new(bytes, *full.as_bytes()),
+                container: bytes.to_vec(),
                 #[cfg(windows)]
                 name: OnceLock::new(),
                 #[cfg(windows)]
@@ -170,13 +167,12 @@ fn shader(stage: &'static str, bytes: &[u8]) -> Arc<Shader> {
                 #[cfg(windows)]
                 vk_facts: OnceLock::new(),
             })
-        });
-    shader.container.touch();
-    shader.clone()
+        })
+        .clone()
 }
 
-/// Calls `f` with every shader seen.
-#[cfg(windows)]
+/// Calls `f` with every shader seen (tests).
+#[cfg(all(test, windows))]
 pub(crate) fn each_shader(f: &mut dyn FnMut(&Arc<Shader>)) {
     let shaders = SHADERS.lock().unwrap_or_else(|e| e.into_inner());
     shaders.iter().flat_map(HashMap::values).for_each(f);
@@ -197,7 +193,7 @@ impl Shader {
     /// Lifted hardware ray-query TLAS bindings `(tlas_root_slot, table_root_slot, table_dword)`.
     pub(crate) fn tlas_srvs(&self) -> &[(u8, u8, u32)] {
         self.tlas_srvs
-            .get_or_init(|| victory_shader::emit::ray_queries(&self.container.bytes()).tlas_srvs)
+            .get_or_init(|| victory_shader::emit::ray_queries(&self.container).tlas_srvs)
     }
 
     /// Whether its program is the one that resolves the probes' indirect
@@ -212,7 +208,7 @@ impl Shader {
     }
 
     fn find_name(&self) -> Option<Box<str>> {
-        let c = self.container.bytes();
+        let c = &self.container;
         let ident = |b: u8| b.is_ascii_alphanumeric() || b == b'_';
         (0..c.len().saturating_sub(4)).find_map(|i| {
             let p = &c[i..i + 3];
@@ -230,7 +226,6 @@ impl Shader {
     pub(crate) fn resolves_light(&self) -> bool {
         *self.resolves_light.get_or_init(|| {
             self.container
-                .bytes()
                 .windows(crate::ambient::PROGRAM.len())
                 .any(|w| w == crate::ambient::PROGRAM)
         })
@@ -246,7 +241,7 @@ impl Shader {
     pub(crate) fn is_st_ds(&self) -> bool {
         *self
             .is_st_ds
-            .get_or_init(|| is_st_ds_of(&self.hash, &self.container.bytes()))
+            .get_or_init(|| is_st_ds_of(&self.hash, &self.container))
     }
 }
 
@@ -331,23 +326,7 @@ impl Shader {
         if self.dxil_kept().is_none() {
             return Ok(std::borrow::Cow::Borrowed(&t.host.dxil));
         }
-        crate::shader_cache::host_shader(&self.container.bytes()).map(|h| h.dxil.into())
-    }
-
-    /// What a recording may ask of the container, found while it is still in
-    /// memory ([`diet::sweep`]). (Ray queries only where the translation has a
-    /// root for one: finding them can take a translation.)
-    pub(crate) fn keep_facts(&self) {
-        self.resolves_light();
-        self.is_st_ds();
-        self.name.get_or_init(|| self.find_name());
-        let rays = |t: &Arc<Translated>| {
-            let mut roots = t.host.root_srvs.iter();
-            crate::vkrt::requested() && roots.any(|&s| crate::vkrt::is_tlas_slot(s))
-        };
-        if self.translated().is_some_and(rays) {
-            self.tlas_srvs();
-        }
+        crate::shader_cache::host_shader(&self.container).map(|h| h.dxil.into())
     }
 
     /// The translation, made on first use; a shader that does not
@@ -360,7 +339,7 @@ impl Shader {
                     victory_shader::phase::take(),
                 );
                 #[allow(unused_mut)]
-                let mut done = translate(&self.container.bytes());
+                let mut done = translate(&self.container);
                 victory_vk::shader::times::note(
                     victory_vk::shader::times::Work::Translate,
                     t,
@@ -374,8 +353,7 @@ impl Shader {
                     let dir = std::path::PathBuf::from(dir);
                     let _ = std::fs::create_dir_all(&dir);
                     let stem = format!("{}.{}", self.hash, self.stage);
-                    let _ =
-                        std::fs::write(dir.join(format!("{stem}.cdxil")), self.container.bytes());
+                    let _ = std::fs::write(dir.join(format!("{stem}.cdxil")), &self.container);
                     if let Ok(t) = &done {
                         let _ = std::fs::write(dir.join(format!("{stem}.dxil")), &t.host.dxil);
                     }
@@ -460,8 +438,7 @@ fn of_builder(shaders: &[Arc<Shader>]) -> bool {
         return false;
     }
     *shader.spilled.get_or_init(|| {
-        let bytes = shader.container.bytes();
-        let Ok(c) = Container::parse(&bytes) else {
+        let Ok(c) = Container::parse(&shader.container) else {
             return false;
         };
         c.part(FourCC::DXIL)
@@ -627,8 +604,6 @@ fn hand_out(
     let vk = crate::vkpipe::make(&shaders, vk_state);
     #[cfg(windows)]
     let builder = of_builder(&shaders);
-    #[cfg(windows)]
-    diet::start(each_shader);
     let pipeline = Box::new(Pipeline {
         object: Object::new(&FUNCTIONS),
         packet: [0; 8],
@@ -878,7 +853,7 @@ mod tests {
         pipeline(p)
             .shaders
             .iter()
-            .map(|s| (s.stage, s.container.bytes().to_vec()))
+            .map(|s| (s.stage, s.container.clone()))
             .collect()
     }
 

@@ -47,7 +47,7 @@
 
 use std::collections::VecDeque;
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicPtr, AtomicU8, AtomicU32, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU8, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 
 #[path = "xlat_spv.rs"]
 pub mod spv;
@@ -472,53 +472,13 @@ fn pick_region(n: usize, head: usize, tail: usize, want: usize) -> (usize, usize
     }
 }
 
-/// [`XCore`]'s cached copy of the staging ring: zeroed memory of the system's
-/// allocator, which gives it page by page as it is touched. (Not the process's
-/// allocator: that may have it in large pages, all there from the start.)
-struct StageShadow(*mut u8);
-
-impl StageShadow {
-    const LAYOUT: std::alloc::Layout =
-        match std::alloc::Layout::from_size_align(STAGE_RUNS * RUN_BYTES, 16) {
-            Ok(l) => l,
-            Err(_) => panic!("the ring's size"),
-        };
-
-    fn new() -> StageShadow {
-        use std::alloc::GlobalAlloc;
-        // SAFETY: the layout has a size.
-        let at = unsafe { std::alloc::System.alloc_zeroed(Self::LAYOUT) };
-        if at.is_null() {
-            std::alloc::handle_alloc_error(Self::LAYOUT);
-        }
-        StageShadow(at)
-    }
-}
-
-impl Drop for StageShadow {
-    fn drop(&mut self) {
-        use std::alloc::GlobalAlloc;
-        // SAFETY: made in `new` with this layout.
-        unsafe { std::alloc::System.dealloc(self.0, Self::LAYOUT) };
-    }
-}
-
 /// True Architecture A's batch state beside B4's [`super::gpu::Core`].
 pub struct XCore {
-    /// Where run 0 of the staging ring would be for the CPU: the mapped ring,
-    /// or `shadow` less the open batch's first run.
-    stage: AtomicPtr<u8>,
+    /// The staging ring (mapped, `STAGE_RUNS * RUN_BYTES` bytes).
+    stage: *mut u8,
     /// The CPU edits headers with atomic RMWs. For a write-combined ring
     /// edit cached memory and publish each sealed region in one copy.
-    ///
-    /// Only the open batch's runs are read and written here (a sealed one's
-    /// are in the ring), so the open batch always begins at its front
-    /// ([`Self::rebase`]) and it takes the memory of the largest batch there
-    /// was, some thousands of runs; with the runs at the ring's own places
-    /// each lap went through all 138 MiB.
-    shadow: Option<StageShadow>,
-    /// The open batch begins at `shadow`'s front.
-    front: bool,
+    shadow: Option<Box<[std::cell::UnsafeCell<u128>]>>,
     card_stage: *mut u8,
     /// The card owns the slot (its shadows are stale).
     pub gpu: Bits,
@@ -611,9 +571,8 @@ impl XCore {
     /// touch them.
     pub unsafe fn new(stage: *mut u8, slots: u32) -> XCore {
         XCore {
-            stage: AtomicPtr::new(stage),
+            stage,
             shadow: None,
-            front: false,
             card_stage: stage,
             // Every slot starts as the CPU's.
             gpu: Bits::new(slots as usize, false),
@@ -692,44 +651,19 @@ impl XCore {
 
     /// Called before the first reservation, while the core is private.
     pub(super) fn cache_stage(&mut self) {
-        self.cache_stage_at(super::gpu::ram_diet());
-    }
-
-    fn cache_stage_at(&mut self, front: bool) {
-        self.shadow = Some(StageShadow::new());
-        self.front = front;
-        self.rebase(0);
-    }
-
-    /// The open batch's first run is now `start`. Under B4's open write lock
-    /// (no one has a run, and the sealed batch's are copied).
-    fn rebase(&self, start: usize) {
-        if let Some(shadow) = &self.shadow {
-            let front = shadow.0;
-            let less = if self.front { start * RUN_BYTES } else { 0 };
-            // (Below the allocation: only runs from `start` on are asked for.)
-            self.stage
-                .store(front.wrapping_sub(less), Ordering::Relaxed);
-        }
-    }
-
-    /// Run `idx`'s first byte for the CPU.
-    #[inline(always)]
-    fn run_at(&self, idx: usize) -> *mut u8 {
-        // Relaxed: it changes under the open write lock, and is read under the
-        // read lock.
-        self.stage
-            .load(Ordering::Relaxed)
-            .wrapping_add(idx * RUN_BYTES)
+        let shadow: Box<[_]> = (0..STAGE_RUNS * RUN_BYTES / 16)
+            .map(|_| std::cell::UnsafeCell::new(0u128))
+            .collect();
+        self.stage = shadow.as_ptr().cast_mut().cast();
+        self.shadow = Some(shadow);
     }
 
     /// Run `idx`'s header word `w`.
     #[inline(always)]
     pub fn hdr(&self, idx: usize, w: usize) -> &AtomicU32 {
         debug_assert!(idx < STAGE_RUNS && w < RUN_HDR / 4);
-        // SAFETY: inside the ring (`new`'s contract) or the shadow (a run of
-        // the open batch: `rebase`); 4-aligned.
-        unsafe { AtomicU32::from_ptr(self.run_at(idx).add(w * 4).cast::<u32>()) }
+        // SAFETY: inside the ring (`new`'s contract); 4-aligned.
+        unsafe { AtomicU32::from_ptr(self.stage.add(idx * RUN_BYTES + w * 4).cast::<u32>()) }
     }
 
     /// Run `idx`'s record bytes (`GROUP_SLOTS * 32`).
@@ -739,9 +673,12 @@ impl XCore {
     #[allow(clippy::mut_from_ref)]
     #[inline(always)]
     pub unsafe fn records(&self, idx: usize) -> &mut [u8] {
-        // SAFETY: as in `hdr`; the caller's contract.
+        // SAFETY: inside the ring; the caller's contract.
         unsafe {
-            std::slice::from_raw_parts_mut(self.run_at(idx).add(RUN_HDR), GROUP_SLOTS as usize * 32)
+            std::slice::from_raw_parts_mut(
+                self.stage.add(idx * RUN_BYTES + RUN_HDR),
+                GROUP_SLOTS as usize * 32,
+            )
         }
     }
 
@@ -1006,7 +943,6 @@ impl XCore {
         let n = STAGE_RUNS;
         let Some(&(_, tail, _)) = r.inflight.front() else {
             r.head = 0;
-            self.rebase(0);
             return (0, n);
         };
         let want = if r.wrap_early {
@@ -1016,7 +952,6 @@ impl XCore {
         };
         let (start, limit) = pick_region(n, r.head, tail, want);
         r.head = start;
-        self.rebase(start);
         (start, limit)
     }
 
@@ -1034,8 +969,7 @@ impl XCore {
     fn collect_deferred(&self, start: usize, count: usize) {
         let mut out = self.deferred.lock().unwrap_or_else(|e| e.into_inner());
         for idx in start..start + count {
-            // (The ring's: the shadow is the open batch's.)
-            let g = self.feedback(idx, hdr::GROUP);
+            let g = self.hdr(idx, hdr::GROUP).load(Ordering::Relaxed);
             for w in 0..4 {
                 let mut m = self.feedback(idx, hdr::DEFERRED + w);
                 while m != 0 {
@@ -1070,18 +1004,21 @@ impl XCore {
                     let hi = hi.min(GROUP_SLOTS as usize);
                     let lo = lo.min(hi);
                     let off = idx * RUN_BYTES;
-                    let from = self.run_at(idx);
                     // SAFETY: the open write lock excludes every writer. Runs
                     // are inside the ring, disjoint from all in-flight
                     // regions, and the coherent mapping is published by the
                     // following submit.
                     unsafe {
-                        std::ptr::copy_nonoverlapping(from, self.card_stage.add(off), RUN_HDR);
+                        std::ptr::copy_nonoverlapping(
+                            self.stage.add(off),
+                            self.card_stage.add(off),
+                            RUN_HDR,
+                        );
                         if hi > lo {
-                            let r = RUN_HDR + lo * 32;
+                            let r = off + RUN_HDR + lo * 32;
                             std::ptr::copy_nonoverlapping(
-                                from.add(r),
-                                self.card_stage.add(off + r),
+                                self.stage.add(r),
+                                self.card_stage.add(r),
                                 (hi - lo) * 32,
                             );
                         }
@@ -2731,102 +2668,6 @@ mod tests {
             assert_eq!(*rec.add(3 * 32 + 31), 0, "below LO: not sent");
             assert_eq!(*rec.add(8 * 32), 0, "from HI: not sent");
         }
-    }
-
-    /// The process's memory that is in RAM.
-    #[cfg(target_os = "linux")]
-    fn resident() -> i64 {
-        let s = std::fs::read_to_string("/proc/self/statm").unwrap();
-        s.split(' ').nth(1).unwrap().parse::<i64>().unwrap() * 4096
-    }
-
-    /// 64 batches of 1000 runs, two in flight: what the card gets of each, and
-    /// (not compared) the RAM it took.
-    #[cfg(target_os = "linux")]
-    fn laps(front: bool) -> (Vec<blake3::Hash>, Vec<u32>, i64) {
-        let (m, mut x) = core(1 << 17);
-        // The ring's own pages are there already.
-        // SAFETY: the test's memory, `STAGE_RUNS * RUN_BYTES` bytes.
-        unsafe { std::ptr::write_bytes(x.card_stage, 0, STAGE_RUNS * RUN_BYTES) };
-        let before = resident();
-        x.cache_stage_at(front);
-        let mut o = XOpen::default();
-        x.reopen(&mut o, &|_| true);
-        let (mut sent, mut deferred) = (Vec::new(), Vec::new());
-        for serial in 1..=64u64 {
-            for k in 0..1000u32 {
-                // Some groups twice: the second run merges the first.
-                let g = k % 900;
-                let mut r = x.stage(&o, serial, g, k % 7, 100 + k % 28).expect("room");
-                let at = (k % 7) as usize * 32;
-                r.records()[at..100 * 32].fill((serial as u32 * 31 + k) as u8);
-                r.seed(k % 7 + 1, true, false);
-                drop(r);
-                x.take_slot(g * GROUP_SLOTS + 9, serial, |_| false);
-                let lit = Lit::B0([k, serial as u32, 3, 4]);
-                x.take_slot_lit(g * GROUP_SLOTS + 11, serial, |_| false, lit);
-            }
-            let s = x.seal(&mut o, serial, &|d| d + 2 < serial);
-            assert_eq!(s.count, 1000);
-            let mut h = blake3::Hasher::new();
-            for i in s.start..s.start + s.count {
-                let (lo, hi) = (x.feedback(i, hdr::LO), x.feedback(i, hdr::HI));
-                // SAFETY: inside the ring; what the card reads of the run.
-                h.update(unsafe {
-                    std::slice::from_raw_parts(x.card_stage.add(i * RUN_BYTES), RUN_HDR)
-                });
-                // SAFETY: as above.
-                h.update(unsafe {
-                    std::slice::from_raw_parts(
-                        x.card_stage.add(i * RUN_BYTES + RUN_HDR + lo as usize * 32),
-                        (hi - lo) as usize * 32,
-                    )
-                });
-            }
-            sent.push(h.finalize());
-            // The card leaves a slot of the batch's last run to the CPU.
-            // SAFETY: inside the ring, after the seal.
-            unsafe {
-                let run = |i: usize| x.card_stage.add(i * RUN_BYTES).cast::<u32>();
-                *run(s.start + 999).add(hdr::DEFERRED) = 1 << 3;
-                *run(s.start).add(hdr::ANY_DEFERRED) = 1;
-            }
-            deferred.extend(x.take_deferred());
-        }
-        let took = resident() - before;
-        drop(x);
-        drop(m);
-        (sent, deferred, took)
-    }
-
-    // `VICTORY_VK_DESC_RAM_DIET`: the open batch at the shadow's front sends the
-    // card what it did at the ring's places, lap after lap, and says the same
-    // slots back, in the memory of one batch. Alone in its process, as it looks
-    // at the process's memory.
-    #[cfg(target_os = "linux")]
-    #[test]
-    fn vk_cpu_xlat_a_shadow_of_the_open_batch_sends_the_same_and_stays_small() {
-        const MARK: &str = "VICTORY_TEST_SHADOW_RAM";
-        if std::env::var_os(MARK).is_none() {
-            let name = "desc::xlat::tests::vk_cpu_xlat_a_shadow_of_the_open_batch_sends_the_same_and_stays_small";
-            let out = std::process::Command::new(std::env::current_exe().unwrap())
-                .args([name, "--exact", "--nocapture"])
-                .env(MARK, "1")
-                .output()
-                .unwrap();
-            let log = String::from_utf8_lossy(&out.stderr).into_owned()
-                + &String::from_utf8_lossy(&out.stdout);
-            assert!(out.status.success() && log.contains("1 passed"), "{log}");
-            return;
-        }
-        let (sent, deferred, small) = laps(true);
-        let (was_sent, was_deferred, whole) = laps(false);
-        eprintln!("resident: {} KiB, was {} KiB", small >> 10, whole >> 10);
-        assert_eq!(sent, was_sent);
-        assert_eq!(deferred, was_deferred);
-        assert!(deferred.len() > 50 && deferred.iter().all(|s| s % GROUP_SLOTS == 3));
-        assert!(whole > 100 << 20, "{whole}");
-        assert!(small < 12 << 20, "{small}");
     }
 
     #[test]

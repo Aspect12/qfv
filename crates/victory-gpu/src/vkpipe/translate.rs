@@ -62,7 +62,7 @@ pub(super) enum Source<'a> {
     /// `program`: the key's program part when the DXIL's bytes were let go
     /// (`VICTORY_VK_DXIL_DROP`; `dxil` is empty then).
     Title {
-        container: &'a super::diet::Container,
+        container: &'a [u8],
         dxil: &'a [u8],
         program: Option<&'a victory_vk::shader::cache::KeyProgram>,
     },
@@ -149,7 +149,7 @@ pub(super) fn convert(
         let made = match (fixture, source) {
             (Some(f), _) => Ok(f),
             (None, Source::Title { container, .. }) => {
-                victory_shader::emit_spirv::translate_spirv(&container.bytes(), &layout)
+                victory_shader::emit_spirv::translate_spirv(container, &layout)
                     .map(|(words, wave)| (if hoist { mesh_hoist(words) } else { words }, wave))
             }
             (None, Source::Rect { vs, ps }) => {
