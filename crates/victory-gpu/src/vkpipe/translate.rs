@@ -3,6 +3,9 @@
 
 use super::*;
 
+#[path = "bda_group/mod.rs"]
+mod bda_group;
+
 /// Stage 4A: how many programs the direct emitter has made (the progress line).
 static DIRECT_SPIRV_OK: AtomicU64 = AtomicU64::new(0);
 
@@ -200,7 +203,9 @@ pub(super) fn convert(
     } else {
         (s, None)
     };
-    let final_key = simplified.unwrap_or(key.0);
+    // `VICTORY_VK_W30_BDA_GROUP` (on by default): the same for a stage that
+    // reads several words of a room-checked root view at once.
+    let (s, final_key) = bda_group::group(b, s, simplified.unwrap_or(key.0));
     let mut map = INTERN.lock().unwrap_or_else(|e| e.into_inner());
     if let Some((hit, k)) = map.get(&key.0).and_then(|(w, k)| Some((w.upgrade()?, *k))) {
         return Ok((hit, k));
