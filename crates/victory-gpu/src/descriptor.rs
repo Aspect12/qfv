@@ -17,6 +17,8 @@ mod buffer_view;
 mod handle_views;
 // vk-sync-page-fast: the submit thread's sync as one pipeline.
 #[cfg(windows)]
+pub(crate) mod late_mirror;
+#[cfg(windows)]
 mod sync_pipe;
 // The locks the sync shares, held above the title's job threads.
 #[cfg(windows)]
