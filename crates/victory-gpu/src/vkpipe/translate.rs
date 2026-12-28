@@ -62,7 +62,7 @@ pub(super) enum Source<'a> {
     /// `program`: the key's program part when the DXIL's bytes were let go
     /// (`VICTORY_VK_DXIL_DROP`; `dxil` is empty then).
     Title {
-        container: &'a [u8],
+        container: &'a super::diet::Container,
         dxil: &'a [u8],
         program: Option<&'a victory_vk::shader::cache::KeyProgram>,
     },
@@ -149,7 +149,7 @@ pub(super) fn convert(
         let made = match (fixture, source) {
             (Some(f), _) => Ok(f),
             (None, Source::Title { container, .. }) => {
-                victory_shader::emit_spirv::translate_spirv(container, &layout)
+                victory_shader::emit_spirv::translate_spirv(&container.bytes(), &layout)
                     .map(|(words, wave)| (if hoist { mesh_hoist(words) } else { words }, wave))
             }
             (None, Source::Rect { vs, ps }) => {
@@ -201,20 +201,23 @@ pub(super) fn convert(
         (s, None)
     };
     let final_key = simplified.unwrap_or(key.0);
-    let mut map = INTERN.lock().unwrap_or_else(|e| e.into_inner());
-    if let Some((hit, k)) = map.get(&key.0).and_then(|(w, k)| Some((w.upgrade()?, *k))) {
-        return Ok((hit, k));
-    }
     let arc = Arc::new(s);
-    map.insert(key.0, (Arc::downgrade(&arc), final_key));
-    drop(map);
     // `VICTORY_VK_SPIRV_DROP`: these words are the cache's entry
     // `final_key` (a hit, or stored just now): a holder may let them go and
     // read them again. Not when the entry is not there (a failed write).
+    //
+    // Before `INTERN` shows them to other threads: two that make pipelines of
+    // one stage at once both come here, and one that found the other's words
+    // there before their origin was said held them for good.
     let entry = Key(final_key);
     if victory_vk::shader::keep::on() && b.cache.has(&entry) {
         victory_vk::shader::keep::set_origin(&arc, &b.cache, entry);
     }
+    let mut map = INTERN.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some((hit, k)) = map.get(&key.0).and_then(|(w, k)| Some((w.upgrade()?, *k))) {
+        return Ok((hit, k));
+    }
+    map.insert(key.0, (Arc::downgrade(&arc), final_key));
     Ok((arc, final_key))
 }
 

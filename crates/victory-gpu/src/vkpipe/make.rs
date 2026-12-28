@@ -1,5 +1,6 @@
 //! Pipelines made, warmed and asked for.
 
+use super::diet::{share_stage, share_state};
 use super::*;
 
 /// The vk side of a new title pipeline of `shaders` (vertex or mesh, pixel,
@@ -71,38 +72,38 @@ fn graphics_stages(
         return Err(WHY_RECT_TITLE_GS.into());
     }
     let order = [Some(first), find("pixel"), geometry];
-    let mut stages = Vec::new();
-    let mut translated = Vec::new();
+    let mut stages = Vec::with_capacity(3);
+    let mut inputs_of = None;
     let mut base = 0;
     for shader in order.into_iter().flatten() {
         let stage = stage_of(shader.stage).ok_or("a stage that is not translated")?;
         let (p, t) = prepare(b, shader, stage, base)?;
+        let p = share_stage(p);
         base = (base + p.root.push_bytes()).next_multiple_of(8);
         stages.push(p);
-        translated.push(t);
+        inputs_of.get_or_insert(t);
     }
     let roots: Vec<_> = stages.iter().map(|p| (p.stage, &p.root)).collect();
     Layouts::plan(&roots).map_err(|e| e.to_string())?;
     let locations = match (&state, vertex) {
         (Some(s), Some(v)) => match v.dxil_kept() {
             Some(kept) => locations_of(&kept.inputs, &s.inputs),
-            None => locations(Some(&translated[0].host.dxil), &s.inputs),
+            None => locations(inputs_of.as_ref().map(|t| &t.host.dxil[..]), &s.inputs),
         },
         (Some(s), None) => locations(None, &s.inputs),
         _ => Vec::new(),
     };
     Ok(GraphicsPso {
-        state,
-        stages,
-        translated,
-        locations,
+        state: state.map(share_state),
+        stages: stages.into(),
+        locations: locations.into(),
         rect_gs: OnceLock::new(),
-        tickets: Mutex::new(HashMap::new()),
+        tickets: Mutex::default(),
         recent: RecentTicket::default(),
-        faded: Mutex::new(HashMap::new()),
+        faded: Mutex::default(),
         writes: OnceLock::new(),
         asks: AtomicU64::new(0),
-        shaders: shaders.to_vec(),
+        shaders: shaders.into(),
     })
 }
 
@@ -110,40 +111,43 @@ impl GraphicsPso {
     /// The rectangle list's geometry stage (victory-shader's `rect_list_gs`
     /// of the vertex and pixel programs), after the other stages' parts of the
     /// push block.
-    fn rect_stage(&self, b: &Backend) -> &Result<Prepared, Why> {
-        self.rect_gs.get_or_init(|| {
-            // The stages' DXIL (`VICTORY_VK_DXIL_DROP`: read from the shader
-            // cache again; the stages are in `graphics_stages`' order).
-            let stage_dxil = |want: &[&str]| {
-                self.shaders
-                    .iter()
-                    .find(|s| want.contains(&s.stage))
-                    .map(|s| s.dxil_bytes())
-                    .transpose()
-            };
-            let vs = stage_dxil(&["mesh", "vertex"])?.ok_or("no vertex shader")?;
-            let ps = stage_dxil(&["pixel"])?;
-            let ps = ps.as_deref();
-            let base = self
-                .stages
+    fn rect_stage(&self, b: &Backend) -> &Result<Arc<Prepared>, Why> {
+        self.rect_gs
+            .get_or_init(|| Box::new(self.make_rect_stage(b)))
+    }
+
+    fn make_rect_stage(&self, b: &Backend) -> Result<Arc<Prepared>, Why> {
+        // The stages' DXIL (`VICTORY_VK_DXIL_DROP`: read from the shader
+        // cache again; the stages are in `graphics_stages`' order).
+        let stage_dxil = |want: &[&str]| {
+            self.shaders
                 .iter()
-                .map(|p| p.root.push_base + p.root.push_bytes())
-                .max()
-                .unwrap_or(0)
-                .next_multiple_of(8);
-            let mut root = RootLayout::for_title(&[], &[], &[], 0, true);
-            root.push_base = base;
-            // Built straight to SPIR-V; a stage that cannot be made says why.
-            let source = Source::Rect { vs: &vs, ps };
-            let (spirv, hash) = convert(b, source, Stage::Geometry, &root)
-                .map_err(|e| format!("{WHY_RECT_NO_STAGE}: {e}"))?;
-            Ok(Prepared {
-                stage: Stage::Geometry,
-                spirv: Kept::new(spirv),
-                root,
-                hash,
-            })
-        })
+                .find(|s| want.contains(&s.stage))
+                .map(|s| s.dxil_bytes())
+                .transpose()
+        };
+        let vs = stage_dxil(&["mesh", "vertex"])?.ok_or("no vertex shader")?;
+        let ps = stage_dxil(&["pixel"])?;
+        let ps = ps.as_deref();
+        let base = self
+            .stages
+            .iter()
+            .map(|p| p.root.push_base + p.root.push_bytes())
+            .max()
+            .unwrap_or(0)
+            .next_multiple_of(8);
+        let mut root = RootLayout::for_title(&[], &[], &[], 0, true);
+        root.push_base = base;
+        // Built straight to SPIR-V; a stage that cannot be made says why.
+        let source = Source::Rect { vs: &vs, ps };
+        let (spirv, hash) = convert(b, source, Stage::Geometry, &root)
+            .map_err(|e| format!("{WHY_RECT_NO_STAGE}: {e}"))?;
+        Ok(share_stage(Prepared {
+            stage: Stage::Geometry,
+            spirv: Kept::new(spirv),
+            root,
+            hash,
+        }))
     }
 
     /// The programs (with their root layouts) and the stages' keys of a
@@ -167,8 +171,8 @@ impl GraphicsPso {
     }
 
     /// The stages of a pipeline of this PSO in link order, with the rectangle stage when `rects`.
-    pub(super) fn all_stages(&self, b: &Backend, rects: bool) -> Result<Vec<Prepared>, Why> {
-        let mut all = self.stages.clone();
+    pub(super) fn all_stages(&self, b: &Backend, rects: bool) -> Result<Vec<Arc<Prepared>>, Why> {
+        let mut all = self.stages.to_vec();
         if rects {
             // A title geometry shader and a rectangle draw into a pipeline of
             // another topology type (a type-19 one is refused when it is made).
@@ -288,7 +292,7 @@ pub(crate) fn graphics(
     }
     let bound = Bound::new(colors, depth, samples).with_rects(rects);
     let mut tickets = lock(&g.tickets);
-    if let Some(&t) = tickets.get(&bound) {
+    if let Some(&(_, t)) = tickets.iter().find(|(b, _)| *b == bound) {
         if opt {
             g.recent.put(&words, t);
         }
@@ -298,7 +302,7 @@ pub(crate) fn graphics(
     let key = key_of(state, &bound, stages, &g.locations)?;
     let t = pso.b.compile.graphics(&key, programs);
     g.asks.fetch_add(1, Ordering::Relaxed);
-    tickets.insert(bound, t);
+    tickets.push((bound, t));
     if opt {
         g.recent.put(&words, t);
     }
