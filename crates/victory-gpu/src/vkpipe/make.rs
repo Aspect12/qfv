@@ -3,6 +3,9 @@
 use super::diet::{share_stage, share_state};
 use super::*;
 
+#[path = "meshtrim.rs"]
+mod meshtrim;
+
 /// The vk side of a new title pipeline of `shaders` (vertex or mesh, pixel,
 /// geometry; or one compute shader) and, for a graphics pipeline made from a
 /// stream, its `state`: `None` when this process is not on vk or the backend
@@ -22,7 +25,7 @@ pub(crate) fn make(shaders: &[Arc<Shader>], state: Option<PsoState>) -> Option<V
             },
             Err(why) => refuse(why, shaders),
         },
-        _ => match graphics_stages(b, shaders, state) {
+        _ => match graphics_stages(b, shaders, state, meshtrim::which()) {
             Ok(g) => {
                 // The PSO book (`vk/vk-created.txt`): every graphics PSO
                 // created, for `victory warm --all-graphics`. Formatted,
@@ -47,6 +50,7 @@ fn graphics_stages(
     b: &Backend,
     shaders: &[Arc<Shader>],
     state: Option<PsoState>,
+    trim: meshtrim::Which,
 ) -> Result<GraphicsPso, Why> {
     let find = |name: &str| shaders.iter().find(|s| s.stage == name);
     if let Some(other) = shaders
@@ -83,6 +87,7 @@ fn graphics_stages(
         stages.push(p);
         inputs_of.get_or_insert(t);
     }
+    meshtrim::trim_mesh(b, &mut stages, first, trim);
     let roots: Vec<_> = stages.iter().map(|p| (p.stage, &p.root)).collect();
     Layouts::plan(&roots).map_err(|e| e.to_string())?;
     let locations = match (&state, vertex) {
