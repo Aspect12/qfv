@@ -101,6 +101,8 @@ Output sizes, black bars and the ultrawide patches are explained in [ultrawide.m
 | Variable | Effect |
 |----------|--------|
 | `VICTORY_PHOTO_BACK=0` | Do not copy the phone camera's picture back into the game's memory: its photos are then black. A list of `<width>x<height>f<DXGI format>` names other render targets to copy back (`1` or unset: `960x536f28`) |
+| `VICTORY_PHOTO_SAVE=0` | Do not take the title's screenshots: the photo studio then says the photo could not be saved, as before. Unset or `1`: the frame is saved as a full-size PNG, named by the local time |
+| `VICTORY_PHOTO_DIR=<folder>` | Where the photo studio's pictures go (unset: `Pictures\QFV` in the user's folder) |
 
 ## Diagnostics & debugging
 

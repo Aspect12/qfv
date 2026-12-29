@@ -127,6 +127,13 @@ hashes in those comments identify the exact revisions.
   move the season, and the wait for quiet play. From `6cb4853b10b2`: the order of
   the render phases (`title_hooks/phase_order.rs`, from its `phase_order.rs` and
   `hooks.rs`).
+- **[Clancy](https://github.com/ka1qux/clancy-larp)** by ka1qux (`9b2007f1122a`,
+  GPL-3.0-or-later) and **[Tequila](https://github.com/recompdev/tequila)**
+  (`054dedc77d` by Marc Mas, GPL-3.0-or-later): the title's screenshot call
+  answered with the next presented frame saved as a PNG, so the photo studio
+  saves, and the result's layout and SDR format
+  (`victory-hle/src/modules/display.rs`, from their `display.rs`). Written
+  afresh; no code of them is used.
 - **VI-Patch "Weather fix"** by ZiZc3, TaPiOn-, and idarius: which season belongs
   to which chapter. No code of it is used.
 - **[sov87/larp-weather-fix](https://github.com/sov87/larp-weather-fix)**

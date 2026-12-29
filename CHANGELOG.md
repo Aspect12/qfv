@@ -10,6 +10,9 @@ All notable changes to QFV are documented in this file.
 - **Smoother default CPU frame pacing (`VICTORY_DLSS_G_METER=0` default) & launcher option:** fixed `vk-present` to wait on the blit timeline before CPU spacing (`fg::wait_turn`), made CPU spacing the default (halving missed present intervals from ~45% to ~15–26% and cutting base `p99` by ~14 ms vs `VK_NV_present_metering` under `IMMEDIATE`), and added a **Frame Generation Pacing** (`CPU (Smooth)` / `Driver (Metering)`) toggle in the launcher under *Display*.
 - **HDR10 Frame Generation support:** hooks Series X HDR10's two-pass UI/output pipeline (`PS_BlitUISDRToBackbuffer` + `PS_BlitHDRACES`) via fixed GPU scratch images (eliminating CPU parallel-recording frame lag between the UI and ACES passes), extracts the title's exact PQ UI contribution in place so generated frames match the in-game HDR UI brightness slider and LUT without HUD pulsing, fixes camera world-position sign (`RrView`), view-ring backlog catch-up, and clip-space `DLSSG.JitterOffsetX/Y`, and unlocks live Frame Generation toggling in HDR10 in the F1 menu.
 
+### Photo Studio
+- **The photo studio saves its pictures:** the title's screenshot call (`XAppCaptureTakeScreenshot`) used to answer "not supported", and the studio said the photo could not be saved. The frame is now written as a full-size PNG to `Pictures\QFV` (`VICTORY_PHOTO_DIR` names another folder; `VICTORY_PHOTO_SAVE=0` restores the old answer). An HDR10 frame is tone-mapped to SDR. After Clancy and Tequila.
+
 ## v0.4.2 — 2026-12-28
 
 Faster and smoother dense-city driving, lower memory footprint, complete ultrawide and native 4K support, PlayStation button prompts, phone camera photo copy-back, weather/rain/season fixes, and startup/driver crash fixes.

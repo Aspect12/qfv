@@ -197,6 +197,7 @@ mod budget;
 mod bytes;
 #[cfg(windows)]
 mod capture;
+pub use capture::photo_ask as save_next_frame;
 pub mod console;
 #[cfg(all(windows, feature = "diagnostics"))]
 mod copystat;
