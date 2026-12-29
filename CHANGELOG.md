@@ -15,6 +15,9 @@ All notable changes to QFV are documented in this file.
 - **Fixed multi-second driving freezes and texture pop-in (`VICTORY_DSTORAGE_IO_WAIT_PENDING`, `VICTORY_DSTORAGE_HOL_RESCUE`, both default-on):** DirectStorage workers no longer steal pending `io_batch` requests onto buffered `ReadFile` handles during streaming bursts (nor do `>1 MiB` reads fall back to buffered I/O, which collapsed unbuffered SSD throughput >10× under NTFS), and normal workers are boosted during completion settlement or head-of-line stalls (>80 ms) so prio-10 title threads cannot starve queue completions for 4–6 s. Eliminates `io_batch` misses (`missed = 0`) and cuts driving texture mip promotion latency from multi-second stalls to ~25–42 ms mean (`p50 <= 33 ms`).
 - **Fixed crackly audio while driving (`VICTORY_AUDIO_PRIORITY=highest` default):** raised the APU audio decode worker pool default from `ABOVE_NORMAL` (+1) to `HIGHEST` (+2, matching the title's worker pool) so heavy driving bursts no longer starve audio decoding (`max pending age` cut from 40–248 ms spikes to 4–9 ms).
 
+### Highlights on Series S
+- **Focus view, throw arc, vehicle scan and shop weapon highlights on the Series S profile with the built-in upscaler:** the title fills the output-size highlight masks only in FidelityFX's render, which a Series S console always uses; with the title's own upscaler they were never written and the composite showed other targets' contents. The own upscaler's render now ends with that step, and leaves the masks' history to it so that the highlights' edges stay smooth (`VICTORY_FIX_HIGHLIGHT_MASKS`, on; `=0` off). DLSS, FidelityFX and Series X are unchanged.
+
 ## v0.4.2 — 2026-12-28
 
 Faster and smoother dense-city driving, lower memory footprint, complete ultrawide and native 4K support, PlayStation button prompts, phone camera photo copy-back, weather/rain/season fixes, and startup/driver crash fixes.
