@@ -886,6 +886,7 @@ impl Scheduler {
             let written = std::mem::take(&mut lane.ready_written);
             let statuses = std::mem::take(&mut lane.ready_statuses);
             drop(lanes);
+            late::boost_for_settle();
             tell_batch(written.merged());
             BATCH[3].fetch_add(statuses.len() as u64, Ordering::Relaxed);
             for (status, hr) in &statuses {
@@ -990,9 +991,9 @@ fn walls_request(request: &Request, result: &Result<(), HRESULT>, started: std::
 /// 52-143 ms: ~230 ms a second of work behind ~1,230 ms of waiting, with
 /// every processor taken by threads at 9 and 10. Normal priority (8) is
 /// still under those and changed nothing (run of the same day).
-fn below_normal() {
+pub(super) fn worker_base_level() -> i32 {
     static LEVEL: OnceLock<i32> = OnceLock::new();
-    let level = *LEVEL.get_or_init(|| {
+    *LEVEL.get_or_init(|| {
         match std::env::var("VICTORY_DSTORAGE_PRIORITY")
             .as_deref()
             .map(str::trim)
@@ -1001,7 +1002,11 @@ fn below_normal() {
             Ok("2") => 2,
             _ => -1,
         }
-    });
+    })
+}
+
+fn below_normal() {
+    let level = worker_base_level();
     if level == 0 {
         return;
     }
@@ -1027,6 +1032,7 @@ fn work(scheduler: &'static Scheduler) {
         }
     }
     below_normal();
+    late::register_normal_worker();
     prof::worker();
     let mut lanes = scheduler.lock();
     loop {
@@ -1064,6 +1070,7 @@ fn work(scheduler: &'static Scheduler) {
 fn run<'a>(scheduler: &'a Scheduler, mut lanes: Held<'a>, job: Job) -> Held<'a> {
     lanes.active += 1;
     drop(lanes);
+    let _job_guard = late::NormalJobGuard::start(job.submitted);
     let started = std::time::Instant::now();
     let cpu = prof::thread_cpu();
     if batch_notify() {
@@ -3143,7 +3150,9 @@ fn read_file(
         let Some(at) = request.offset.checked_add(done as u64) else {
             break Err(END_OF_FILE);
         };
-        let read = if file.overlapped {
+        let read = if let Some(direct) = &file.direct {
+            io::read_at_direct(direct.as_raw_handle(), at, &mut out[done..])
+        } else if file.overlapped {
             io::read_at(file.file.as_raw_handle(), at, &mut out[done..])
         } else {
             file.file

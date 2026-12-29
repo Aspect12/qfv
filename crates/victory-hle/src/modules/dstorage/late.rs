@@ -28,11 +28,207 @@
 //! it from the recording that the frame waits for. One below, it goes before
 //! all but those.
 
-use std::sync::OnceLock;
-use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+use std::cell::RefCell;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering, Ordering::Relaxed};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use super::{Lanes, Scheduler, prof, run};
+
+/// `VICTORY_DSTORAGE_HOL_RESCUE` (on unless `0`): prevents a `below_normal`
+/// normal worker holding `lane.running.first()` or `lane.flushing = true` from
+/// being starved for seconds by the title's prio-10 threads and `dstorage late`
+/// (prio-9) after `ceiling::raise` drops back to `-1` and clears Windows' wake
+/// boost. Boosts normal workers to [`level`] during `settle()`, when starting
+/// an already-late read, or once a running read exceeds [`RESCUE_MS`].
+pub(super) fn hol_rescue_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        std::env::var("VICTORY_DSTORAGE_HOL_RESCUE").map_or(true, |v| v.trim() != "0")
+    })
+}
+
+/// How old a read running on a normal (`below_normal`) worker may get before
+/// worker 0 boosts that worker to [`level`] so it does not head-of-line block
+/// `flush_statuses` behind it.
+const RESCUE_MS: u64 = 80;
+
+/// Monotonic origin for `NormalWorker::submitted_us`.
+static EPOCH: OnceLock<Instant> = OnceLock::new();
+
+fn since_epoch_us(t: Instant) -> u64 {
+    let origin = *EPOCH.get_or_init(Instant::now);
+    (t.saturating_duration_since(origin).as_micros() as u64).max(1)
+}
+
+fn now_epoch_us() -> u64 {
+    since_epoch_us(Instant::now())
+}
+
+struct NormalWorker {
+    /// Real duplicated thread `HANDLE` (Windows), or 0 if unavailable.
+    handle: usize,
+    /// `since_epoch_us(job.submitted)` while running a job, 0 when idle.
+    submitted_us: AtomicU64,
+    /// Raised to [`level`] (by `settle`, a late start, or `rescue_stalled`).
+    boosted: AtomicBool,
+}
+
+static NORMAL_WORKERS: Mutex<Vec<Arc<NormalWorker>>> = Mutex::new(Vec::new());
+static RESCUED: AtomicU64 = AtomicU64::new(0);
+static SETTLE_BOOSTS: AtomicU64 = AtomicU64::new(0);
+
+thread_local! {
+    static THIS_NORMAL: RefCell<Option<Arc<NormalWorker>>> = const { RefCell::new(None) };
+}
+
+/// Registers the calling normal (`below_normal`) worker thread so
+/// [`rescue_stalled`] and [`boost_for_settle`] can lift it when it holds the
+/// head of a queue.
+pub(super) fn register_normal_worker() {
+    let _ = EPOCH.get_or_init(Instant::now);
+    #[cfg(windows)]
+    let handle = {
+        use windows_sys::Win32::Foundation::{DUPLICATE_SAME_ACCESS, DuplicateHandle, HANDLE};
+        use windows_sys::Win32::System::Threading::{GetCurrentProcess, GetCurrentThread};
+        let mut dup: HANDLE = std::ptr::null_mut();
+        // SAFETY: duplicating our own thread pseudo-handle into this process.
+        let ok = unsafe {
+            let proc = GetCurrentProcess();
+            DuplicateHandle(
+                proc,
+                GetCurrentThread(),
+                proc,
+                &raw mut dup,
+                0,
+                0,
+                DUPLICATE_SAME_ACCESS,
+            )
+        };
+        if ok != 0 { dup as usize } else { 0 }
+    };
+    #[cfg(not(windows))]
+    let handle = 0usize;
+    let slot = Arc::new(NormalWorker {
+        handle,
+        submitted_us: AtomicU64::new(0),
+        boosted: AtomicBool::new(false),
+    });
+    NORMAL_WORKERS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .push(Arc::clone(&slot));
+    THIS_NORMAL.with_borrow_mut(|cell| *cell = Some(slot));
+}
+
+/// Guard held across a job on a worker outside `Scheduler`'s lock (`Ceiling`
+/// depth == 0): records `submitted` for [`rescue_stalled`], boosts immediately
+/// if the job is already late, or restores the worker's base priority if a
+/// previous job/settle boosted it.
+pub(super) struct NormalJobGuard(Option<Arc<NormalWorker>>);
+
+impl NormalJobGuard {
+    pub(super) fn start(submitted: Instant) -> NormalJobGuard {
+        if !hol_rescue_on() {
+            return NormalJobGuard(None);
+        }
+        let slot = THIS_NORMAL.with_borrow(|c| c.clone());
+        let Some(slot) = slot else {
+            return NormalJobGuard(None);
+        };
+        slot.submitted_us
+            .store(since_epoch_us(submitted), Ordering::Release);
+        let base = super::worker_base_level();
+        let want = level();
+        if base < want {
+            if submitted.elapsed() >= Duration::from_millis(LATE_MS[0]) {
+                if !slot.boosted.swap(true, Ordering::AcqRel) {
+                    set_level(want);
+                }
+            } else if slot.boosted.swap(false, Ordering::AcqRel) {
+                set_level(base);
+            }
+        }
+        NormalJobGuard(Some(slot))
+    }
+}
+
+impl Drop for NormalJobGuard {
+    fn drop(&mut self) {
+        if let Some(slot) = &self.0 {
+            slot.submitted_us.store(0, Ordering::Release);
+        }
+    }
+}
+
+/// Raises a normal worker to [`level`] while it holds `lane.flushing = true`
+/// inside `Scheduler::settle` (called right after `drop(lanes)`, when `Ceiling`
+/// depth == 0). No-op on `late` workers and title threads.
+pub(super) fn boost_for_settle() {
+    if !hol_rescue_on() {
+        return;
+    }
+    let base = super::worker_base_level();
+    let want = level();
+    if base >= want {
+        return;
+    }
+    THIS_NORMAL.with_borrow(|c| {
+        let Some(slot) = c.as_ref() else {
+            return;
+        };
+        if !slot.boosted.swap(true, Ordering::AcqRel) {
+            set_level(want);
+            SETTLE_BOOSTS.fetch_add(1, Relaxed);
+        }
+    });
+}
+
+/// Scans normal workers and boosts any whose in-flight read has been waiting
+/// longer than [`RESCUE_MS`] so `dstorage late` cannot starve the worker
+/// holding `lane.running.first()`.
+fn rescue_stalled() {
+    rescue_stalled_at(now_epoch_us());
+}
+
+fn rescue_stalled_at(now: u64) {
+    if !hol_rescue_on() || !victory_gpu::dstorage_late() {
+        return;
+    }
+    let base = super::worker_base_level();
+    let want = level();
+    if base >= want {
+        return;
+    }
+    let workers = NORMAL_WORKERS.lock().unwrap_or_else(|e| e.into_inner());
+    for w in workers.iter() {
+        let since = w.submitted_us.load(Ordering::Acquire);
+        if since == 0 || now.saturating_sub(since) < RESCUE_MS * 1000 {
+            continue;
+        }
+        if w.boosted.load(Ordering::Acquire) || w.handle == 0 {
+            continue;
+        }
+        #[cfg(windows)]
+        {
+            use windows_sys::Win32::Foundation::HANDLE;
+            use windows_sys::Win32::System::Threading::{GetThreadPriority, SetThreadPriority};
+            const THREAD_PRIORITY_ERROR_RETURN: i32 = i32::MAX;
+            // SAFETY: real thread handle duplicated for this process's worker
+            // thread, which lives for the duration of the process.
+            unsafe {
+                let cur = GetThreadPriority(w.handle as HANDLE);
+                if cur != THREAD_PRIORITY_ERROR_RETURN
+                    && cur < want
+                    && SetThreadPriority(w.handle as HANDLE, want) != 0
+                {
+                    w.boosted.store(true, Ordering::Release);
+                    RESCUED.fetch_add(1, Relaxed);
+                }
+            }
+        }
+    }
+}
 
 /// How long after the title's Submit a read is late, for each worker. The
 /// first one comes after about two frames, the second for the usual burst,
@@ -73,7 +269,15 @@ static TAKEN: [AtomicU64; MOST] = [const { AtomicU64::new(0) }; MOST];
 /// workers' level.
 pub(super) fn taken() -> String {
     let taken = TAKEN.each_ref().map(|t| t.swap(0, Relaxed).to_string());
-    format!("{} late_prio={:+}", taken.join("/"), level())
+    let rescued = RESCUED.swap(0, Relaxed);
+    let settles = SETTLE_BOOSTS.swap(0, Relaxed);
+    format!(
+        "{} late_prio={:+} hol_rescued={} settle_boosts={}",
+        taken.join("/"),
+        level(),
+        rescued,
+        settles
+    )
 }
 
 /// Starts them: as many as may decode at once.
@@ -136,6 +340,9 @@ fn work(scheduler: &'static Scheduler, i: usize) {
             set_level(want);
             at = Some(want);
         }
+        if i == 0 {
+            rescue_stalled();
+        }
         let mut lanes = scheduler.lock();
         let mut wait = late / 2;
         while victory_gpu::dstorage_late() {
@@ -148,6 +355,9 @@ fn work(scheduler: &'static Scheduler, i: usize) {
             };
             TAKEN[i].fetch_add(1, Relaxed);
             lanes = run(scheduler, lanes, job);
+            if i == 0 {
+                rescue_stalled();
+            }
         }
         drop(lanes);
         std::thread::sleep(wait.clamp(AGAIN, late / 2));
@@ -183,5 +393,40 @@ mod tests {
         assert_eq!(left(ago(50), now, ms(50)), Duration::ZERO);
         assert_eq!(left(ago(50), now, ms(200)), ms(150));
         assert_eq!(left(ago(5000), now, ms(800)), Duration::ZERO);
+    }
+
+    #[test]
+    fn hol_rescue_lifts_stalled_normal_worker_and_restores_on_fresh_job() {
+        let _ = EPOCH.get_or_init(Instant::now);
+        let handle = std::thread::spawn(|| {
+            super::super::below_normal();
+            register_normal_worker();
+            let base = super::super::worker_base_level();
+            let want = level();
+            if base >= want {
+                return;
+            }
+            let g1 = NormalJobGuard::start(Instant::now());
+            let slot = THIS_NORMAL.with_borrow(|c| c.clone()).unwrap();
+            assert!(!slot.boosted.load(Ordering::Acquire));
+            let since = slot.submitted_us.load(Ordering::Acquire);
+            assert_ne!(since, 0);
+            rescue_stalled_at(since + (RESCUE_MS + 20) * 1000);
+            assert!(
+                slot.boosted.load(Ordering::Acquire),
+                "stalled worker rescued"
+            );
+            drop(g1);
+            assert_eq!(slot.submitted_us.load(Ordering::Acquire), 0);
+            let g2 = NormalJobGuard::start(Instant::now());
+            assert!(
+                !slot.boosted.load(Ordering::Acquire),
+                "restored on fresh job"
+            );
+            boost_for_settle();
+            assert!(slot.boosted.load(Ordering::Acquire), "boosted for settle");
+            drop(g2);
+        });
+        handle.join().unwrap();
     }
 }

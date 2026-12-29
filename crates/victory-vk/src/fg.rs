@@ -112,6 +112,9 @@ pub struct Pace {
     /// real one: 1). More flips than that waiting means the next title
     /// frame is already queued: CPU spacing is behind and catches up.
     pub left: u32,
+    /// Total presents in this title frame's group (`M + 1`, e.g. 2 for 2x FG,
+    /// 4 for 4x FG). 0 is treated as 1.
+    pub group: u32,
 }
 
 /// Generated presents per real one at most this run (victory-gpu sets it
@@ -133,25 +136,49 @@ static LAST: Mutex<Option<Instant>> = Mutex::new(None);
 static PACED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 /// The interval to wait for `p` with `waiting` flips handed on and not yet
-/// presented (this one included). Halved while the next title frame is
-/// already queued, halved: the spacing is not to hold the title back. A
-/// title waiting on the spacing flips later, and the interval measured with
-/// that wait in it grows the spacing in turn (runs 2431/2434: 27 base fps
-/// against 38 metered; halving, run 2438: 34-38, p90 1.35x the target).
-/// Leaving the title's hand-off wait out of the interval instead (run 2441)
-/// measured it short: that wait holds the card's time too.
-pub fn turn_ns(p: &Pace, waiting: u64) -> u64 {
+/// presented (this one included).
+///
+/// Under normal N-2 pipelining, the title CPU is one base frame ahead of the
+/// GPU so `waiting == p.left + group` on ~85% of frames even when the GPU has
+/// not finished the next frame yet. Halving `interval_ns` (`ns / 2`) whenever
+/// `waiting > p.left` rushed `Gen` and `Real` out at half interval and then
+/// stalled in `tl.wait` for the next base frame, producing a 2x-3x accordion
+/// speed-up/slow-down (e.g. 14 ms / 28 ms at 2x, 9 ms / 27-52 ms at 4x).
+///
+/// Now:
+/// - `!title_waiting && ahead <= group`: full `ns` (already 0.96x of base
+///   interval / group) — smooth spacing with zero premature halving.
+/// - `!title_waiting && ahead <= 2 * group`: gentle -25% (`ns * 3 / 4`).
+/// - `title_waiting` (title `present_job` is blocked in `wait_ahead` right
+///   now) or `ahead > 2 * group`: -50% (`ns / 2`) to immediately unblock the
+///   title and avoid any `present_job` -> `interval_ns` runaway loop.
+pub fn turn_ns(p: &Pace, waiting: u64, title_waiting: bool) -> u64 {
     let ns = p.interval_ns.min(100_000_000);
-    if p.left != 0 && waiting > u64::from(p.left) {
-        ns / 2
-    } else {
+    if p.left == 0 {
+        return ns;
+    }
+    if title_waiting {
+        return ns / 2;
+    }
+    if waiting <= u64::from(p.left) {
+        return ns;
+    }
+    let ahead = waiting - u64::from(p.left);
+    let group = u64::from(p.group.max(1));
+    if ahead <= group {
         ns
+    } else if ahead <= group * 2 {
+        ns * 3 / 4
+    } else {
+        ns / 2
     }
 }
 
 /// Waits (on the `vk-present` thread) until `p`'s turn: the last paced
-/// present plus [`turn_ns`]. Bounded at 100 ms.
-pub(crate) fn wait_turn(p: &Pace, waiting: u64) {
+/// present plus [`turn_ns`]. Bounded at 100 ms. Re-checks `title_waiting`
+/// every ~2 ms while sleeping so a title thread that blocks in `wait_ahead`
+/// mid-sleep is unblocked promptly without waiting out the full interval.
+pub(crate) fn wait_turn(p: &Pace, waiting: u64, title_waiting: impl Fn() -> bool) {
     if p.interval_ns == 0 || p.batch != 0 {
         return;
     }
@@ -159,11 +186,10 @@ pub(crate) fn wait_turn(p: &Pace, waiting: u64) {
     let Some(last) = last else {
         return;
     };
-    let ns = turn_ns(p, waiting);
-    if ns < p.interval_ns.min(100_000_000) {
-        STATS.caught_up.fetch_add(1, Relaxed);
-    }
-    let due = last + Duration::from_nanos(ns);
+    let base = p.interval_ns.min(100_000_000);
+    let mut ns = turn_ns(p, waiting, title_waiting());
+    let mut caught = ns < base;
+    let mut due = last + Duration::from_nanos(ns);
     let t0 = Instant::now();
     loop {
         let now = Instant::now();
@@ -171,11 +197,21 @@ pub(crate) fn wait_turn(p: &Pace, waiting: u64) {
             break;
         }
         let left = due - now;
-        if left > Duration::from_micros(1500) {
+        if left > Duration::from_micros(2500) {
+            std::thread::sleep(Duration::from_millis(2).min(left - Duration::from_micros(1000)));
+            if !caught && title_waiting() {
+                ns = turn_ns(p, waiting, true);
+                caught = ns < base;
+                due = last + Duration::from_nanos(ns);
+            }
+        } else if left > Duration::from_micros(1500) {
             std::thread::sleep(left - Duration::from_micros(1000));
         } else {
             std::hint::spin_loop();
         }
+    }
+    if caught {
+        STATS.caught_up.fetch_add(1, Relaxed);
     }
     STATS
         .paced_ns
@@ -201,7 +237,9 @@ static STATS: Stats = Stats {
     intervals: Mutex::new(Vec::new()),
 };
 
-/// A paced present returned from the driver at `at`.
+/// A paced present was sent to the driver at `at` (the call time before
+/// `vkQueuePresentKHR`, so driver/DWM blocking time inside present is not
+/// added onto the next interval).
 pub(crate) fn presented(p: &Pace, at: Instant) {
     let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
     if let Some(l) = *last {
@@ -333,25 +371,34 @@ mod tests {
     }
 
     #[test]
-    fn vk_cpu_fg_spacing_shortens_only_when_the_next_title_frame_waits() {
+    fn vk_cpu_fg_spacing_trims_gently_on_one_pipelined_frame_and_catches_up_on_backlog() {
         let p = Pace {
             interval_ns: 8_000_000,
             batch: 0,
             generated: true,
             left: 3,
+            group: 3,
         };
         // This frame's 3 presents waiting: on time.
-        assert_eq!(turn_ns(&p, 3), 8_000_000);
-        assert_eq!(turn_ns(&p, 1), 8_000_000);
-        // One of the next title frame behind them: catch up.
-        assert_eq!(turn_ns(&p, 4), 4_000_000);
+        assert_eq!(turn_ns(&p, 3, false), 8_000_000);
+        assert_eq!(turn_ns(&p, 1, false), 8_000_000);
+        // Up to one pipelined base frame queued without title blocked: full smooth ns.
+        assert_eq!(turn_ns(&p, 4, false), 8_000_000);
+        assert_eq!(turn_ns(&p, 6, false), 8_000_000);
+        // Over one full base frame queued (ahead = 4..=6): -25% catch-up.
+        assert_eq!(turn_ns(&p, 7, false), 6_000_000);
+        assert_eq!(turn_ns(&p, 9, false), 6_000_000);
+        // Over two full base frames queued (ahead >= 7): -50% backlog drain.
+        assert_eq!(turn_ns(&p, 10, false), 4_000_000);
+        // Title actually blocked in wait_ahead: immediately drain at -50%.
+        assert_eq!(turn_ns(&p, 4, true), 4_000_000);
         // Unknown position: never shortened.
-        assert_eq!(turn_ns(&Pace { left: 0, ..p }, 9), 8_000_000);
+        assert_eq!(turn_ns(&Pace { left: 0, ..p }, 9, true), 8_000_000);
         // Bounded at 100 ms.
         let slow = Pace {
             interval_ns: 500_000_000,
             ..p
         };
-        assert_eq!(turn_ns(&slow, 1), 100_000_000);
+        assert_eq!(turn_ns(&slow, 1, false), 100_000_000);
     }
 }

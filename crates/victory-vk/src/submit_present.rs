@@ -64,6 +64,9 @@ struct PqState<T> {
     /// A flip is on its way through `Backend::present`, and may acquire once
     /// at most so many are un-issued.
     turn: Option<u64>,
+    /// Title threads currently blocked in `wait_ahead_turn` waiting for
+    /// `vk-present` to free a flip slot.
+    waiters: u32,
     stop: bool,
     /// The worker has exited (stopped or panicked): nobody waits on it.
     dead: bool,
@@ -89,6 +92,7 @@ impl<T> PresentQueue<T> {
                 issued: 0,
                 announced: 0,
                 turn: None,
+                waiters: 0,
                 stop: false,
                 dead: false,
                 failed: None,
@@ -149,6 +153,11 @@ impl<T> PresentQueue<T> {
         g.pushed - g.issued + g.announced
     }
 
+    /// Whether a title thread is currently blocked in `wait_ahead_turn`.
+    pub(crate) fn title_waiting(&self) -> bool {
+        lock(&self.st).waiters > 0
+    }
+
     /// Blocks while more than `ahead` presents are un-issued (announced
     /// included; the title's hand-off wait). Returns the ns waited. Stops
     /// waiting if the worker is gone, or after `limit` (then the caller just
@@ -163,16 +172,20 @@ impl<T> PresentQueue<T> {
         let t0 = Instant::now();
         let mut g = lock(&self.st);
         g.turn = turn.then_some(ahead);
-        while g.pushed - g.issued + g.announced > ahead && !g.dead {
-            let left = limit.saturating_sub(t0.elapsed());
-            if left.is_zero() {
-                break;
+        if g.pushed - g.issued + g.announced > ahead && !g.dead {
+            g.waiters += 1;
+            while g.pushed - g.issued + g.announced > ahead && !g.dead {
+                let left = limit.saturating_sub(t0.elapsed());
+                if left.is_zero() {
+                    break;
+                }
+                g = self
+                    .cv
+                    .wait_timeout(g, left)
+                    .unwrap_or_else(|p| p.into_inner())
+                    .0;
             }
-            g = self
-                .cv
-                .wait_timeout(g, left)
-                .unwrap_or_else(|p| p.into_inner())
-                .0;
+            g.waiters -= 1;
         }
         t0.elapsed().as_nanos() as u64
     }

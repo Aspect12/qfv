@@ -108,6 +108,8 @@ pub(super) struct Config {
     pool: bool,
     /// [`wake_own`].
     wake_own: bool,
+    /// [`wait_pending`].
+    wait_pending: bool,
 }
 
 impl Config {
@@ -141,6 +143,7 @@ impl Config {
             span: span.min(cap as u64),
             pool: read_pool(),
             wake_own: wake_own(),
+            wait_pending: wait_pending(),
         }
     }
 }
@@ -283,6 +286,18 @@ fn read_pool() -> bool {
 /// again.
 fn wake_own() -> bool {
     env_flag("VICTORY_DSTORAGE_IO_WAKE")
+}
+
+/// `VICTORY_DSTORAGE_IO_WAIT_PENDING` (on unless `0`): when a worker asks for
+/// a request whose read is still `Slot::Pending` in `io_batch`, it promotes
+/// the read to the urgent queue and waits for `io_batch` to issue it through
+/// the unbuffered handle instead of stealing it and issuing a buffered
+/// `ReadFile` on the worker thread. Mixing unbuffered `io_batch` reads with
+/// concurrent buffered worker reads on the same archive collapsed SSD
+/// throughput by ~10× (771 → 72 MB/s on `levels.rpf`) and caused 3–5.5 s
+/// streaming freezes.
+fn wait_pending() -> bool {
+    env_flag("VICTORY_DSTORAGE_IO_WAIT_PENDING")
 }
 /// Completion packets harvested by one wait at most.
 const HARVEST: usize = 64;
@@ -581,7 +596,7 @@ pub(super) struct Want {
 }
 
 enum Slot {
-    Pending,
+    Pending(Want),
     InFlight,
     Done(Got),
 }
@@ -591,6 +606,8 @@ struct Entry {
     slot: Slot,
     /// The worker that sleeps until the read ends ([`Engine::take`]).
     waiter: Option<Thread>,
+    /// Already pushed to [`State::urgent`].
+    urgent: bool,
 }
 
 impl Drop for Entry {
@@ -628,6 +645,10 @@ struct Op {
 #[derive(Default)]
 struct State {
     entries: HashMap<u64, Entry>,
+    /// Reads a worker is already waiting for (`take` met `Slot::Pending`):
+    /// issued before `pending` and allowed past `cap` so a waited read never
+    /// deadlocks behind `Slot::Done` buffers of other lanes.
+    urgent: VecDeque<Want>,
     /// By priority class; may hold reads taken or forgotten since (skipped).
     pending: [VecDeque<Want>; 3],
     /// Operations in flight, by address.
@@ -690,6 +711,7 @@ pub(super) struct Stats {
     pub(super) packets: AtomicU64,
     pub(super) hits: AtomicU64,
     pub(super) waited: AtomicU64,
+    pub(super) waited_pending: AtomicU64,
     pub(super) wait_ns: AtomicU64,
     pub(super) missed: AtomicU64,
     pub(super) partial: AtomicU64,
@@ -766,8 +788,9 @@ impl Engine {
                 w.seq,
                 Entry {
                     lane: w.lane,
-                    slot: Slot::Pending,
+                    slot: Slot::Pending(w),
                     waiter: None,
+                    urgent: false,
                 },
             );
             st.pending[w.class.min(2)].push_back(w);
@@ -790,10 +813,37 @@ impl Engine {
         loop {
             match st.entries.get(&seq).map(|e| &e.slot) {
                 None => return None,
-                Some(Slot::Pending) => {
-                    st.entries.remove(&seq);
-                    self.stats.missed.fetch_add(1, Relaxed);
-                    return None;
+                Some(Slot::Pending(w)) => {
+                    if !self.cfg.wait_pending || st.stopping {
+                        st.entries.remove(&seq);
+                        self.stats.missed.fetch_add(1, Relaxed);
+                        return None;
+                    }
+                    let w = *w;
+                    if waited.is_none() {
+                        // The scheduler's lock is taken there: not under ours.
+                        drop(st);
+                        _io_wait = super::io_wait();
+                        st = self.lock();
+                        waited = Some(Instant::now());
+                        continue;
+                    }
+                    if let Some(e) = st.entries.get_mut(&seq) {
+                        e.waiter = Some(std::thread::current());
+                        if !e.urgent {
+                            e.urgent = true;
+                            st.urgent.push_back(w);
+                            self.stats.waited_pending.fetch_add(1, Relaxed);
+                        }
+                    }
+                    let wake =
+                        std::mem::take(&mut st.sleeping) || self.pool.blocked.swap(false, SeqCst);
+                    drop(st);
+                    if wake {
+                        self.pool.port.post(WAKE_KEY);
+                    }
+                    std::thread::park();
+                    st = self.lock();
                 }
                 Some(Slot::InFlight) => {
                     if waited.is_none() {
@@ -817,7 +867,8 @@ impl Engine {
                 Some(Slot::Done(_)) => {
                     let entry = st.entries.remove(&seq);
                     drop(st);
-                    let Slot::Done(got) = std::mem::replace(&mut entry?.slot, Slot::Pending) else {
+                    let Slot::Done(got) = std::mem::replace(&mut entry?.slot, Slot::InFlight)
+                    else {
                         return None;
                     };
                     match waited {
@@ -885,7 +936,7 @@ impl Engine {
             .lock()
             .entries
             .values()
-            .any(|e| matches!(e.slot, Slot::Pending))
+            .any(|e| matches!(e.slot, Slot::Pending(_)))
         {
             assert!(t.elapsed() < Duration::from_secs(10), "reads never issued");
             std::thread::yield_now();
@@ -975,6 +1026,22 @@ impl Engine {
                     WAKE_KEY => {}
                     STOP_KEY => {
                         st.stopping = true;
+                        st.urgent.clear();
+                        for q in &mut st.pending {
+                            q.clear();
+                        }
+                        let pending_seqs: Vec<u64> = st
+                            .entries
+                            .iter()
+                            .filter_map(|(&seq, e)| {
+                                matches!(e.slot, Slot::Pending(_)).then_some(seq)
+                            })
+                            .collect();
+                        for seq in pending_seqs {
+                            if let Some(mut e) = st.entries.remove(&seq) {
+                                plans.woken.extend(e.waiter.take());
+                            }
+                        }
                         for &op in &st.live {
                             // SAFETY: a live operation's handle and OVERLAPPED;
                             // the packet still comes.
@@ -1033,18 +1100,30 @@ impl Engine {
         max_to(&self.stats.qd_peak, st.live.len() as u64);
     }
 
-    /// The next read still wanted, highest class first.
-    fn next(st: &mut State) -> Option<(usize, Want)> {
+    /// The next read still wanted: urgent (worker-waited) first, then highest
+    /// class first. Returns `(class, want, urgent)`.
+    fn next(st: &mut State) -> Option<(usize, Want, bool)> {
+        while let Some(w) = st.urgent.pop_front() {
+            if matches!(
+                st.entries.get(&w.seq),
+                Some(Entry {
+                    slot: Slot::Pending(_),
+                    ..
+                })
+            ) {
+                return Some((w.class.min(2), w, true));
+            }
+        }
         for class in (0..3).rev() {
             while let Some(w) = st.pending[class].pop_front() {
                 if matches!(
                     st.entries.get(&w.seq),
                     Some(Entry {
-                        slot: Slot::Pending,
+                        slot: Slot::Pending(_),
                         ..
                     })
                 ) {
-                    return Some((class, w));
+                    return Some((class, w, false));
                 }
             }
         }
@@ -1056,12 +1135,13 @@ impl Engine {
     /// [`Engine::launch`].
     fn issue(&self, st: &mut State, plans: &mut Plans) {
         while !st.stopping && st.live.len() < self.cfg.qd {
-            let Some((class, first)) = Engine::next(st) else {
+            let Some((class, first, urgent)) = Engine::next(st) else {
                 return;
             };
+            let over_cap = self.pool.held.load(SeqCst) >= self.cfg.cap;
             plans.group.clear();
             plans.group.push(first);
-            if self.cfg.coalesce {
+            if self.cfg.coalesce && !(urgent && over_cap) {
                 let entries = &st.entries;
                 let queue = &mut st.pending[class];
                 plans.near.clear();
@@ -1071,7 +1151,7 @@ impl Engine {
                         && matches!(
                             entries.get(&w.seq),
                             Some(Entry {
-                                slot: Slot::Pending,
+                                slot: Slot::Pending(_),
                                 ..
                             })
                         )
@@ -1104,7 +1184,7 @@ impl Engine {
             let len = (hi - lo) as usize;
             let room = room_of(first.direct, lo, len);
             let held = self.pool.held.load(SeqCst);
-            if held != 0 && held + self.pool.size_of(room) > self.cfg.cap {
+            if !urgent && held != 0 && held + self.pool.size_of(room) > self.cfg.cap {
                 // No room: back in front, in order, until a buffer is let go.
                 group.sort_unstable_by_key(|w| std::cmp::Reverse(w.seq));
                 for w in group.drain(..) {
@@ -1291,7 +1371,7 @@ impl Engine {
     }
 
     /// The 10 s line's figures since the last one.
-    pub(super) fn line(&self, elapsed: Duration, last: &mut [u64; 20]) -> String {
+    pub(super) fn line(&self, elapsed: Duration, last: &mut [u64; 21]) -> String {
         let s = &self.stats;
         let now = [
             &s.wanted,
@@ -1314,6 +1394,7 @@ impl Engine {
             &s.cpu_ns,
             &self.pool.made,
             &self.pool.made_bytes,
+            &s.waited_pending,
         ]
         .map(|a| a.load(Relaxed));
         let d: Vec<u64> = now
@@ -1331,7 +1412,7 @@ impl Engine {
         format!(
             "vk dstorage io_batch (10 s): on=1 qd={} coalesce={} qd_peak={} qd_mean={:.2} raw_reqs={} reads={} \
              coalesced_reads={} coalesced_reqs={} coalesced_gap_mb={:.1} read_mb={:.0} in_flight_mb_peak={:.1} \
-             iocp_waits={} packets={} hits={} waited={} wait_ms={:.1} missed={} partial={} errors={} cap_blocks={} \
+             iocp_waits={} packets={} hits={} waited={} waited_pending={} wait_ms={:.1} missed={} partial={} errors={} cap_blocks={} \
              stray={} pump_cpu_ms={:.1} buffers_made={} made_mb={:.1} idle_mb={:.1}",
             self.cfg.qd,
             u8::from(self.cfg.coalesce),
@@ -1348,6 +1429,7 @@ impl Engine {
             d[8],
             d[9],
             d[10],
+            d[20],
             d[11] as f64 / 1e6,
             d[12],
             d[13],
@@ -1445,7 +1527,7 @@ pub(super) fn associate(handle: usize) -> bool {
 
 /// The 10 s line (`on=0` without the engine).
 pub(super) fn line(elapsed: Duration) -> String {
-    static LAST: Mutex<[u64; 20]> = Mutex::new([0; 20]);
+    static LAST: Mutex<[u64; 21]> = Mutex::new([0; 21]);
     match engine() {
         Some(e) => e.line(elapsed, &mut LAST.lock().unwrap_or_else(|e| e.into_inner())),
         None => "vk dstorage io_batch (10 s): on=0".into(),
@@ -1504,6 +1586,7 @@ mod tests {
             span: 1 << 20,
             pool: true,
             wake_own: true,
+            wait_pending: true,
         }
     }
 
@@ -1692,7 +1775,7 @@ mod tests {
                             ..want(seq(k, i), h, at(k, i), 1 << 16)
                         }),
                 );
-                while (engine.lock().entries.values()).any(|e| matches!(e.slot, Slot::Pending)) {
+                while (engine.lock().entries.values()).any(|e| matches!(e.slot, Slot::Pending(_))) {
                     std::thread::sleep(Duration::from_micros(500));
                 }
                 std::thread::scope(|s| {
@@ -2340,5 +2423,86 @@ mod tests {
         engine.0.pool.port.post(WAKE_KEY);
         std::thread::sleep(Duration::from_millis(20));
         assert_eq!(engine.0.stats.stray.load(Relaxed), 0);
+    }
+
+    /// With `wait_pending`, a worker asking for a read that is still
+    /// `Slot::Pending` waits for `io_batch` (promoted ahead of queued reads)
+    /// instead of stealing it into a buffered `ReadFile`.
+    #[test]
+    fn pending_read_waits_for_batch_instead_of_missing() {
+        use std::io::Write;
+        let (server, mut client) = pipe();
+        let bytes = pattern(128 << 10);
+        let (_d, f) = overlapped_file(&bytes);
+        let engine = Stopping(Engine::start(cfg(2, false)).unwrap());
+        let hp = server.as_raw_handle() as usize;
+        let hf = f.as_raw_handle() as usize;
+        assert!(engine.0.associate(hp) && engine.0.associate(hf));
+        // Fill both QD slots on the pipe so seq 10..12 stay Slot::Pending.
+        engine.0.want([
+            want(1, hp, 0, 4),
+            want(2, hp, 0, 4),
+            want(10, hf, 0, 4096),
+            want(11, hf, 8192, 4096),
+            want(12, hf, 16384, 4096),
+        ]);
+        let t = Instant::now();
+        while engine.0.lock().live.len() < 2 {
+            assert!(t.elapsed() < Duration::from_secs(5));
+            std::thread::yield_now();
+        }
+        // Take seq 12 while it is still Slot::Pending.
+        let e = Arc::clone(&engine.0);
+        let waiter = std::thread::spawn(move || e.take(12).map(|g| g.bytes().to_vec()));
+        let t = Instant::now();
+        while engine.0.stats.waited_pending.load(Relaxed) == 0 {
+            assert!(t.elapsed() < Duration::from_secs(5));
+            std::thread::yield_now();
+        }
+        assert!(!waiter.is_finished(), "waiting on pending read");
+        // Free one QD slot: seq 12 must be issued urgently and land.
+        client.write_all(b"abcd").unwrap();
+        let got = waiter.join().unwrap().expect("served by batch");
+        assert_eq!(got, &bytes[16384..16384 + 4096]);
+        assert_eq!(engine.0.stats.missed.load(Relaxed), 0);
+        assert_eq!(engine.0.stats.waited_pending.load(Relaxed), 1);
+        client.write_all(b"efgh").unwrap();
+    }
+
+    /// A worker waiting on a `Slot::Pending` read behind a full buffer cap
+    /// (`Slot::Done` entries from another lane not yet taken) bypasses the cap
+    /// and completes without deadlocking.
+    #[test]
+    fn pending_waiter_bypasses_cap_without_deadlocking() {
+        let bytes = pattern(256 << 10);
+        let (_d, f) = overlapped_file(&bytes);
+        let mut c = cfg(4, false);
+        c.cap = GRAIN;
+        c.span = GRAIN as u64;
+        let engine = Stopping(Engine::start(c).unwrap());
+        let h = f.as_raw_handle() as usize;
+        assert!(engine.0.associate(h));
+        let mut w0 = want(0, h, 0, 60_000);
+        w0.lane = 1;
+        let mut w1 = want(1, h, 65_536, 60_000);
+        w1.lane = 2;
+        engine.0.want([w0, w1]);
+        // Wait for seq 0 to complete and fill the entire cap (seq 1 stays Pending).
+        let t = Instant::now();
+        while !matches!(
+            engine.0.lock().entries.get(&0).map(|e| &e.slot),
+            Some(Slot::Done(_))
+        ) {
+            assert!(t.elapsed() < Duration::from_secs(5));
+            std::thread::yield_now();
+        }
+        assert!(engine.0.stats.cap_blocks.load(Relaxed) >= 1);
+        // Never taking seq 0 yet: taking seq 1 must still succeed urgently!
+        let got1 = engine.0.take(1).expect("urgent bypass of cap");
+        assert_eq!(got1.bytes(), &bytes[65_536..65_536 + 60_000]);
+        assert_eq!(engine.0.stats.missed.load(Relaxed), 0);
+        assert_eq!(engine.0.stats.waited_pending.load(Relaxed), 1);
+        let got0 = engine.0.take(0).expect("seq 0 still intact");
+        assert_eq!(got0.bytes(), &bytes[..60_000]);
     }
 }

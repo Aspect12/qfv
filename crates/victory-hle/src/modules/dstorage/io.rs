@@ -255,6 +255,45 @@ fn read_at_with(
     Err(from_win32(&error))
 }
 
+/// Reads `out` from `offset` of an unbuffered (`FILE_FLAG_NO_BUFFERING`)
+/// overlapped `file`, using a reused thread-local 4 KiB-aligned scratch buffer
+/// (up to 1 MiB per `ReadFile`). Returns the exact bytes copied into `out`,
+/// or `0` at EOF. Used for requests too large for `io_batch` (`> Config::span`)
+/// so no worker ever mixes buffered `ReadFile` with `io_batch`'s unbuffered
+/// reads on the same archive.
+pub(super) fn read_at_direct(
+    file: RawHandle,
+    offset: u64,
+    out: &mut [u8],
+) -> Result<usize, HRESULT> {
+    const SECTOR: usize = 4096;
+    const CHUNK: usize = 1 << 20;
+    if out.is_empty() {
+        return Ok(0);
+    }
+    let at = offset & !(SECTOR as u64 - 1);
+    let head = (offset - at) as usize;
+    // Cap raw read to CHUNK (1 MiB) aligned to SECTOR so the scratch buffer
+    // stays bounded at ~1 MiB + 4 KiB per worker thread.
+    let take = out.len().min(CHUNK - head);
+    let read_len = (head + take).next_multiple_of(SECTOR);
+    thread_local! {
+        static DIRECT_BUF: RefCell<Vec<u8>> = const { RefCell::new(Vec::new()) };
+    }
+    DIRECT_BUF.with_borrow_mut(|buf| {
+        let need = read_len + SECTOR;
+        if buf.len() < need {
+            buf.resize(need, 0);
+        }
+        let pad = buf.as_ptr().align_offset(SECTOR);
+        let aligned = &mut buf[pad..pad + read_len];
+        let n = read_at(file, at, aligned)?;
+        let avail = n.saturating_sub(head).min(take);
+        out[..avail].copy_from_slice(&aligned[head..head + avail]);
+        Ok(avail)
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -367,5 +406,34 @@ mod tests {
         b.release_large();
         assert_eq!(b.intermediate.len(), 0);
         assert_eq!(b.source.len(), KEPT_BUFFER_BYTES, "kept");
+    }
+
+    #[test]
+    fn read_at_direct_handles_unaligned_offsets_and_short_eof() {
+        use windows_sys::Win32::Storage::FileSystem::{
+            FILE_FLAG_NO_BUFFERING, FILE_FLAG_OVERLAPPED,
+        };
+        let bytes: Vec<u8> = (0..10_000u32).map(|i| (i * 29 % 251) as u8).collect();
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("direct.bin");
+        std::fs::write(&path, &bytes).unwrap();
+        use std::os::windows::fs::OpenOptionsExt;
+        let file = std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(FILE_FLAG_OVERLAPPED | FILE_FLAG_NO_BUFFERING)
+            .open(&path)
+            .unwrap();
+        let h = file.as_raw_handle();
+        let mut out = vec![0u8; 5000];
+        let n = read_at_direct(h, 123, &mut out).unwrap();
+        assert_eq!(n, 5000);
+        assert_eq!(&out[..n], &bytes[123..5123]);
+        // Read across EOF.
+        let mut tail = vec![0u8; 2000];
+        let n = read_at_direct(h, 9500, &mut tail).unwrap();
+        assert_eq!(n, 500);
+        assert_eq!(&tail[..n], &bytes[9500..10_000]);
+        // Past EOF.
+        assert_eq!(read_at_direct(h, 12_000, &mut tail).unwrap(), 0);
     }
 }

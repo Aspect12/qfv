@@ -1122,7 +1122,7 @@ fn image_count(env: Option<&str>, min: u32, max: u32, spares: u32) -> u32 {
     let want = env
         .and_then(|v| v.trim().parse::<u32>().ok())
         .filter(|&n| n >= 2)
-        .unwrap_or_else(|| (min + 3).max(5) + spares - 1 + crate::fg::extra_presents());
+        .unwrap_or_else(|| (min + 3).max(5) + spares - 1 + crate::fg::extra_presents() * 2);
     let count = (min + 1).max(want);
     if max != 0 { count.min(max) } else { count }
 }

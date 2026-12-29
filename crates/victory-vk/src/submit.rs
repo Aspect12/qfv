@@ -2920,9 +2920,11 @@ impl Shared {
         // DLSS Frame Generation: CPU spacing (no metering) waits for this
         // present's turn once the card has run its blit (the gate above).
         match &op.pace {
-            Some(p) if meter.is_none() => {
-                crate::fg::wait_turn(p, self.present_q.as_ref().map_or(0, |q| q.unissued()))
-            }
+            Some(p) if meter.is_none() => crate::fg::wait_turn(
+                p,
+                self.present_q.as_ref().map_or(0, |q| q.unissued()),
+                || self.present_q.as_ref().is_some_and(|q| q.title_waiting()),
+            ),
             Some(_) => {}
             None => crate::fg::unpaced(),
         }
@@ -2975,7 +2977,12 @@ impl Shared {
             } else {
                 *p
             };
-            crate::fg::presented(&p, std::time::Instant::now());
+            // Pace from `t_khr` (the send time before `vkQueuePresentKHR`),
+            // not the return time after it: on Windows/NVIDIA `vkQueuePresentKHR`
+            // blocks 3-15 ms on many flips, and pacing from return time adds
+            // that block onto every interval, making `vk-present` fall behind
+            // the base frame rate and oscillate 12 ms / 25 ms.
+            crate::fg::presented(&p, t_khr);
         }
         PRES_KHR_NS.fetch_add(t_khr.elapsed().as_nanos() as u64, Ordering::Relaxed);
         crate::pace::add_since(crate::pace::P::PresKhrNs, t_khr);

@@ -509,17 +509,19 @@ fn run_with(
     }
 }
 
-/// `VICTORY_AUDIO_PRIORITY` (default `above_normal`; `0`/`normal`: normal,
-/// `below`/`low`: `THREAD_PRIORITY_BELOW_NORMAL`): our audio decoding threads
-/// (the "victory apu" workers here, the "victory XMA decoder" in `audio.rs`,
-/// and the DSP convolver in `dsp.rs`) default to `THREAD_PRIORITY_ABOVE_NORMAL`
-/// (still below `VICTORY_RECORD_PRIORITY`'s `HIGHEST`) so they do not starve
-/// behind title workers, `vk-par`, and `dstorage` when dense outdoor driving
-/// saturates the CPU (playtest 2026-12-16: 2 `BELOW_NORMAL` workers hit 210 ms
-/// pending age and crackled audio).
+/// `VICTORY_AUDIO_PRIORITY` (default `highest`; `above`/`above_normal`,
+/// `0`/`normal`, `below`/`low`): our audio decoding threads (the "victory apu"
+/// workers here, the "victory XMA decoder" in `audio.rs`, and the DSP convolver
+/// in `dsp.rs`) default to `THREAD_PRIORITY_HIGHEST` (+2, matching the title's
+/// job threads, strictly above `dstorage late` at +1, and strictly below
+/// `vk-pipe-submit`/`vk-qsub`/`vk-present` and the title's audio mixer at 15).
+/// At `ABOVE_NORMAL` (+1), dense outdoor driving on a 6-core CPU starved the 4
+/// Opus workers behind 13 prio-10 title threads (46% of 5 s windows >= 20 ms
+/// pending age, 96 windows >= 40 ms, max 248 ms), causing crackly audio.
 /// Applied once, at each thread's start, like `VICTORY_DSTORAGE_PRIORITY`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum AudioPriority {
+    Highest,
     AboveNormal,
     Normal,
     BelowNormal,
@@ -527,12 +529,11 @@ enum AudioPriority {
 
 fn parse_audio_priority(raw: Option<&str>) -> AudioPriority {
     match raw.map(|s| s.trim().to_ascii_lowercase()).as_deref() {
-        None | Some("" | "1" | "above" | "above_normal" | "high" | "on") => {
-            AudioPriority::AboveNormal
-        }
+        None | Some("" | "1" | "2" | "highest" | "high" | "on") => AudioPriority::Highest,
+        Some("above" | "above_normal") => AudioPriority::AboveNormal,
         Some("0" | "off" | "normal") => AudioPriority::Normal,
         Some("below" | "low" | "below_normal") => AudioPriority::BelowNormal,
-        Some(_) => AudioPriority::AboveNormal,
+        Some(_) => AudioPriority::Highest,
     }
 }
 
@@ -551,9 +552,10 @@ pub(crate) fn audio_thread_below_normal() {
     {
         use windows_sys::Win32::System::Threading::{
             GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_ABOVE_NORMAL,
-            THREAD_PRIORITY_BELOW_NORMAL,
+            THREAD_PRIORITY_BELOW_NORMAL, THREAD_PRIORITY_HIGHEST,
         };
         let prio = match mode {
+            AudioPriority::Highest => Some(THREAD_PRIORITY_HIGHEST),
             AudioPriority::AboveNormal => Some(THREAD_PRIORITY_ABOVE_NORMAL),
             AudioPriority::Normal => None,
             AudioPriority::BelowNormal => Some(THREAD_PRIORITY_BELOW_NORMAL),

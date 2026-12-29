@@ -1377,8 +1377,11 @@ pub(crate) fn try_flip(
     let t = Instant::now();
     if let Some(last) = st.last_flip.replace(t) {
         let ns = t.duration_since(last).as_nanos() as f64;
-        // Clamped to 8..100 ms, a slow EMA (a hitch moves it little).
-        st.interval_ns += (ns.clamp(8e6, 1e8) - st.interval_ns) * 0.1;
+        let clamped = ns.clamp(8e6, 1e8);
+        // Track FPS increases faster (0.2) than single-frame hitches (0.1) so
+        // CPU pacing stays responsive without reacting to spikes.
+        let alpha = if clamped < st.interval_ns { 0.2 } else { 0.1 };
+        st.interval_ns += (clamped - st.interval_ns) * alpha;
     }
     if !on {
         if st.was_on {
@@ -1680,6 +1683,7 @@ pub(crate) fn try_flip(
         batch: if meter { m + 1 } else { 0 },
         generated: false,
         left: 0,
+        group: m + 1,
     };
     say_stats(&mut st);
     drop(st);

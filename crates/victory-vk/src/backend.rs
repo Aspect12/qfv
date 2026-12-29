@@ -850,6 +850,7 @@ impl Backend {
                 pace: Some(crate::fg::Pace {
                     generated: true,
                     left: group - i as u32,
+                    group,
                     ..pace
                 }),
                 title: false,
@@ -875,6 +876,7 @@ impl Backend {
             pace: Some(crate::fg::Pace {
                 generated: false,
                 left: 1,
+                group,
                 ..pace
             }),
             title: true,
